@@ -1,0 +1,794 @@
+//! gate execution regressions against real temporary Git repositories.
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use gitmonger_core::{
+        ApplyError, ApplyOptions, CacheMode, GateOptions, GateStage, Plan, apply, model,
+    };
+    use gitmonger_fixtures::GitRepository;
+    use tempfile::{TempDir, tempdir};
+
+    const GATE: &str = r"
+from pathlib import Path
+import subprocess
+import sys
+
+root = Path('.')
+state = tuple((root / name).read_text() for name in ('a.txt', 'b.txt', 'c.txt'))
+head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+target = sys.argv[8]
+if sys.argv[9] != 'literal argument':
+    raise SystemExit(19)
+if state == ('base-a\n', 'base-b\n', 'base-c\n'):
+    stage = 0
+elif state == ('target-a\n', 'base-b\n', 'base-c\n'):
+    stage = 1
+elif state == ('target-a\n', 'target-b\n', 'base-c\n'):
+    stage = 2
+elif state == ('target-a\n', 'target-b\n', 'target-c\n'):
+    stage = 4 if head == target else 3
+else:
+    stage = -1
+
+with Path(sys.argv[1]).open('a', encoding='utf-8') as stream:
+    stream.write(f'{stage}\n')
+
+mutate = int(sys.argv[3])
+staged_add = int(sys.argv[4])
+output = int(sys.argv[5])
+move_branch = int(sys.argv[6])
+foreign_checkout = int(sys.argv[7])
+if stage == mutate:
+    (root / 'a.txt').write_text('gate mutation\n')
+if stage == staged_add:
+    (root / 'gate-added.txt').write_text('gate addition\n')
+    subprocess.run(['git', 'add', '--', 'gate-added.txt'], check=True)
+if stage == output:
+    (root / 'gate-output.txt').write_text('gate output\n')
+if stage == move_branch:
+    subprocess.run(['git', 'update-ref', 'refs/heads/main', 'HEAD^'], check=True)
+if stage == foreign_checkout:
+    subprocess.run(['git', 'checkout', '--detach', target], check=True)
+    (root / 'b.txt').write_text('foreign checkout work\n')
+
+fail = {int(value) for value in sys.argv[2].split(',') if value}
+if stage in fail:
+    print(f'gate failure at stage {stage}', file=sys.stderr)
+    raise SystemExit(17)
+";
+
+    struct ThreeUnitFixture {
+        repository: GitRepository,
+        base: String,
+        target: String,
+    }
+
+    struct GateLog {
+        _directory: TempDir,
+        path: PathBuf,
+    }
+
+    impl GateLog {
+        fn new() -> Self {
+            let directory = tempdir().expect("gate log directory");
+            let path = directory.path().join("invocations.log");
+            Self {
+                _directory: directory,
+                path,
+            }
+        }
+
+        fn stages(&self) -> Vec<i32> {
+            match fs::read_to_string(&self.path) {
+                Ok(text) => text
+                    .lines()
+                    .map(|line| line.parse::<i32>().expect("gate stage"))
+                    .collect(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => panic!("read gate log: {error}"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    struct GateConfig {
+        fail: &'static [usize],
+        mutate: Option<usize>,
+        staged_add: Option<usize>,
+        output: Option<usize>,
+        move_branch: Option<usize>,
+        foreign_checkout: bool,
+        keep_going: bool,
+    }
+
+    fn three_unit_fixture() -> ThreeUnitFixture {
+        let repository = GitRepository::new().expect("temporary repository");
+        repository.write_file("a.txt", b"base-a\n").expect("base a");
+        repository.write_file("b.txt", b"base-b\n").expect("base b");
+        repository.write_file("c.txt", b"base-c\n").expect("base c");
+        repository.add_all().expect("stage base");
+        let base = repository
+            .commit_at("fixture: base", 1_700_000_000)
+            .expect("base commit");
+
+        repository
+            .write_file("a.txt", b"target-a\n")
+            .expect("target a");
+        repository
+            .write_file("b.txt", b"target-b\n")
+            .expect("target b");
+        repository
+            .write_file("c.txt", b"target-c\n")
+            .expect("target c");
+        repository.add_all().expect("stage target");
+        let target = repository
+            .commit_at("fixture: target", 1_700_000_001)
+            .expect("target commit");
+
+        ThreeUnitFixture {
+            repository,
+            base,
+            target,
+        }
+    }
+
+    fn plan(fixture: &ThreeUnitFixture) -> Plan {
+        Plan {
+            meta: model::Meta {
+                target: fixture.target.clone(),
+                base: fixture.base.clone(),
+                timestamps: model::Timestamps::Preserve,
+                schedule: None,
+            },
+            policy: model::Policy {
+                sign: Some(false),
+                ..model::Policy::default()
+            },
+            units: ["a.txt", "b.txt", "c.txt"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| model::Unit {
+                    message: format!("fixture: unit {}", index + 1),
+                    body: None,
+                    paths: vec![path.to_owned()],
+                    hunks: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn gate_options(fixture: &ThreeUnitFixture, log: &GateLog, config: GateConfig) -> GateOptions {
+        let stage_arg = |stage: Option<usize>| {
+            stage.map_or_else(
+                || "-1".to_owned(),
+                |stage| {
+                    i32::try_from(stage)
+                        .expect("gate stage fits in the Python argument")
+                        .to_string()
+                },
+            )
+        };
+        let argv = vec![
+            "python3".to_owned(),
+            "-c".to_owned(),
+            GATE.to_owned(),
+            log.path.to_string_lossy().into_owned(),
+            config
+                .fail
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            stage_arg(config.mutate),
+            stage_arg(config.staged_add),
+            stage_arg(config.output),
+            stage_arg(config.move_branch),
+            if config.foreign_checkout { "0" } else { "-1" }.to_owned(),
+            fixture.target.clone(),
+            "literal argument".to_owned(),
+        ];
+        GateOptions {
+            argv,
+            keep_going: config.keep_going,
+            cache: CacheMode::Bypass,
+        }
+    }
+
+    fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+        fn visit(
+            root: &Path,
+            directory: &Path,
+            result: &mut BTreeMap<PathBuf, Vec<u8>>,
+        ) -> std::io::Result<()> {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let path = entry.path();
+                if path.file_name().is_some_and(|name| name == ".git") {
+                    continue;
+                }
+                if entry.file_type()?.is_dir() {
+                    visit(root, &path, result)?;
+                } else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .map_err(std::io::Error::other)?
+                        .to_owned();
+                    result.insert(relative, fs::read(path)?);
+                }
+            }
+            Ok(())
+        }
+
+        let mut result = BTreeMap::new();
+        visit(root, root, &mut result)?;
+        Ok(result)
+    }
+
+    fn refs(repository: &GitRepository) -> String {
+        format!(
+            "{}\n{}",
+            repository.head_oid().expect("HEAD"),
+            repository
+                .git(&["for-each-ref", "--format=%(refname) %(objectname)"])
+                .expect("references")
+        )
+    }
+
+    fn objects(repository: &GitRepository) -> String {
+        repository
+            .git(&["count-objects", "-v"])
+            .expect("object state")
+    }
+
+    fn assert_original_checkout(
+        fixture: &ThreeUnitFixture,
+        expected_files: &BTreeMap<PathBuf, Vec<u8>>,
+    ) {
+        assert_eq!(
+            fixture.repository.head_oid().expect("restored HEAD"),
+            fixture.target
+        );
+        assert_eq!(
+            fixture
+                .repository
+                .rev_parse("refs/heads/main")
+                .expect("restored branch"),
+            fixture.target
+        );
+        assert_eq!(
+            files(fixture.repository.path()).expect("restored files"),
+            *expected_files
+        );
+    }
+
+    fn assert_stages(gate: &gitmonger_core::gate::session::GateReport, expected: &[GateStage]) {
+        assert_eq!(gate.runs.len(), expected.len());
+        for (run, expected_stage) in gate.runs.iter().zip(expected) {
+            assert_eq!(&run.stage, expected_stage);
+            assert!(!run.cached);
+        }
+    }
+
+    fn finding_units(error: &ApplyError, code: &str) -> Vec<usize> {
+        error
+            .findings
+            .iter()
+            .filter(|finding| finding.code == code)
+            .filter_map(|finding| finding.unit)
+            .collect()
+    }
+
+    #[test]
+    fn base_failure_reports_raw_status_and_restores_branch_and_files() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        fail: &[0],
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("base failure");
+
+        assert_eq!(error.exit_code(), 5);
+        assert_eq!(error.code(), "gate.base_failed");
+        let gate = error.gate.expect("gate report");
+        assert!(gate.restored);
+        assert_stages(&gate, &[GateStage::Base]);
+        let result = gate.runs[0].result.as_ref().expect("base result");
+        assert!(!result.status.success);
+        assert_eq!(result.status.code, Some(17));
+        assert_eq!(log.stages(), vec![0]);
+        assert_original_checkout(&fixture, &before);
+    }
+
+    #[test]
+    fn target_baseline_failure_is_exit_five_and_restores_original_checkout() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        fail: &[4],
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("target failure");
+
+        assert_eq!(error.exit_code(), 5);
+        assert_eq!(error.code(), "gate.target_failed");
+        let gate = error.gate.expect("gate report");
+        assert!(gate.restored);
+        assert_stages(&gate, &[GateStage::Base, GateStage::Target]);
+        let result = gate.runs[1].result.as_ref().expect("target result");
+        assert!(!result.status.success);
+        assert_eq!(result.status.code, Some(17));
+        assert_eq!(log.stages(), vec![0, 4]);
+        assert_original_checkout(&fixture, &before);
+    }
+
+    #[test]
+    fn keep_going_reports_all_failing_units_and_counts_raw_invocations() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        fail: &[1, 3],
+                        keep_going: true,
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("unit failures");
+
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.code(), "gate.failed");
+        assert_eq!(finding_units(&error, "gate.failed"), vec![1, 3]);
+        let gate = error.gate.expect("gate report");
+        assert!(gate.restored);
+        assert_stages(
+            &gate,
+            &[
+                GateStage::Base,
+                GateStage::Target,
+                GateStage::Unit { unit: 1 },
+                GateStage::Unit { unit: 2 },
+                GateStage::Unit { unit: 3 },
+            ],
+        );
+        assert_eq!(log.stages(), vec![0, 4, 1, 2, 3]);
+        assert_original_checkout(&fixture, &before);
+    }
+
+    #[test]
+    fn failing_unit_stops_without_keep_going_and_restores_branch_and_files() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        fail: &[2],
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("unit two failure");
+
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.code(), "gate.failed");
+        assert_eq!(finding_units(&error, "gate.failed"), vec![2]);
+        let gate = error.gate.expect("gate report");
+        assert!(gate.restored);
+        assert_stages(
+            &gate,
+            &[
+                GateStage::Base,
+                GateStage::Target,
+                GateStage::Unit { unit: 1 },
+                GateStage::Unit { unit: 2 },
+            ],
+        );
+        assert_eq!(log.stages(), vec![0, 4, 1, 2]);
+        assert_original_checkout(&fixture, &before);
+    }
+
+    #[test]
+    fn tracked_gate_mutation_is_exit_three_and_tracked_bytes_are_restored() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        mutate: Some(1),
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("tracked gate mutation");
+
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.code(), "gate.dirtied_working_copy");
+        assert!(
+            error
+                .findings
+                .iter()
+                .any(|finding| finding.code == "gate.dirtied_working_copy"
+                    && finding.path.as_deref() == Some("a.txt"))
+        );
+        let gate = error.gate.expect("gate report");
+        assert!(gate.restored);
+        assert_eq!(log.stages(), vec![0, 4, 1]);
+        assert_original_checkout(&fixture, &before);
+    }
+
+    #[test]
+    fn staged_gate_addition_is_refused_as_tracked_mutation_but_bytes_remain_untracked() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        staged_add: Some(1),
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("staged gate addition must fail gate isolation");
+
+        assert_eq!(error.exit_code(), 3);
+        assert_eq!(error.code(), "gate.dirtied_working_copy");
+        assert!(error.findings.iter().any(|finding| {
+            finding.code == "gate.dirtied_working_copy"
+                && finding.path.as_deref() == Some("gate-added.txt")
+        }));
+        let gate = error.gate.expect("gate report");
+        assert!(gate.restored);
+        assert!(
+            gate.untracked
+                .iter()
+                .any(|path| path == Path::new("gate-added.txt"))
+        );
+        assert!(error.findings.iter().any(|finding| {
+            finding.code == "gate.untracked_output"
+                && finding.path.as_deref() == Some("gate-added.txt")
+        }));
+        assert_eq!(
+            fs::read(fixture.repository.path().join("gate-added.txt")).expect("addition"),
+            b"gate addition\n"
+        );
+        let mut expected = before;
+        expected.insert(PathBuf::from("gate-added.txt"), b"gate addition\n".to_vec());
+        assert_original_checkout(&fixture, &expected);
+        let status = fixture
+            .repository
+            .git(&["status", "--porcelain=v1"])
+            .expect("status");
+        assert!(
+            status
+                .lines()
+                .any(|line| line.starts_with("?? ") && line.ends_with("gate-added.txt"))
+        );
+        assert_eq!(log.stages(), vec![0, 4, 1]);
+    }
+
+    #[test]
+    fn unrelated_untracked_gate_output_is_reported_and_publication_is_allowed() {
+        let fixture = three_unit_fixture();
+        let log = GateLog::new();
+        let report = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        output: Some(1),
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("untracked gate output");
+
+        assert!(report.applied);
+        let gate = report.gate.expect("gate report");
+        assert!(gate.restored);
+        assert!(
+            gate.untracked
+                .iter()
+                .any(|path| path == Path::new("gate-output.txt"))
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "gate.untracked_output")
+        );
+        assert_eq!(
+            fs::read(fixture.repository.path().join("gate-output.txt")).expect("output"),
+            b"gate output\n"
+        );
+        assert_eq!(
+            fixture.repository.head_oid().expect("published head"),
+            report.head
+        );
+        assert_eq!(log.stages(), vec![0, 4, 1, 2, 3]);
+    }
+
+    #[test]
+    fn dirty_working_copy_is_rejected_before_persistent_gate_writes() {
+        let fixture = three_unit_fixture();
+        let log = GateLog::new();
+        let before_refs = refs(&fixture.repository);
+        let before_objects = objects(&fixture.repository);
+        fixture
+            .repository
+            .write_file("a.txt", b"dirty before apply\n")
+            .expect("dirty tracked file");
+        let before_files = files(fixture.repository.path()).expect("dirty files");
+
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(&fixture, &log, GateConfig::default())),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("dirty repository");
+
+        assert_eq!(error.code(), "plan.invalid");
+        assert_eq!(error.exit_code(), 5);
+        assert!(
+            error
+                .findings
+                .iter()
+                .any(|finding| finding.code == "repo.dirty")
+        );
+        assert!(error.gate.is_none());
+        assert_eq!(refs(&fixture.repository), before_refs);
+        assert_eq!(objects(&fixture.repository), before_objects);
+        assert_eq!(
+            files(fixture.repository.path()).expect("after files"),
+            before_files
+        );
+        assert!(log.stages().is_empty());
+    }
+
+    #[test]
+    fn dry_run_validates_gate_but_executes_nothing_and_keeps_repository_bytes() {
+        let fixture = three_unit_fixture();
+        let log = GateLog::new();
+        let before_refs = refs(&fixture.repository);
+        let before_objects = objects(&fixture.repository);
+        let before_files = files(fixture.repository.path()).expect("before files");
+
+        let report = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                gate: Some(gate_options(&fixture, &log, GateConfig::default())),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("dry run");
+
+        assert!(!report.applied);
+        assert!(report.gate.is_none());
+        assert_eq!(refs(&fixture.repository), before_refs);
+        assert_eq!(objects(&fixture.repository), before_objects);
+        assert_eq!(
+            files(fixture.repository.path()).expect("after files"),
+            before_files
+        );
+        assert!(log.stages().is_empty());
+    }
+
+    #[test]
+    fn invalid_argv_is_rejected_before_persistent_refs_or_objects() {
+        let fixture = three_unit_fixture();
+        let before_refs = refs(&fixture.repository);
+        let before_objects = objects(&fixture.repository);
+        let before_files = files(fixture.repository.path()).expect("before files");
+
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(GateOptions {
+                    argv: Vec::new(),
+                    keep_going: false,
+                    cache: CacheMode::Bypass,
+                }),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("empty gate argv");
+
+        assert_eq!(error.code(), "usage");
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.gate.is_none());
+        assert_eq!(refs(&fixture.repository), before_refs);
+        assert_eq!(objects(&fixture.repository), before_objects);
+        assert_eq!(
+            files(fixture.repository.path()).expect("after files"),
+            before_files
+        );
+    }
+
+    #[test]
+    fn gate_branch_move_refuses_to_overwrite_the_moved_branch() {
+        let fixture = three_unit_fixture();
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        move_branch: Some(1),
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("moved branch must not be overwritten");
+
+        assert_eq!(error.exit_code(), 5);
+        assert_eq!(error.code(), "repo.branch_moved");
+        assert_eq!(
+            fixture
+                .repository
+                .rev_parse("refs/heads/main")
+                .expect("moved branch"),
+            fixture.base
+        );
+        assert_ne!(
+            fixture
+                .repository
+                .rev_parse("refs/heads/main")
+                .expect("branch"),
+            fixture.target
+        );
+        assert_eq!(log.stages(), vec![0, 4, 1]);
+    }
+
+    #[test]
+    fn unexpected_gate_checkout_stops_without_restoring_foreign_head_or_bytes() {
+        let fixture = three_unit_fixture();
+        let before = files(fixture.repository.path()).expect("before files");
+        let log = GateLog::new();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(
+                    &fixture,
+                    &log,
+                    GateConfig {
+                        foreign_checkout: true,
+                        ..GateConfig::default()
+                    },
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("unexpected gate checkout must stop the session");
+
+        assert_eq!(error.exit_code(), 5);
+        assert_eq!(error.code(), "repo.head_changed");
+        assert!(
+            error
+                .findings
+                .iter()
+                .any(|finding| finding.code == "repo.head_changed")
+        );
+        let gate = error.gate.expect("gate report");
+        assert!(!gate.restored);
+        assert_eq!(gate.runs.len(), 1);
+        assert!(matches!(gate.runs[0].stage, GateStage::Base));
+        assert!(
+            gate.runs[0]
+                .result
+                .as_ref()
+                .is_some_and(|result| result.status.success)
+        );
+        assert_eq!(log.stages(), vec![0]);
+        assert_eq!(
+            fixture.repository.head_oid().expect("foreign HEAD"),
+            fixture.target
+        );
+        assert!(
+            fixture
+                .repository
+                .git(&["symbolic-ref", "--quiet", "HEAD"])
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .repository
+                .rev_parse("refs/heads/main")
+                .expect("original branch"),
+            fixture.target
+        );
+        let mut expected = before;
+        expected.insert(PathBuf::from("b.txt"), b"foreign checkout work\n".to_vec());
+        assert_eq!(
+            files(fixture.repository.path()).expect("foreign files"),
+            expected
+        );
+    }
+}

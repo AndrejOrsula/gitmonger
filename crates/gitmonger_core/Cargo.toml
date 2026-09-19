@@ -1,0 +1,28 @@
+[package]
+name = "gitmonger_core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+gitmonger_lang.workspace = true
+gitmonger_vcs.workspace = true
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+gitmonger_fixtures.workspace = true
+tempfile.workspace = true
+
+[features]
+default = []
+schema = ["dep:schemars"]

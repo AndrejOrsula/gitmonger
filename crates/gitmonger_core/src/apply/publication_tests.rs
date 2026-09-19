@@ -1,0 +1,183 @@
+//! Inject reference failures at each publication boundary.
+
+use super::*;
+use gitmonger_vcs::write::{CommitRecord, Published, RefValue, RepoState};
+use std::collections::BTreeMap;
+
+struct References {
+    values: BTreeMap<String, String>,
+    fail_after: Option<usize>,
+    concurrent_plan: bool,
+}
+
+macro_rules! unused_backend_operation {
+    ($name:ident(&self $(, $argument:ident: $kind:ty)*) -> $output:ty) => {
+        fn $name(&self, $($argument: $kind),*) -> Result<$output, BackendError> {
+            $(let _ = $argument;)*
+            Err(BackendError::new("test.unexpected", stringify!($name)))
+        }
+    };
+    ($name:ident(&mut self $(, $argument:ident: $kind:ty)*) -> $output:ty) => {
+        fn $name(&mut self, $($argument: $kind),*) -> Result<$output, BackendError> {
+            $(let _ = $argument;)*
+            Err(BackendError::new("test.unexpected", stringify!($name)))
+        }
+    };
+}
+
+impl VcsBackend for References {
+    unused_backend_operation!(inspect(&self, target: &str, base: &str) -> gitmonger_vcs::Snapshot);
+    unused_backend_operation!(read_commit(&self, revision: &str) -> CommitRecord);
+    unused_backend_operation!(tree_of(&self, revision: &str) -> String);
+    unused_backend_operation!(build_tree(&mut self, base: &str, target: &str, paths: &[String]) -> String);
+    unused_backend_operation!(commit(&mut self, spec: &CommitSpec) -> String);
+    unused_backend_operation!(store_plan(&mut self, parent: &str, text: &str, runner: &Signature) -> String);
+    unused_backend_operation!(runner(&self) -> Signature);
+    unused_backend_operation!(signing_default(&self) -> bool);
+    unused_backend_operation!(signature_state(&self, oid: &str) -> char);
+    unused_backend_operation!(published(&self, target: &str, branch: &str) -> Published);
+    unused_backend_operation!(read_blob(&self, oid: &str) -> Vec<u8>);
+    unused_backend_operation!(read_tree(&self, tree: &str) -> Vec<(String, gitmonger_vcs::TreeEntry)>);
+
+    fn state(&self) -> Result<RepoState, BackendError> {
+        Ok(RepoState {
+            branch: Some("refs/heads/main".into()),
+            head: self.values.get("refs/heads/main").cloned(),
+            dirty: false,
+        })
+    }
+
+    fn ref_value(&self, name: &str) -> Result<Option<String>, BackendError> {
+        Ok(self.values.get(name).cloned())
+    }
+
+    fn refs(&self, prefix: &str) -> Result<Vec<RefValue>, BackendError> {
+        Ok(self
+            .values
+            .iter()
+            .filter(|(name, _)| name.starts_with(prefix))
+            .map(|(name, oid)| RefValue {
+                name: name.clone(),
+                oid: oid.clone(),
+            })
+            .collect())
+    }
+
+    fn edit_refs(&mut self, edits: &[RefEdit], _: &Signature) -> Result<(), BackendError> {
+        for edit in edits {
+            if self.values.get(&edit.name) != edit.expected.as_ref() {
+                return Err(BackendError::new(
+                    "repo.ref_prepare",
+                    "expected value differs",
+                ));
+            }
+        }
+        let boundary = self.fail_after.take();
+        for (position, edit) in edits.iter().enumerate() {
+            if boundary == Some(position) {
+                if self.concurrent_plan {
+                    self.values
+                        .insert("refs/gitmonger/plans/source".into(), "concurrent".into());
+                }
+                return Err(BackendError::new(
+                    "repo.ref_commit",
+                    "injected publication failure",
+                ));
+            }
+            if let Some(new) = &edit.new {
+                self.values.insert(edit.name.clone(), new.clone());
+            } else {
+                self.values.remove(&edit.name);
+            }
+        }
+        if boundary == Some(edits.len()) {
+            return Err(BackendError::new(
+                "repo.ref_commit",
+                "injected post-write failure",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn runner() -> Signature {
+    Signature {
+        name: "Runner".into(),
+        email: "runner@example.test".into(),
+        seconds: 1,
+        offset: 0,
+    }
+}
+
+fn publication(previous: Option<String>) -> Publication<'static> {
+    Publication {
+        allowed_untracked: &[],
+        branch: "refs/heads/main",
+        source: "source",
+        head: "result",
+        plan_ref: "refs/gitmonger/plans/source",
+        previous,
+        provenance: "provenance",
+    }
+}
+
+#[test]
+fn publication_failure_restores_its_refs_at_each_boundary() {
+    for boundary in 0..=2 {
+        for previous in [None, Some("previous".to_owned())] {
+            let mut values = BTreeMap::from([("refs/heads/main".into(), "source".into())]);
+            if let Some(previous) = &previous {
+                values.insert("refs/gitmonger/plans/source".into(), previous.clone());
+            }
+            let before = values.clone();
+            let mut backend = References {
+                values,
+                fail_after: Some(boundary),
+                concurrent_plan: false,
+            };
+            let error = publish(&mut backend, publication(previous), &runner())
+                .expect_err("injected failure");
+            assert_eq!(error.code(), "repo.ref_commit");
+            assert_eq!(
+                backend.values, before,
+                "failure after {boundary} reference writes"
+            );
+        }
+    }
+}
+
+#[test]
+fn publication_cleanup_preserves_a_concurrent_provenance_change() {
+    let mut backend = References {
+        values: BTreeMap::from([("refs/heads/main".into(), "source".into())]),
+        fail_after: Some(1),
+        concurrent_plan: true,
+    };
+    publish(&mut backend, publication(None), &runner()).expect_err("injected failure");
+    assert_eq!(
+        backend.values.get("refs/heads/main").map(String::as_str),
+        Some("source")
+    );
+    assert_eq!(
+        backend
+            .values
+            .get("refs/gitmonger/plans/source")
+            .map(String::as_str),
+        Some("concurrent")
+    );
+}
+
+#[test]
+fn post_write_backup_reservation_failure_does_not_leak_slots() {
+    let values = BTreeMap::from([("refs/heads/main".into(), "source".into())]);
+    let before = values.clone();
+    let mut backend = References {
+        values,
+        fail_after: Some(1),
+        concurrent_plan: false,
+    };
+    let error = reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
+        .expect_err("reservation failure must abort instead of retrying its own ref");
+    assert_eq!(error.code(), "repo.ref_commit");
+    assert_eq!(backend.values, before);
+}

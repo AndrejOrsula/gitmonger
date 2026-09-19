@@ -1,0 +1,1314 @@
+//! Pure validation of a plan against a read-only repository snapshot.
+//!
+//! This module deliberately has no repository access.  The VCS backend resolves
+//! the repository state first and hands the resulting [`Snapshot`] to
+//! [`check`].  Keeping the two steps separate makes the checker deterministic
+//! and keeps a plan check from changing Git state.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{MessageStyle, Plan, Policy, Unit};
+use gitmonger_vcs::Snapshot;
+
+/// Severity of a check finding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    /// The plan cannot be applied safely.
+    Error,
+    /// The plan is usable, but deserves the reviewer's attention.
+    Warn,
+}
+
+/// One stable, machine-readable check result.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Finding {
+    /// Stable finding code.
+    pub code: String,
+    /// Finding severity.
+    pub severity: Severity,
+    /// Path associated with the finding, when there is one.
+    pub path: Option<String>,
+    /// One-based plan unit associated with the finding, when there is one.
+    pub unit: Option<usize>,
+    /// Human-readable detail.
+    pub message: String,
+}
+
+/// Counts accompanying a check report.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Summary {
+    /// Number of units in the plan.
+    pub units: usize,
+    /// Number of distinct changed paths in the snapshot.
+    pub paths: usize,
+    /// Number of distinct changed paths assigned to at least one unit.
+    pub assigned: usize,
+}
+
+/// Complete result of checking a plan.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CheckReport {
+    /// Findings in deterministic plan and path order.
+    pub findings: Vec<Finding>,
+    /// Coverage counts.
+    pub summary: Summary,
+}
+
+impl CheckReport {
+    /// Return `true` when no error finding was produced.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.findings
+            .iter()
+            .all(|finding| finding.severity != Severity::Error)
+    }
+
+    /// Map the report to the public command exit code.
+    ///
+    /// Repository state errors take precedence over plan errors.  Warnings do
+    /// not change the successful exit code.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        if self
+            .findings
+            .iter()
+            .any(|finding| finding.severity == Severity::Error && finding.code.starts_with("repo."))
+        {
+            5
+        } else if self
+            .findings
+            .iter()
+            .any(|finding| finding.severity == Severity::Error)
+        {
+            2
+        } else {
+            0
+        }
+    }
+}
+
+/// Check a plan against a repository snapshot without reading or writing state.
+#[must_use]
+pub fn check(plan: &Plan, snapshot: &Snapshot) -> CheckReport {
+    check_impl(plan, snapshot, None)
+}
+
+/// Read endpoint hunk evidence and check a plan without changing the repository.
+///
+/// # Errors
+///
+/// Returns a repository error when the snapshot or eligible endpoint blobs
+/// cannot be read. Invalid-plan findings are returned in the report.
+pub fn check_repository(
+    repository: &std::path::Path,
+    plan: &Plan,
+) -> Result<CheckReport, gitmonger_vcs::BackendError> {
+    use gitmonger_vcs::{Storage, VcsBackend, Writer};
+
+    let backend = Writer::open(repository, Storage::Memory)?;
+    let snapshot = backend.inspect(&plan.meta.target, &plan.meta.base)?;
+    let catalog = crate::hunks::Catalog::read(&backend, &snapshot)?;
+    Ok(check_with_catalog(plan, &snapshot, &catalog))
+}
+
+/// Check a plan using a hunk catalog derived from the snapshot's endpoints.
+///
+/// The caller must construct the catalog from the same resolved base and
+/// target; no repository access or mutation occurs during this check.
+#[must_use]
+pub fn check_with_catalog(
+    plan: &Plan,
+    snapshot: &Snapshot,
+    catalog: &crate::hunks::Catalog,
+) -> CheckReport {
+    check_impl(plan, snapshot, Some(catalog))
+}
+
+fn check_impl(
+    plan: &Plan,
+    snapshot: &Snapshot,
+    catalog: Option<&crate::hunks::Catalog>,
+) -> CheckReport {
+    let changed_paths = snapshot
+        .changes
+        .iter()
+        .map(|entry| entry.path.clone())
+        .collect::<BTreeSet<_>>();
+
+    let mut findings = Vec::new();
+    check_repository_state(snapshot, &mut findings);
+
+    if plan.units.is_empty() {
+        findings.push(finding(
+            "plan.empty",
+            Severity::Error,
+            None,
+            None,
+            "plan contains no units",
+        ));
+    }
+
+    let assignments = collect_assignments(plan, catalog, &mut findings);
+    check_coverage(&changed_paths, &assignments, &mut findings);
+    if let Some(catalog) = catalog {
+        check_hunk_coverage(catalog, &assignments, &mut findings);
+    }
+    check_policy_consistency(&plan.policy, &mut findings);
+
+    let effective_assignments = assignments.effective();
+    check_renames(snapshot, &effective_assignments, &mut findings);
+    check_couples(plan, &changed_paths, &effective_assignments, &mut findings);
+    check_messages(plan, &mut findings);
+
+    let assigned = assignments.assigned_count(&changed_paths);
+    CheckReport {
+        findings,
+        summary: Summary {
+            units: plan.units.len(),
+            paths: changed_paths.len(),
+            assigned,
+        },
+    }
+}
+
+#[derive(Debug, Default)]
+struct Assignments {
+    paths: BTreeMap<String, Vec<usize>>,
+    hunks: BTreeMap<String, BTreeSet<usize>>,
+    hunk_owners: BTreeMap<(String, usize), Vec<usize>>,
+}
+
+impl Assignments {
+    fn effective(&self) -> BTreeMap<String, Vec<usize>> {
+        let mut effective = self.paths.clone();
+        for (path, units) in &self.hunks {
+            let entry = effective.entry(path.clone()).or_default();
+            entry.extend(units.iter().copied());
+            entry.sort_unstable();
+            entry.dedup();
+        }
+        effective
+    }
+
+    fn assigned_count(&self, changed_paths: &BTreeSet<String>) -> usize {
+        let mut assigned = BTreeSet::new();
+        assigned.extend(self.paths.keys().cloned());
+        assigned.extend(self.hunks.keys().cloned());
+        assigned.intersection(changed_paths).count()
+    }
+}
+
+fn collect_assignments(
+    plan: &Plan,
+    catalog: Option<&crate::hunks::Catalog>,
+    findings: &mut Vec<Finding>,
+) -> Assignments {
+    let mut assignments = Assignments::default();
+    for (unit_offset, unit) in plan.units.iter().enumerate() {
+        let unit_number = unit_offset + 1;
+        if unit.paths.is_empty() && unit.hunks.is_empty() {
+            findings.push(finding(
+                "unit.empty",
+                Severity::Error,
+                None,
+                Some(unit_number),
+                "unit has no paths or hunks",
+            ));
+        }
+        let mut unit_paths = BTreeSet::new();
+        for path in &unit.paths {
+            if !unit_paths.insert(path.clone()) {
+                findings.push(finding(
+                    "coverage.duplicate",
+                    Severity::Error,
+                    Some(path.clone()),
+                    Some(unit_number),
+                    format!("path {path} appears more than once in unit {unit_number}"),
+                ));
+            }
+            assignments
+                .paths
+                .entry(path.clone())
+                .or_default()
+                .push(unit_number);
+        }
+        collect_hunks(unit, unit_number, catalog, &mut assignments, findings);
+    }
+    for (path, units) in &assignments.hunks {
+        if let Some(path_units) = assignments.paths.get(path) {
+            let unit = units
+                .iter()
+                .next()
+                .copied()
+                .or_else(|| path_units.first().copied());
+            findings.push(finding(
+                "coverage.duplicate",
+                Severity::Error,
+                Some(path.clone()),
+                unit,
+                format!("path {path} is named by both paths and hunks"),
+            ));
+        }
+    }
+    assignments
+}
+
+fn collect_hunks(
+    unit: &Unit,
+    unit_number: usize,
+    catalog: Option<&crate::hunks::Catalog>,
+    assignments: &mut Assignments,
+    findings: &mut Vec<Finding>,
+) {
+    for hunk in &unit.hunks {
+        assignments
+            .hunks
+            .entry(hunk.path.clone())
+            .or_default()
+            .insert(unit_number);
+        let Some(catalog) = catalog else {
+            findings.push(finding(
+                "hunk.unsupported",
+                Severity::Error,
+                Some(hunk.path.clone()),
+                Some(unit_number),
+                "hunk validation requires an endpoint catalog",
+            ));
+            continue;
+        };
+        match catalog.resolve(hunk) {
+            Ok(index) => assignments
+                .hunk_owners
+                .entry((hunk.path.clone(), index))
+                .or_default()
+                .push(unit_number),
+            Err(error) => findings.push(finding(
+                error.code(),
+                Severity::Error,
+                Some(hunk.path.clone()),
+                Some(unit_number),
+                error.to_string(),
+            )),
+        }
+    }
+}
+
+fn check_hunk_coverage(
+    catalog: &crate::hunks::Catalog,
+    assignments: &Assignments,
+    findings: &mut Vec<Finding>,
+) {
+    for path in assignments.hunks.keys() {
+        let Some(file) = catalog.paths.get(path) else {
+            continue;
+        };
+        for hunk in &file.info.hunks {
+            let owners = assignments.hunk_owners.get(&(path.clone(), hunk.index));
+            match owners.map(Vec::as_slice).unwrap_or_default() {
+                [] => findings.push(finding(
+                    "coverage.missing",
+                    Severity::Error,
+                    Some(path.clone()),
+                    None,
+                    format!("hunk {} of {path} appears in no unit", hunk.index),
+                )),
+                [_] => {}
+                owners => findings.push(finding(
+                    "coverage.duplicate",
+                    Severity::Error,
+                    Some(path.clone()),
+                    owners.first().copied(),
+                    format!("hunk {} of {path} is assigned more than once", hunk.index),
+                )),
+            }
+        }
+    }
+}
+
+fn check_coverage(
+    changed_paths: &BTreeSet<String>,
+    assignments: &Assignments,
+    findings: &mut Vec<Finding>,
+) {
+    for (path, units) in &assignments.paths {
+        if !changed_paths.contains(path) {
+            let mut seen_units = BTreeSet::new();
+            for unit in units {
+                if seen_units.insert(*unit) {
+                    findings.push(finding(
+                        "coverage.unknown",
+                        Severity::Error,
+                        Some(path.clone()),
+                        Some(*unit),
+                        format!("path {path} is not changed by the target"),
+                    ));
+                }
+            }
+        }
+        let distinct_units = units.iter().copied().collect::<BTreeSet<_>>();
+        if distinct_units.len() > 1 {
+            let listed = units
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            findings.push(finding(
+                "coverage.duplicate",
+                Severity::Error,
+                Some(path.clone()),
+                units.first().copied(),
+                format!("path {path} is assigned to units {listed}"),
+            ));
+        }
+    }
+    for (path, units) in &assignments.hunks {
+        if !changed_paths.contains(path) {
+            for unit in units {
+                findings.push(finding(
+                    "coverage.unknown",
+                    Severity::Error,
+                    Some(path.clone()),
+                    Some(*unit),
+                    format!("path {path} is not changed by the target"),
+                ));
+            }
+        }
+    }
+    for path in changed_paths {
+        if !assignments.paths.contains_key(path) && !assignments.hunks.contains_key(path) {
+            findings.push(finding(
+                "coverage.missing",
+                Severity::Error,
+                Some(path.clone()),
+                None,
+                format!("path {path} is changed by the target but appears in no unit"),
+            ));
+        }
+    }
+}
+
+fn check_repository_state(snapshot: &Snapshot, findings: &mut Vec<Finding>) {
+    if snapshot.head.is_none() {
+        findings.push(finding(
+            "repo.unborn",
+            Severity::Error,
+            None,
+            None,
+            "current branch has no HEAD commit",
+        ));
+    }
+    if snapshot.dirty {
+        findings.push(finding(
+            "repo.dirty",
+            Severity::Error,
+            None,
+            None,
+            "working copy is dirty",
+        ));
+    }
+    if snapshot.branch.is_none() {
+        findings.push(finding(
+            "repo.detached",
+            Severity::Error,
+            None,
+            None,
+            "HEAD is detached",
+        ));
+    }
+    if snapshot.parent_count == 0 {
+        findings.push(finding(
+            "repo.root",
+            Severity::Error,
+            None,
+            None,
+            "target is a root commit",
+        ));
+    } else if snapshot.parent_count > 1 {
+        findings.push(finding(
+            "repo.merge_target",
+            Severity::Error,
+            None,
+            None,
+            "target is a merge commit",
+        ));
+    }
+    if snapshot.parent_count == 1 && snapshot.target_parent.as_ref() != Some(&snapshot.base) {
+        findings.push(finding(
+            "repo.base_not_parent",
+            Severity::Error,
+            None,
+            None,
+            "single-commit replay requires the target's first parent as its base",
+        ));
+    }
+    if let Some(head) = &snapshot.head
+        && head != &snapshot.target
+    {
+        findings.push(finding(
+            "repo.target_not_head",
+            Severity::Error,
+            None,
+            None,
+            format!(
+                "target {} is not the current branch head {}",
+                snapshot.target, head
+            ),
+        ));
+    }
+}
+
+fn check_policy_consistency(policy: &Policy, findings: &mut Vec<Finding>) {
+    if policy.signoff
+        && policy
+            .deny_trailers
+            .iter()
+            .map(|trailer| trailer_name(trailer))
+            .any(|trailer| trailer == "signed-off-by")
+    {
+        findings.push(finding(
+            "policy.contradiction",
+            Severity::Error,
+            None,
+            None,
+            "policy.signoff adds Signed-off-by but deny_trailers forbids it",
+        ));
+    }
+}
+
+fn check_renames(
+    snapshot: &Snapshot,
+    assignments: &BTreeMap<String, Vec<usize>>,
+    findings: &mut Vec<Finding>,
+) {
+    let mut renames = snapshot.renames.clone();
+    renames.sort_unstable();
+    for (old_path, new_path) in &renames {
+        let Some(old_units) = assignments.get(old_path) else {
+            continue;
+        };
+        let Some(new_units) = assignments.get(new_path) else {
+            continue;
+        };
+        let old_set = old_units.iter().copied().collect::<BTreeSet<_>>();
+        let new_set = new_units.iter().copied().collect::<BTreeSet<_>>();
+        if old_set != new_set {
+            findings.push(finding(
+                "coverage.split_rename",
+                Severity::Error,
+                Some(new_path.clone()),
+                new_units.first().copied(),
+                format!(
+                    "rename {old_path} -> {new_path} is split across units {} and {}",
+                    format_units(&old_set),
+                    format_units(&new_set)
+                ),
+            ));
+        }
+    }
+}
+
+fn check_couples(
+    plan: &Plan,
+    changed_paths: &BTreeSet<String>,
+    assignments: &BTreeMap<String, Vec<usize>>,
+    findings: &mut Vec<Finding>,
+) {
+    const BUILT_IN: &[&[&str]] = &[
+        &["Cargo.toml", "Cargo.lock"],
+        &[
+            "package.json",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+        ],
+        &["pyproject.toml", "uv.lock", "poetry.lock"],
+    ];
+
+    let mut emitted = BTreeSet::<(String, String)>::new();
+    for group in BUILT_IN {
+        let mut by_directory = BTreeMap::<String, Vec<String>>::new();
+        for path in changed_paths {
+            if group.iter().any(|member| coupled_member(path, member)) {
+                by_directory
+                    .entry(directory(path).to_owned())
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+        for paths in by_directory.values() {
+            emit_coupled_pairs(paths, assignments, findings, &mut emitted);
+        }
+    }
+    for group in &plan.policy.couples {
+        let paths = changed_paths
+            .iter()
+            .filter(|path| group.iter().any(|member| *path == member))
+            .cloned()
+            .collect::<Vec<_>>();
+        emit_coupled_pairs(&paths, assignments, findings, &mut emitted);
+    }
+}
+
+fn emit_coupled_pairs(
+    paths: &[String],
+    assignments: &BTreeMap<String, Vec<usize>>,
+    findings: &mut Vec<Finding>,
+    emitted: &mut BTreeSet<(String, String)>,
+) {
+    let mut paths = paths.to_vec();
+    paths.sort_unstable();
+    paths.dedup();
+    for (left_index, left) in paths.iter().enumerate() {
+        let Some(left_unit) = assignments
+            .get(left)
+            .and_then(|units| units.first().copied())
+        else {
+            continue;
+        };
+        for right in paths.iter().skip(left_index + 1) {
+            let Some(right_unit) = assignments
+                .get(right)
+                .and_then(|units| units.first().copied())
+            else {
+                continue;
+            };
+            if left_unit != right_unit {
+                let pair = (left.clone(), right.clone());
+                if emitted.insert(pair) {
+                    findings.push(finding(
+                        "coverage.split_pair",
+                        Severity::Warn,
+                        Some(right.clone()),
+                        Some(right_unit),
+                        format!(
+                            "coupled paths {left} and {right} are assigned to units {left_unit} and {right_unit}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn coupled_member(path: &str, member: &str) -> bool {
+    if member.contains('/') {
+        path == member
+    } else {
+        path.rsplit('/').next() == Some(member)
+    }
+}
+
+fn directory(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn check_messages(plan: &Plan, findings: &mut Vec<Finding>) {
+    for (unit_offset, unit) in plan.units.iter().enumerate() {
+        check_unit_message(&plan.policy, unit, unit_offset + 1, findings);
+    }
+}
+
+fn check_unit_message(
+    policy: &Policy,
+    unit: &Unit,
+    unit_number: usize,
+    findings: &mut Vec<Finding>,
+) {
+    let message = unit.message.as_str();
+    let (subject, message_body) = split_subject_body(message);
+    let subject = subject.trim_end_matches('\r');
+    if message.contains('\n') || message.contains('\r') {
+        findings.push(finding(
+            "message.multiline",
+            Severity::Error,
+            None,
+            Some(unit_number),
+            "unit message must contain one subject line",
+        ));
+    }
+    if policy.subject_max > 0 && subject.chars().count() > policy.subject_max {
+        findings.push(finding(
+            "message.subject_too_long",
+            Severity::Error,
+            None,
+            Some(unit_number),
+            format!(
+                "subject is {} Unicode scalar values; maximum is {}",
+                subject.chars().count(),
+                policy.subject_max
+            ),
+        ));
+    }
+    let body = combine_body(message_body, unit.body.as_deref());
+    check_body_wrap(policy.body_wrap, &body, unit_number, findings);
+    check_style(policy.style, subject, unit_number, findings);
+    check_trailers(policy, &body, unit_number, findings);
+}
+
+fn check_body_wrap(body_wrap: usize, body: &str, unit_number: usize, findings: &mut Vec<Finding>) {
+    if body_wrap == 0 {
+        return;
+    }
+    for (line_number, line) in body.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        let length = line.chars().count();
+        if length > body_wrap {
+            findings.push(finding(
+                "message.body_wrap",
+                Severity::Error,
+                None,
+                Some(unit_number),
+                format!(
+                    "body line {} is {} Unicode scalar values; maximum is {}",
+                    line_number + 1,
+                    length,
+                    body_wrap
+                ),
+            ));
+        }
+    }
+}
+
+fn check_style(
+    style: MessageStyle,
+    subject: &str,
+    unit_number: usize,
+    findings: &mut Vec<Finding>,
+) {
+    match style {
+        MessageStyle::Conventional if !is_conventional(subject) => findings.push(finding(
+            "message.style",
+            Severity::Error,
+            None,
+            Some(unit_number),
+            "subject does not follow Conventional Commits grammar",
+        )),
+        MessageStyle::Imperative if !is_imperative(subject) => findings.push(finding(
+            "message.style",
+            Severity::Error,
+            None,
+            Some(unit_number),
+            "subject does not satisfy the conservative imperative lexical rule",
+        )),
+        MessageStyle::None | MessageStyle::Conventional | MessageStyle::Imperative => {}
+    }
+}
+
+fn check_trailers(policy: &Policy, body: &str, unit_number: usize, findings: &mut Vec<Finding>) {
+    let trailer_names = parse_final_trailers(body)
+        .iter()
+        .map(|trailer| trailer.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let required_names = policy
+        .require_trailers
+        .iter()
+        .map(|required| trailer_name(required))
+        .filter(|required| !required.is_empty())
+        .collect::<BTreeSet<_>>();
+    for required in required_names {
+        if !trailer_names.contains(&required) {
+            findings.push(finding(
+                "policy.missing_trailer",
+                Severity::Error,
+                None,
+                Some(unit_number),
+                format!("required trailer {required} is missing"),
+            ));
+        }
+    }
+    for denied in &policy.deny_trailers {
+        let denied = trailer_name(denied);
+        if !denied.is_empty() && trailer_names.contains(&denied) {
+            findings.push(finding(
+                "policy.forbidden_trailer",
+                Severity::Error,
+                None,
+                Some(unit_number),
+                format!("forbidden trailer {denied} is present"),
+            ));
+        }
+    }
+}
+
+fn finding(
+    code: &str,
+    severity: Severity,
+    path: Option<String>,
+    unit: Option<usize>,
+    message: impl Into<String>,
+) -> Finding {
+    Finding {
+        code: code.to_owned(),
+        severity,
+        path,
+        unit,
+        message: message.into(),
+    }
+}
+
+fn format_units(units: &BTreeSet<usize>) -> String {
+    units
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn split_subject_body(message: &str) -> (&str, &str) {
+    if let Some((subject, body)) = message.split_once('\n') {
+        (subject, body)
+    } else if let Some((subject, body)) = message.split_once('\r') {
+        (subject, body)
+    } else {
+        (message, "")
+    }
+}
+
+fn combine_body(message_body: &str, configured_body: Option<&str>) -> String {
+    match (message_body.is_empty(), configured_body) {
+        (true, None) => String::new(),
+        (true, Some(body)) => body.to_owned(),
+        (false, None) => message_body.to_owned(),
+        (false, Some(body)) => {
+            let mut combined = message_body.to_owned();
+            combined.push('\n');
+            combined.push_str(body);
+            combined
+        }
+    }
+}
+
+fn trailer_name(value: &str) -> String {
+    value
+        .split_once(':')
+        .map_or(value, |(name, _)| name)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn trailer_key(line: &str) -> Option<String> {
+    let (key, _) = line.split_once(':')?;
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    Some(key.to_ascii_lowercase())
+}
+
+fn parse_final_trailers(body: &str) -> Vec<String> {
+    final_trailer_block(body)
+        .iter()
+        .filter_map(|line| trailer_key(line))
+        .collect()
+}
+
+pub(crate) fn final_trailer_block(body: &str) -> Vec<&str> {
+    let mut lines = body.lines().collect::<Vec<_>>();
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+
+    // Start before the last trailer, skipping its continuation lines first.
+    // Walking backwards then includes preceding trailers and their
+    // continuations.  The first line must still be a trailer; an indented
+    // paragraph at the end is not a trailer block.
+    let mut end = lines.len();
+    while end > 0
+        && lines
+            .get(end - 1)
+            .is_some_and(|line| is_trailer_continuation(line))
+    {
+        end -= 1;
+    }
+    let Some(last_index) = end.checked_sub(1) else {
+        return Vec::new();
+    };
+    let Some(last) = lines.get(last_index) else {
+        return Vec::new();
+    };
+    if trailer_key(last).is_none() {
+        return Vec::new();
+    }
+    let mut start = last_index;
+    while start > 0 {
+        let Some(previous) = lines.get(start - 1) else {
+            return Vec::new();
+        };
+        if trailer_key(previous).is_some() || is_trailer_continuation(previous) {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    if start > 0 && !lines.get(start - 1).is_some_and(|line| line.is_empty()) {
+        return Vec::new();
+    }
+    if lines
+        .get(start)
+        .and_then(|line| trailer_key(line))
+        .is_none()
+    {
+        return Vec::new();
+    }
+    let Some(block) = lines.get(start..) else {
+        return Vec::new();
+    };
+
+    block.to_vec()
+}
+
+fn is_trailer_continuation(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t')
+}
+
+/// Return whether `subject` follows the Conventional Commits subject grammar.
+///
+/// This is intentionally the small grammar used by the planner's history
+/// threshold: a case-insensitive type, an optional non-empty scope, an optional `!`,
+/// a colon, and a non-empty description.  It does not attempt to validate a
+/// repository's type vocabulary.
+#[must_use]
+pub fn is_conventional(subject: &str) -> bool {
+    if subject.is_empty() || subject.contains(['\r', '\n']) {
+        return false;
+    }
+    let Some((prefix, description)) = subject.split_once(": ") else {
+        return false;
+    };
+    if description.is_empty() || description.contains(['\r', '\n']) {
+        return false;
+    }
+
+    let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
+    let (kind, scope) = if let Some((kind, rest)) = prefix.split_once('(') {
+        let Some(scope) = rest.strip_suffix(')') else {
+            return false;
+        };
+        (kind, Some(scope))
+    } else {
+        (prefix, None)
+    };
+    let mut kind_bytes = kind.bytes();
+    let Some(first) = kind_bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_alphabetic()
+        || !kind_bytes
+            .all(|byte| byte.is_ascii_alphabetic() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return false;
+    }
+    scope.is_none_or(|scope| {
+        !scope.is_empty()
+            && !scope
+                .chars()
+                .any(|character| matches!(character, '(' | ')' | '\r' | '\n'))
+    })
+}
+
+/// Conservative lexical approximation used for explicit imperative style.
+///
+/// This is not semantic analysis of natural-language mood. The checker only
+/// rejects a small list of unmistakable past, participle, and third-person
+/// forms commonly used in commit subjects.  Unknown words are accepted, so a
+/// plan is never presented as semantically understood when it was only checked
+/// lexically.
+fn is_imperative(subject: &str) -> bool {
+    let description = if is_conventional(subject) {
+        subject
+            .split_once(": ")
+            .map_or(subject, |(_, description)| description)
+    } else {
+        subject
+    };
+    let Some(first) = description.split_whitespace().next() else {
+        return false;
+    };
+    let first = first.trim_matches(|character: char| !character.is_alphabetic());
+    if first.is_empty() {
+        return false;
+    }
+    let first = first.to_lowercase();
+    !NON_IMPERATIVE.contains(&first.as_str())
+}
+
+const NON_IMPERATIVE: &[&str] = &[
+    "added",
+    "adding",
+    "changed",
+    "changing",
+    "created",
+    "creating",
+    "deleted",
+    "deleting",
+    "fixed",
+    "fixes",
+    "fixing",
+    "implemented",
+    "implementing",
+    "introduced",
+    "introducing",
+    "moved",
+    "moving",
+    "removed",
+    "removing",
+    "renamed",
+    "renaming",
+    "updated",
+    "updating",
+    "improved",
+    "improving",
+    "refactored",
+    "refactoring",
+    "reworked",
+    "reworking",
+    "uses",
+    "using",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::{Severity, check, is_conventional, parse_final_trailers};
+    use crate::model::{Hunk, Meta, Plan, Policy, Unit};
+    use gitmonger_vcs::{ChangedEntry, Snapshot, TreeEntry};
+
+    fn snapshot(paths: &[&str]) -> Snapshot {
+        Snapshot {
+            head: Some("target".to_owned()),
+            branch: Some("main".to_owned()),
+            target: "target".to_owned(),
+            base: "base".to_owned(),
+            target_tree: "target-tree".to_owned(),
+            base_tree: "base-tree".to_owned(),
+            parent_count: 1,
+            target_parent: Some("base".into()),
+            dirty: false,
+            changes: paths
+                .iter()
+                .map(|path| ChangedEntry {
+                    path: (*path).to_owned(),
+                    before: None,
+                    after: Some(TreeEntry {
+                        oid: "blob".to_owned(),
+                        mode: 0o100_644,
+                    }),
+                })
+                .collect(),
+            renames: Vec::new(),
+            subjects: Vec::new(),
+        }
+    }
+
+    fn plan(units: Vec<Unit>) -> Plan {
+        Plan {
+            meta: Meta {
+                target: "target".to_owned(),
+                base: "base".to_owned(),
+                timestamps: crate::model::Timestamps::Preserve,
+                schedule: None,
+            },
+            policy: Policy::default(),
+            units,
+        }
+    }
+
+    fn unit(paths: &[&str]) -> Unit {
+        Unit {
+            message: "add files".to_owned(),
+            body: None,
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            hunks: Vec::new(),
+        }
+    }
+
+    fn hunk_unit(path: &str) -> Unit {
+        Unit {
+            message: "add hunk".to_owned(),
+            body: None,
+            paths: Vec::new(),
+            hunks: vec![Hunk {
+                path: path.to_owned(),
+                index: 1,
+                fingerprint: "12345678".to_owned(),
+                lines: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn conventional_grammar_accepts_common_forms() {
+        assert!(is_conventional("Feat: add a thing"));
+        assert!(is_conventional("FIX(Core)!: preserve bytes"));
+        assert!(is_conventional("feat: add a thing"));
+        assert!(is_conventional("fix(parser)!: handle EOF"));
+        assert!(is_conventional("build(ci/cargo): pin toolchain"));
+    }
+
+    #[test]
+    fn conventional_grammar_rejects_non_conventional_forms() {
+        assert!(!is_conventional("Add a thing"));
+        assert!(!is_conventional("feat: add\nmore"));
+        assert!(!is_conventional("feat(): add a thing"));
+    }
+
+    #[test]
+    fn trailers_require_the_final_git_block() {
+        assert_eq!(
+            parse_final_trailers("Body\n\nCo-Authored-By: A <a@example.com>\nSigned-off-by: A"),
+            vec!["co-authored-by", "signed-off-by"]
+        );
+        assert_eq!(
+            parse_final_trailers("Body\n\nCo-Authored-By: A\n continuation"),
+            vec!["co-authored-by"]
+        );
+        assert!(parse_final_trailers("Body\nCo-Authored-By: A").is_empty());
+        assert!(parse_final_trailers("A body line: with a colon").is_empty());
+    }
+
+    #[test]
+    fn complete_coverage_is_ok() {
+        let report = check(
+            &plan(vec![unit(&["a"]), unit(&["b"])]),
+            &snapshot(&["a", "b"]),
+        );
+        assert!(report.ok());
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(report.summary.units, 2);
+        assert_eq!(report.summary.paths, 2);
+        assert_eq!(report.summary.assigned, 2);
+    }
+
+    #[test]
+    fn coverage_reports_missing_unknown_and_same_unit_duplicate() {
+        let report = check(
+            &plan(vec![unit(&["a", "a", "unknown"])]),
+            &snapshot(&["a", "b"]),
+        );
+        let codes = report
+            .findings
+            .iter()
+            .map(|finding| finding.code.as_str())
+            .collect::<Vec<_>>();
+        assert!(codes.contains(&"coverage.duplicate"));
+        assert!(codes.contains(&"coverage.unknown"));
+        assert!(codes.contains(&"coverage.missing"));
+        assert_eq!(report.summary.assigned, 1);
+        assert_eq!(report.exit_code(), 2);
+    }
+
+    #[test]
+    fn repository_error_precedes_coupling_warning() {
+        let mut state = snapshot(&["Cargo.toml", "Cargo.lock"]);
+        state.dirty = true;
+        let report = check(
+            &plan(vec![unit(&["Cargo.toml"]), unit(&["Cargo.lock"])]),
+            &state,
+        );
+        assert_eq!(report.exit_code(), 5);
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "repo.dirty" && finding.severity == Severity::Error
+        }));
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "coverage.split_pair" && finding.severity == Severity::Warn
+        }));
+    }
+
+    #[test]
+    fn repository_state_and_rename_findings_are_reported() {
+        let mut detached = snapshot(&["a"]);
+        detached.branch = None;
+        assert!(
+            check(&plan(vec![unit(&["a"])]), &detached)
+                .findings
+                .iter()
+                .any(|finding| finding.code == "repo.detached")
+        );
+
+        let mut merge = snapshot(&["a"]);
+        merge.parent_count = 2;
+        assert!(
+            check(&plan(vec![unit(&["a"])]), &merge)
+                .findings
+                .iter()
+                .any(|finding| finding.code == "repo.merge_target")
+        );
+
+        let mut below_head = snapshot(&["a"]);
+        below_head.head = Some("other".to_owned());
+        assert!(
+            check(&plan(vec![unit(&["a"])]), &below_head)
+                .findings
+                .iter()
+                .any(|finding| finding.code == "repo.target_not_head")
+        );
+
+        let mut renamed = snapshot(&["old", "new"]);
+        renamed.renames.push(("old".to_owned(), "new".to_owned()));
+        let report = check(&plan(vec![unit(&["old"]), unit(&["new"])]), &renamed);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.split_rename")
+        );
+    }
+
+    #[test]
+    fn hunk_paths_count_as_reserved_coverage_without_hunk_duplicates() {
+        let report = check(&plan(vec![hunk_unit("a")]), &snapshot(&["a"]));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "hunk.unsupported")
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.missing")
+        );
+        assert_eq!(report.summary.assigned, 1);
+
+        let repeated = check(
+            &plan(vec![hunk_unit("a"), hunk_unit("a")]),
+            &snapshot(&["a"]),
+        );
+        assert!(
+            !repeated
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.duplicate")
+        );
+
+        let overlap = Unit {
+            message: "add hunk".to_owned(),
+            body: None,
+            paths: vec!["a".to_owned()],
+            hunks: vec![Hunk {
+                path: "a".to_owned(),
+                index: 1,
+                fingerprint: "12345678".to_owned(),
+                lines: None,
+            }],
+        };
+        let overlap_report = check(&plan(vec![overlap]), &snapshot(&["a"]));
+        assert!(
+            overlap_report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.duplicate")
+        );
+    }
+
+    #[test]
+    fn explicit_couples_can_span_directories() {
+        let mut input = plan(vec![unit(&["src/a.rs"]), unit(&["tests/a.rs"])]);
+        input.policy.couples = vec![vec!["src/a.rs".to_owned(), "tests/a.rs".to_owned()]];
+        let report = check(&input, &snapshot(&["src/a.rs", "tests/a.rs"]));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.split_pair")
+        );
+    }
+
+    #[test]
+    fn built_in_couples_remain_directory_local() {
+        let input = plan(vec![unit(&["one/Cargo.toml"]), unit(&["two/Cargo.lock"])]);
+        let report = check(&input, &snapshot(&["one/Cargo.toml", "two/Cargo.lock"]));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.split_pair")
+        );
+    }
+
+    #[test]
+    fn signoff_and_denied_trailer_is_a_policy_contradiction() {
+        let mut input = plan(vec![unit(&["a"])]);
+        input.policy.signoff = true;
+        input.policy.deny_trailers = vec!["Signed-off-by".to_owned()];
+        let report = check(&input, &snapshot(&["a"]));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "policy.contradiction")
+        );
+    }
+
+    #[test]
+    fn catalog_checks_each_spine_hunk_and_same_unit_duplicates() {
+        use gitmonger_vcs::{Storage, VcsBackend, Writer};
+
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("fixture");
+        let mut plan = crate::model::parse(fixture.reference_plan(), crate::PlanFormat::Toml)
+            .expect("reference plan");
+        let backend = Writer::open(fixture.fixture().repository().path(), Storage::Memory)
+            .expect("memory backend");
+        let snapshot = backend
+            .inspect(&plan.meta.target, &plan.meta.base)
+            .expect("snapshot");
+        let catalog = crate::hunks::Catalog::read(&backend, &snapshot).expect("catalog");
+        let spine = catalog.paths.get("src/lib.rs").expect("spine");
+        assert_eq!(spine.info.hunks.len(), 4);
+        for (unit, available) in plan.units.iter_mut().zip(&spine.info.hunks) {
+            unit.paths.retain(|path| path != "src/lib.rs");
+            unit.hunks.push(Hunk {
+                path: "src/lib.rs".into(),
+                index: available.index,
+                fingerprint: available.fingerprint.clone(),
+                lines: None,
+            });
+        }
+        let report = super::check_with_catalog(&plan, &snapshot, &catalog);
+        assert!(report.ok(), "{:?}", report.findings);
+
+        let mut missing = plan.clone();
+        missing.units.pop();
+        assert!(
+            super::check_with_catalog(&missing, &snapshot, &catalog)
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.missing"
+                    && finding.path.as_deref() == Some("src/lib.rs"))
+        );
+        let first = plan.units.first_mut().expect("unit");
+        first.hunks.push(first.hunks.first().expect("hunk").clone());
+        assert!(
+            super::check_with_catalog(&plan, &snapshot, &catalog)
+                .findings
+                .iter()
+                .any(|finding| finding.code == "coverage.duplicate" && finding.unit == Some(1))
+        );
+        first_hunk_is_stale(&mut plan, &snapshot, &catalog);
+    }
+
+    fn first_hunk_is_stale(plan: &mut Plan, snapshot: &Snapshot, catalog: &crate::hunks::Catalog) {
+        plan.units
+            .first_mut()
+            .expect("unit")
+            .hunks
+            .first_mut()
+            .expect("hunk")
+            .fingerprint = "00000000".into();
+        assert!(
+            super::check_with_catalog(plan, snapshot, catalog)
+                .findings
+                .iter()
+                .any(|finding| finding.code == "hunk.stale" && finding.unit == Some(1))
+        );
+    }
+}

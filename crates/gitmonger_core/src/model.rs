@@ -1,0 +1,818 @@
+//! The version-one plan model and its canonical text formats.
+//!
+//! Parsing deliberately has two stages.  The TOML or JSON parser first checks
+//! syntax, then Serde converts the generic value into the strongly typed plan.
+//! A syntactically valid value with a missing, wrongly typed, or unknown field
+//! is therefore reported as a schema error.
+
+use std::fmt;
+use std::path::Path;
+
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use thiserror::Error;
+
+/// The text format used by a plan file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlanFormat {
+    /// TOML, the review-oriented house format.
+    Toml,
+    /// JSON, the machine-oriented format.
+    Json,
+}
+
+impl PlanFormat {
+    /// Resolve a format from a file extension.
+    ///
+    /// The leading dot is optional, and ASCII case is ignored.  Unknown or
+    /// empty extensions return `None`.
+    #[must_use]
+    pub fn from_extension(extension: &str) -> Option<Self> {
+        let extension = extension.strip_prefix('.').unwrap_or(extension);
+        if extension.eq_ignore_ascii_case("toml") {
+            Some(Self::Toml)
+        } else if extension.eq_ignore_ascii_case("json") {
+            Some(Self::Json)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve a format from the final extension of a path.
+    #[must_use]
+    pub fn from_path(path: impl AsRef<Path>) -> Option<Self> {
+        path.as_ref()
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(Self::from_extension)
+    }
+
+    /// Return the canonical extension without a leading dot.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Toml => "toml",
+            Self::Json => "json",
+        }
+    }
+}
+
+impl fmt::Display for PlanFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Toml => "TOML",
+            Self::Json => "JSON",
+        })
+    }
+}
+
+/// An error while parsing or serialising a plan.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ParseError {
+    /// The input is not valid TOML or JSON syntax.
+    #[error("invalid {format} syntax: {message}")]
+    Syntax {
+        /// The format whose parser rejected the input.
+        format: PlanFormat,
+        /// The parser's diagnostic.
+        message: String,
+    },
+    /// The input is syntactically valid but does not match the plan schema.
+    #[error("invalid {format} plan schema: {message}")]
+    Schema {
+        /// The format whose value could not be converted to a plan.
+        format: PlanFormat,
+        /// The conversion diagnostic.
+        message: String,
+    },
+    /// A typed plan could not be rendered in the requested format.
+    #[error("could not serialise {format} plan: {message}")]
+    Serialization {
+        /// The format serializer that failed.
+        format: PlanFormat,
+        /// The serializer's diagnostic.
+        message: String,
+    },
+}
+
+impl ParseError {
+    /// Return whether this is a syntax error from the text parser.
+    #[must_use]
+    pub const fn is_syntax(&self) -> bool {
+        matches!(self, Self::Syntax { .. })
+    }
+
+    /// Return whether this is a parseable-but-schema-invalid input.
+    #[must_use]
+    pub const fn is_schema(&self) -> bool {
+        matches!(self, Self::Schema { .. })
+    }
+}
+
+/// A plan for splitting one target commit into ordered units.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    /// The target commit and timestamp policy.
+    pub meta: Meta,
+    /// Commit and gate policy.  Omitted policy uses [`Policy::default`].
+    #[serde(default)]
+    pub policy: Policy,
+    /// Ordered units.  The wire key is singular `unit` to match TOML's
+    /// `[[unit]]` array-of-tables syntax.
+    #[serde(rename = "unit")]
+    pub units: Vec<Unit>,
+}
+
+/// Plan target and timestamp selection.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Meta {
+    /// Commit or range being split.
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
+    pub target: String,
+    /// Parent or range base.  `auto` selects the target's parent.
+    #[serde(default = "default_base")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    pub base: String,
+    /// Timestamp handling for the generated commits.
+    #[serde(default)]
+    pub timestamps: Timestamps,
+    /// Author-written schedule file used by [`Timestamps::Schedule`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+}
+
+/// Timestamp policy for generated commits.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Timestamps {
+    /// Preserve the source commit's timestamps.
+    #[default]
+    Preserve,
+    /// Use the creation clock, clamped monotonically by the replayer.
+    Now,
+    /// Read author-written timestamps from [`Meta::schedule`].
+    Schedule,
+}
+
+/// Commit policy and gate configuration.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    /// Whether signing is explicitly enabled or disabled.  `None` follows
+    /// Git's signing configuration.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sign: Option<bool>,
+    /// Signing backend.
+    pub signer: Signer,
+    /// Add a `Signed-off-by` trailer.
+    pub signoff: bool,
+    /// Subject style to enforce during checking.
+    pub style: MessageStyle,
+    /// Maximum body line width.
+    pub body_wrap: usize,
+    /// Maximum subject width; zero means no limit.
+    pub subject_max: usize,
+    /// Trailer names that must be present.
+    pub require_trailers: Vec<String>,
+    /// Trailer names that must not be present.
+    pub deny_trailers: Vec<String>,
+    /// Path groups that should remain in one unit.
+    pub couples: Vec<Vec<String>>,
+    /// Gate command argv, passed directly without a shell.
+    pub gate: Vec<String>,
+    /// One author identity for a multi-author range (reserved for P4).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            sign: None,
+            signer: Signer::Gix,
+            signoff: false,
+            style: MessageStyle::None,
+            body_wrap: 80,
+            subject_max: 0,
+            require_trailers: Vec::new(),
+            deny_trailers: Vec::new(),
+            couples: Vec::new(),
+            gate: Vec::new(),
+            author: None,
+        }
+    }
+}
+
+/// Signing backend selected by [`Policy`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Signer {
+    /// Native gix signing.
+    #[default]
+    Gix,
+    /// Git's `commit-tree -S` signing path.
+    Git,
+}
+
+/// Subject style enforced by the plan.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageStyle {
+    /// Do not enforce a subject style.
+    #[default]
+    None,
+    /// Conventional Commits style.
+    Conventional,
+    /// Imperative mood style.
+    Imperative,
+}
+
+/// One ordered commit in a plan.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unit {
+    /// Commit subject.
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
+    pub message: String,
+    /// Optional commit body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Paths copied into this unit from the target tree.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// Reserved hunk references.  P1 parsing accepts their shape; checking
+    /// rejects them until the P3 hunk implementation lands.
+    #[serde(default)]
+    pub hunks: Vec<Hunk>,
+}
+
+/// A stable reference to one hunk in a path's target diff.
+///
+/// Indices are one-based within the path's diff.  The fingerprint is the
+/// first eight lowercase hexadecimal characters of the hunk content's SHA-256
+/// digest.  A new-side line range is accepted as a reserved sugar form and
+/// carried in `lines` until checking resolves it to an index.  Hunk
+/// application is intentionally outside this read-only model phase.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(with = "HunkSchema"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hunk {
+    /// Repository-relative path containing the hunk.
+    pub path: String,
+    /// One-based hunk index within the path's diff.
+    ///
+    /// A value of zero marks the reserved line-range form, which is carried in
+    /// [`Hunk::lines`].
+    pub index: usize,
+    /// Eight-character lowercase hexadecimal SHA-256 prefix.  Empty when
+    /// `lines` carries the reserved line-range form.
+    pub fingerprint: String,
+    /// Optional new-side line range sugar, for example `12-14`.
+    pub lines: Option<String>,
+}
+
+impl Serialize for Hunk {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if self.path.is_empty() {
+            return Err(serde::ser::Error::custom("hunk path must not be empty"));
+        }
+        if let Some(lines) = &self.lines {
+            if !valid_line_range_shape(lines) {
+                return Err(serde::ser::Error::custom(
+                    "hunk line range must contain positive integers",
+                ));
+            }
+            if self.index != 0 || !self.fingerprint.is_empty() {
+                return Err(serde::ser::Error::custom(
+                    "line-range hunk cannot also carry an index or fingerprint",
+                ));
+            }
+            let mut state = serializer.serialize_struct("Hunk", 2)?;
+            state.serialize_field("path", &self.path)?;
+            state.serialize_field("lines", lines)?;
+            state.end()
+        } else {
+            if self.index == 0 || !valid_fingerprint(&self.fingerprint) {
+                return Err(serde::ser::Error::custom(
+                    "indexed hunk requires a one-based index and an eight-character lowercase hexadecimal fingerprint",
+                ));
+            }
+            let mut state = serializer.serialize_struct("Hunk", 3)?;
+            state.serialize_field("path", &self.path)?;
+            state.serialize_field("index", &self.index)?;
+            state.serialize_field("fingerprint", &self.fingerprint)?;
+            state.end()
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Hunk {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawHunk::deserialize(deserializer)?;
+        match (raw.index, raw.fingerprint, raw.lines) {
+            (Some(index), Some(fingerprint), None)
+                if index > 0 && valid_fingerprint(&fingerprint) =>
+            {
+                Ok(Self {
+                    path: raw.path,
+                    index,
+                    fingerprint,
+                    lines: None,
+                })
+            }
+            (None, None, Some(lines)) if valid_line_range_shape(&lines) => Ok(Self {
+                path: raw.path,
+                index: 0,
+                fingerprint: String::new(),
+                lines: Some(lines),
+            }),
+            _ => Err(<D::Error as serde::de::Error>::custom(
+                "hunk must contain either index and fingerprint or lines",
+            )),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHunk {
+    #[serde(deserialize_with = "deserialize_non_empty_string")]
+    path: String,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    index: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    fingerprint: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_present_non_null")]
+    lines: Option<String>,
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)]
+enum HunkSchema {
+    Indexed(IndexedHunkSchema),
+    Lines(LinesHunkSchema),
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct IndexedHunkSchema {
+    #[schemars(length(min = 1))]
+    path: String,
+    #[schemars(range(min = 1))]
+    index: usize,
+    #[schemars(length(min = 8, max = 8), pattern(r"^[0-9a-f]{8}$"))]
+    fingerprint: String,
+}
+
+#[cfg(feature = "schema")]
+#[derive(schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+struct LinesHunkSchema {
+    #[schemars(length(min = 1))]
+    path: String,
+    // ECMAScript `$` also matches before a final newline; require the actual end.
+    #[schemars(pattern(r"^[1-9][0-9]*-[1-9][0-9]*(?![\s\S])"))]
+    lines: String,
+}
+
+/// Parse a plan after syntax and schema validation.
+///
+/// The generic-value pass is intentional: parser failures become
+/// [`ParseError::Syntax`], while Serde conversion failures become
+/// [`ParseError::Schema`].
+///
+/// # Errors
+///
+/// Returns [`ParseError::Syntax`] for malformed TOML or JSON and
+/// [`ParseError::Schema`] for a parseable value that does not match the plan
+/// schema.
+pub fn parse(text: &str, format: PlanFormat) -> Result<Plan, ParseError> {
+    match format {
+        PlanFormat::Toml => {
+            let value =
+                toml::from_str::<toml::Value>(text).map_err(|error| ParseError::Syntax {
+                    format,
+                    message: error.to_string(),
+                })?;
+            value
+                .try_into()
+                .map_err(|error: toml::de::Error| ParseError::Schema {
+                    format,
+                    message: error.to_string(),
+                })
+                .and_then(|plan| {
+                    validate_plan(&plan)
+                        .map_err(|message| ParseError::Schema { format, message })?;
+                    Ok(plan)
+                })
+        }
+        PlanFormat::Json => {
+            let value = serde_json::from_str::<serde_json::Value>(text).map_err(|error| {
+                ParseError::Syntax {
+                    format,
+                    message: error.to_string(),
+                }
+            })?;
+            serde_json::from_value(value)
+                .map_err(|error| ParseError::Schema {
+                    format,
+                    message: error.to_string(),
+                })
+                .and_then(|plan| {
+                    validate_plan(&plan)
+                        .map_err(|message| ParseError::Schema { format, message })?;
+                    Ok(plan)
+                })
+        }
+    }
+}
+
+/// Render a plan as canonical TOML.
+///
+/// # Errors
+///
+/// Returns [`ParseError::Schema`] for an invalid typed plan or
+/// [`ParseError::Serialization`] if TOML cannot represent a valid plan.
+pub fn to_toml(plan: &Plan) -> Result<String, ParseError> {
+    validate_plan(plan).map_err(|message| ParseError::Schema {
+        format: PlanFormat::Toml,
+        message,
+    })?;
+    toml::to_string(plan).map_err(|error| ParseError::Serialization {
+        format: PlanFormat::Toml,
+        message: error.to_string(),
+    })
+}
+
+/// Render a plan as canonical pretty-printed JSON.
+///
+/// # Errors
+///
+/// Returns [`ParseError::Schema`] for an invalid typed plan or
+/// [`ParseError::Serialization`] if JSON cannot serialize a valid plan.
+pub fn to_json(plan: &Plan) -> Result<String, ParseError> {
+    validate_plan(plan).map_err(|message| ParseError::Schema {
+        format: PlanFormat::Json,
+        message,
+    })?;
+    serde_json::to_string_pretty(plan).map_err(|error| ParseError::Serialization {
+        format: PlanFormat::Json,
+        message: error.to_string(),
+    })
+}
+
+fn default_base() -> String {
+    String::from("auto")
+}
+
+fn validate_plan(plan: &Plan) -> Result<(), String> {
+    if plan.meta.target.is_empty() {
+        return Err(String::from("meta.target must not be empty"));
+    }
+    if plan.meta.base.is_empty() {
+        return Err(String::from("meta.base must not be empty"));
+    }
+    for (unit_index, unit) in plan.units.iter().enumerate() {
+        if unit.message.is_empty() {
+            return Err(format!("unit {} message must not be empty", unit_index + 1));
+        }
+        for (hunk_index, hunk) in unit.hunks.iter().enumerate() {
+            if hunk.path.is_empty() {
+                return Err(format!(
+                    "unit {} hunk {} path must not be empty",
+                    unit_index + 1,
+                    hunk_index + 1
+                ));
+            }
+            if let Some(lines) = &hunk.lines {
+                if !valid_line_range_shape(lines) {
+                    return Err(format!(
+                        "unit {} hunk {} line range must contain positive integers",
+                        unit_index + 1,
+                        hunk_index + 1
+                    ));
+                }
+                if hunk.index != 0 || !hunk.fingerprint.is_empty() {
+                    return Err(format!(
+                        "unit {} hunk {} mixes line range and indexed fields",
+                        unit_index + 1,
+                        hunk_index + 1
+                    ));
+                }
+            } else if hunk.index == 0 || !valid_fingerprint(&hunk.fingerprint) {
+                return Err(format!(
+                    "unit {} hunk {} requires a one-based index and an eight-character lowercase hexadecimal fingerprint",
+                    unit_index + 1,
+                    hunk_index + 1
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn valid_fingerprint(value: &str) -> bool {
+    value.len() == 8
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn valid_line_range_shape(value: &str) -> bool {
+    let Some((start, end)) = value.split_once('-') else {
+        return false;
+    };
+    is_canonical_positive_integer(start) && is_canonical_positive_integer(end)
+}
+
+fn is_canonical_positive_integer(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(b'1'..=b'9')) && bytes.all(|byte| byte.is_ascii_digit())
+}
+
+fn deserialize_non_empty_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(deserializer)?;
+    if value.is_empty() {
+        return Err(<D::Error as serde::de::Error>::custom(
+            "value must not be empty",
+        ));
+    }
+    Ok(value)
+}
+
+fn deserialize_present_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)?
+        .map(Some)
+        .ok_or_else(|| <D::Error as serde::de::Error>::custom("value must not be null"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL_TOML: &str = "[meta]\ntarget = \"target\"\n\n[[unit]]\nmessage = \"add file\"\npaths = [\"src/lib.rs\"]\n";
+
+    #[test]
+    fn omitted_fields_use_contract_defaults() {
+        let plan = parse(MINIMAL_TOML, PlanFormat::Toml).expect("minimal plan parses");
+        assert_eq!(plan.meta.base, "auto");
+        assert_eq!(plan.meta.timestamps, Timestamps::Preserve);
+        assert_eq!(plan.policy, Policy::default());
+        assert_eq!(plan.units[0].body, None);
+        assert!(plan.units[0].hunks.is_empty());
+    }
+
+    #[test]
+    fn syntax_and_schema_failures_are_distinct() {
+        let syntax = parse("[meta", PlanFormat::Toml).expect_err("malformed TOML fails");
+        assert!(syntax.is_syntax());
+        assert!(!syntax.is_schema());
+
+        let unknown = parse(
+            "{\"meta\":{\"target\":\"target\"},\"unit\":[],\"extra\":true}",
+            PlanFormat::Json,
+        )
+        .expect_err("unknown JSON field fails schema conversion");
+        assert!(unknown.is_schema());
+        assert!(!unknown.is_syntax());
+
+        let empty_target = parse("{\"meta\":{\"target\":\"\"},\"unit\":[]}", PlanFormat::Json)
+            .expect_err("empty target fails schema conversion");
+        assert!(empty_target.is_schema());
+
+        let empty_message = parse(
+            "{\"meta\":{\"target\":\"target\"},\"unit\":[{\"message\":\"\"}]}",
+            PlanFormat::Json,
+        )
+        .expect_err("empty subject fails schema conversion");
+        assert!(empty_message.is_schema());
+
+        let empty_base = parse(
+            "{\"meta\":{\"target\":\"target\",\"base\":\"\"},\"unit\":[]}",
+            PlanFormat::Json,
+        )
+        .expect_err("empty base fails schema conversion");
+        assert!(empty_base.is_schema());
+    }
+
+    #[test]
+    fn enum_and_hunk_shape_errors_are_schema_errors() {
+        let bad_enum = parse(
+            "[meta]\ntarget = \"target\"\ntimestamps = \"later\"\n\nunit = []\n",
+            PlanFormat::Toml,
+        )
+        .expect_err("unknown enum value fails schema conversion");
+        assert!(bad_enum.is_schema());
+
+        let bad_hunk = parse(
+            "{\"meta\":{\"target\":\"target\"},\"unit\":[{\"message\":\"m\",\"hunks\":[{\"path\":\"a\",\"index\":1,\"lines\":\"1-2\"}]}]}",
+            PlanFormat::Json,
+        )
+        .expect_err("alternate hunk shape is rejected");
+        assert!(bad_hunk.is_schema());
+    }
+
+    #[test]
+    fn hunk_index_is_one_based() {
+        let error = parse(
+            "{\"meta\":{\"target\":\"target\"},\"unit\":[{\"message\":\"m\",\"hunks\":[{\"path\":\"a\",\"index\":0,\"fingerprint\":\"deadbeef\"}]}]}",
+            PlanFormat::Json,
+        )
+        .expect_err("zero hunk index is invalid");
+        assert!(error.is_schema());
+    }
+
+    #[test]
+    fn fingerprint_and_line_range_constraints_are_schema_errors() {
+        for fingerprint in ["xyz", "deadbee", "deadbeeg", "DEADBEEF"] {
+            let text = format!(
+                "{{\"meta\":{{\"target\":\"target\"}},\"unit\":[{{\"message\":\"m\",\"hunks\":[{{\"path\":\"a\",\"index\":1,\"fingerprint\":\"{fingerprint}\"}}]}}]}}"
+            );
+            assert!(parse(&text, PlanFormat::Json).is_err(), "{fingerprint}");
+        }
+        for lines in ["0-2", "1-2-3", "1-", "-2", "01-2"] {
+            let text = format!(
+                "{{\"meta\":{{\"target\":\"target\"}},\"unit\":[{{\"message\":\"m\",\"hunks\":[{{\"path\":\"a\",\"lines\":\"{lines}\"}}]}}]}}"
+            );
+            assert!(parse(&text, PlanFormat::Json).is_err(), "{lines}");
+        }
+
+        let invalid_fingerprint = Hunk {
+            path: String::from("a"),
+            index: 1,
+            fingerprint: String::from("xyz"),
+            lines: None,
+        };
+        assert!(to_json(&single_hunk_plan(invalid_fingerprint)).is_err());
+        let missing_index = Hunk {
+            path: String::from("a"),
+            index: 0,
+            fingerprint: String::from("deadbeef"),
+            lines: None,
+        };
+        assert!(to_json(&single_hunk_plan(missing_index)).is_err());
+        let invalid_lines = Hunk {
+            path: String::from("a"),
+            index: 0,
+            fingerprint: String::new(),
+            lines: Some(String::from("1-2-3")),
+        };
+        assert!(to_toml(&single_hunk_plan(invalid_lines)).is_err());
+    }
+
+    #[test]
+    fn both_reserved_hunk_shapes_round_trip() {
+        let text = "{\"meta\":{\"target\":\"target\"},\"unit\":[{\"message\":\"m\",\"hunks\":[{\"path\":\"a\",\"index\":1,\"fingerprint\":\"deadbeef\"},{\"path\":\"b\",\"lines\":\"12-14\"}]}]}";
+        let plan = parse(text, PlanFormat::Json).expect("both hunk shapes parse");
+        assert_eq!(plan.units[0].hunks[0].index, 1);
+        assert_eq!(plan.units[0].hunks[0].fingerprint, "deadbeef");
+        assert_eq!(plan.units[0].hunks[0].lines, None);
+        assert_eq!(plan.units[0].hunks[1].index, 0);
+        assert_eq!(plan.units[0].hunks[1].lines.as_deref(), Some("12-14"));
+        let json = to_json(&plan).expect("both hunk shapes serialise");
+        assert_eq!(
+            parse(&json, PlanFormat::Json).expect("hunk JSON round trip"),
+            plan
+        );
+        let toml = to_toml(&plan).expect("both hunk shapes serialise as TOML");
+        assert_eq!(
+            parse(&toml, PlanFormat::Toml).expect("hunk TOML round trip"),
+            plan
+        );
+
+        let mixed = parse(
+            "{\"meta\":{\"target\":\"target\"},\"unit\":[{\"message\":\"m\",\"hunks\":[{\"path\":\"a\",\"index\":1,\"fingerprint\":\"deadbeef\",\"lines\":\"12-14\"}]}]}",
+            PlanFormat::Json,
+        )
+        .expect_err("mixed hunk shapes are invalid");
+        assert!(mixed.is_schema());
+
+        let null_field = parse(
+            "{\"meta\":{\"target\":\"target\"},\"unit\":[{\"message\":\"m\",\"hunks\":[{\"path\":\"a\",\"index\":null,\"fingerprint\":\"deadbeef\"}]}]}",
+            PlanFormat::Json,
+        )
+        .expect_err("null hunk fields are invalid");
+        assert!(null_field.is_schema());
+
+        let invalid = Hunk {
+            path: String::new(),
+            index: 1,
+            fingerprint: String::from("deadbeef"),
+            lines: None,
+        };
+        assert!(to_json(&single_hunk_plan(invalid)).is_err());
+    }
+
+    #[test]
+    fn canonical_formats_round_trip() {
+        let plan = parse(MINIMAL_TOML, PlanFormat::Toml).expect("minimal plan parses");
+        let toml = to_toml(&plan).expect("plan serialises as TOML");
+        let json = to_json(&plan).expect("plan serialises as JSON");
+        assert_eq!(
+            parse(&toml, PlanFormat::Toml).expect("TOML round trip"),
+            plan
+        );
+        assert_eq!(
+            parse(&json, PlanFormat::Json).expect("JSON round trip"),
+            plan
+        );
+        assert_eq!(
+            to_toml(&parse(&toml, PlanFormat::Toml).expect("canonical TOML"))
+                .expect("canonical TOML serialisation"),
+            toml
+        );
+        assert_eq!(
+            to_json(&parse(&json, PlanFormat::Json).expect("canonical JSON"))
+                .expect("canonical JSON serialisation"),
+            json
+        );
+    }
+
+    #[test]
+    fn extensions_are_case_insensitive() {
+        assert_eq!(PlanFormat::from_extension(".TOML"), Some(PlanFormat::Toml));
+        assert_eq!(PlanFormat::from_extension("json"), Some(PlanFormat::Json));
+        assert_eq!(PlanFormat::from_path("plan.toml"), Some(PlanFormat::Toml));
+        assert_eq!(PlanFormat::from_path("plan.yaml"), None);
+    }
+
+    #[cfg(feature = "schema")]
+    #[test]
+    fn hunk_schema_is_strict_for_both_shapes() {
+        let schema = serde_json::to_value(schemars::schema_for!(Hunk)).expect("Hunk schema");
+        let variants = schema
+            .get("anyOf")
+            .and_then(serde_json::Value::as_array)
+            .expect("untagged Hunk schema variants");
+        assert_eq!(variants.len(), 2);
+        let definitions = schema
+            .get("$defs")
+            .and_then(serde_json::Value::as_object)
+            .expect("Hunk schema definitions");
+        assert!(variants.iter().all(|variant| {
+            variant
+                .get("$ref")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|reference| reference.strip_prefix("#/$defs/"))
+                .and_then(|name| definitions.get(name))
+                .and_then(|definition| definition.get("additionalProperties"))
+                == Some(&serde_json::Value::Bool(false))
+        }));
+        assert_eq!(
+            definitions["IndexedHunkSchema"]["properties"]["fingerprint"]["pattern"],
+            "^[0-9a-f]{8}$"
+        );
+        assert_eq!(
+            definitions["LinesHunkSchema"]["properties"]["lines"]["pattern"],
+            r"^[1-9][0-9]*-[1-9][0-9]*(?![\s\S])"
+        );
+    }
+
+    fn single_hunk_plan(hunk: Hunk) -> Plan {
+        Plan {
+            meta: Meta {
+                target: String::from("target"),
+                base: String::from("auto"),
+                timestamps: Timestamps::Preserve,
+                schedule: None,
+            },
+            policy: Policy::default(),
+            units: vec![Unit {
+                message: String::from("m"),
+                body: None,
+                paths: Vec::new(),
+                hunks: vec![hunk],
+            }],
+        }
+    }
+}

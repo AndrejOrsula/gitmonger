@@ -1,0 +1,33 @@
+[package]
+name = "gitmonger_cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gitmonger"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+clap.workspace = true
+gitmonger.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+shell-words.workspace = true
+sigpipe.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+gitmonger_fixtures.workspace = true
+tempfile.workspace = true

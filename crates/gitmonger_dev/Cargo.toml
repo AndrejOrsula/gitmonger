@@ -1,0 +1,20 @@
+[package]
+name = "gitmonger_dev"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "gitmonger-dev"
+path = "src/main.rs"
+
+[dependencies]
+gitmonger = { workspace = true, features = ["schema"] }
+schemars.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

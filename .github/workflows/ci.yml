@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gate:
+    name: Gate (pinned 1.92.0)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+      - name: Install mdformat
+        run: |
+          python3 -m venv "$RUNNER_TEMP/mdformat"
+          "$RUNNER_TEMP/mdformat/bin/pip" install --disable-pip-version-check mdformat==1.0.0
+          echo "$RUNNER_TEMP/mdformat/bin" >> "$GITHUB_PATH"
+      - name: Markdown format
+        run: mdformat --number --check docs
+      - name: Format
+        run: cargo +1.92.0 fmt --all --check
+      - name: Clippy
+        run: cargo +1.92.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo +1.92.0 test --workspace --all-targets --locked
+      - name: Generated schema
+        run: cargo +1.92.0 dev schema --check
+      - name: Documentation tests
+        run: cargo +1.92.0 test --workspace --doc
+      - name: Documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo +1.92.0 doc --workspace --no-deps --all-features
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.20.2
+          CARGO_DENY_ARCHIVE: cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/$CARGO_DENY_ARCHIVE"
+          install_dir="$RUNNER_TEMP/cargo-deny"
+          mkdir -p "$install_dir"
+          curl --fail --location --silent --show-error --output "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$CARGO_DENY_ARCHIVE"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$archive" | sha256sum --check --strict -
+          tar --extract --gzip --file "$archive" --strip-components=1 --directory "$install_dir"
+          echo "$install_dir" >> "$GITHUB_PATH"
+      - name: Dependency policy
+        run: cargo deny check
+      - name: Diff check
+        run: git diff --check
+
+  stable:
+    name: Gate (stable)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Format
+        run: cargo +stable fmt --all --check
+      - name: Clippy
+        run: cargo +stable clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo +stable test --workspace --all-targets --locked
+      - name: Generated schema
+        run: cargo +stable dev schema --check
+      - name: Documentation tests
+        run: cargo +stable test --workspace --doc
+      - name: Documentation
+        run: RUSTDOCFLAGS="-D warnings" cargo +stable doc --workspace --no-deps --all-features
+      - name: Install cargo-deny
+        env:
+          CARGO_DENY_VERSION: 0.20.2
+          CARGO_DENY_ARCHIVE: cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
+          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+        run: |
+          set -eu
+          archive="$RUNNER_TEMP/$CARGO_DENY_ARCHIVE"
+          install_dir="$RUNNER_TEMP/cargo-deny"
+          mkdir -p "$install_dir"
+          curl --fail --location --silent --show-error --output "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$CARGO_DENY_ARCHIVE"
+          printf '%s  %s\n' "$CARGO_DENY_SHA256" "$archive" | sha256sum --check --strict -
+          tar --extract --gzip --file "$archive" --strip-components=1 --directory "$install_dir"
+          echo "$install_dir" >> "$GITHUB_PATH"
+      - name: Dependency policy
+        run: cargo deny check
+      - name: Diff check
+        run: git diff --check
+
+  features:
+    name: Features (${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        package:
+          - gitmonger_core
+          - gitmonger_vcs
+          - gitmonger_lang
+          - gitmonger_plan
+          - gitmonger
+          - gitmonger_cli
+          - gitmonger_dev
+          - gitmonger_fixtures
+    steps:
+      - name: Check out
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Test without default features
+        run: cargo +stable test -p ${{ matrix.package }} --no-default-features --all-targets --locked
+      - name: Test all features
+        run: cargo +stable test -p ${{ matrix.package }} --all-features --all-targets --locked

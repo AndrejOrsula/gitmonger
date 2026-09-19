@@ -1,0 +1,1272 @@
+//! In-place working-copy checkout used by administrative replay operations.
+//!
+//! The object and reference writer owns this operation because checking out a
+//! tree is the one VCS operation that intentionally changes files outside the
+//! object database.  It is deliberately implemented with Git's `read-tree`
+//! command: this keeps index/work-tree semantics identical to Git while the
+//! repository and work-tree paths remain explicitly bound to the opened
+//! repository.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use crate::write::{BackendError, Storage, Writer};
+
+/// Redirect-like Git environment variables that must not choose a repository
+/// or index different from the one opened by [`Writer`].
+const REDIRECT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+];
+
+/// The repository state needed to restore `HEAD` after an in-place gate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckoutState {
+    /// The full object id that `HEAD` named when the state was captured.
+    pub head: String,
+    /// The full symbolic reference for `HEAD`, or `None` for detached `HEAD`.
+    pub branch: Option<String>,
+}
+
+/// Paths changed relative to a checkout target.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Dirty {
+    /// Tracked paths changed in the index or working copy.
+    pub tracked: Vec<PathBuf>,
+    /// Untracked and ignored paths present in the working copy.
+    pub untracked: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StatusKind {
+    Tracked,
+    Untracked,
+    Ignored,
+}
+
+impl Writer {
+    /// Return the current `HEAD` object and symbolic branch.
+    ///
+    /// This is read-only and is available for both persistent and memory
+    /// storage. An unborn `HEAD` cannot be used for an in-place gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a repository error when `HEAD` cannot be read, is unborn, or
+    /// contains a non-UTF-8 symbolic reference.
+    pub fn checkout_state(&self) -> Result<CheckoutState, BackendError> {
+        let head = self
+            .repo
+            .head()
+            .map_err(|source| BackendError::Repository {
+                code: "repo.head".to_owned(),
+                message: format!("could not read HEAD: {source}"),
+            })?;
+        let head_id = head.id().ok_or_else(|| {
+            BackendError::new(
+                "repo.unborn",
+                "cannot capture checkout state for an unborn HEAD",
+            )
+        })?;
+        let branch = head
+            .referent_name()
+            .map(|name| std::str::from_utf8(name.as_bstr()))
+            .transpose()
+            .map_err(|source| {
+                BackendError::new(
+                    "repo.non_utf8_path",
+                    format!("HEAD symbolic reference is not UTF-8: {source}"),
+                )
+            })?
+            .map(ToOwned::to_owned);
+        Ok(CheckoutState {
+            head: head_id.to_string(),
+            branch,
+        })
+    }
+
+    /// Return the repository work-tree path.
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.no_worktree` for a bare repository.
+    pub fn work_dir(&self) -> Result<PathBuf, BackendError> {
+        self.repo.workdir().map(Path::to_owned).ok_or_else(|| {
+            BackendError::new(
+                "repo.no_worktree",
+                "in-place checkout requires a repository work-tree",
+            )
+        })
+    }
+
+    /// Check out `commit` into the repository work-tree on a detached `HEAD`.
+    ///
+    /// The current branch reference is never updated. Tracked changes are
+    /// rejected before Git is invoked; unrelated untracked and ignored files
+    /// remain in place. Git hooks are disabled for this administrative
+    /// checkout so a hook cannot become an implicit second gate.
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.dirty` for tracked changes, `repo.untracked_clobber` when
+    /// an untracked path conflicts with the target, or a repository/process
+    /// error when Git cannot complete the checkout.
+    pub fn checkout(&mut self, commit: &str) -> Result<(), BackendError> {
+        self.reject_checkout_memory("checkout")?;
+        let work_dir = self.work_dir()?;
+        let current = self.checkout_state()?;
+        let commit = self.resolve_checkout_commit(commit)?.to_string();
+        let dirty = self.dirtied_against(&current.head)?;
+        if !dirty.tracked.is_empty() {
+            return Err(BackendError::new(
+                "repo.dirty",
+                format!(
+                    "tracked paths are dirty before checkout: {}",
+                    format_paths(&dirty.tracked)
+                ),
+            ));
+        }
+        self.refuse_untracked_clobber(&commit, &work_dir)?;
+        self.checkout_detached(&commit)
+    }
+
+    /// Return tracked and untracked paths relative to `commit`.
+    ///
+    /// Staged, unstaged, and deleted tracked paths are reported in `tracked`.
+    /// A staged addition absent from `commit` is tracked for this purpose; the
+    /// restore operation removes its index entry while preserving its bytes as
+    /// untracked output. Ignored paths are included in `untracked` so every
+    /// checkout can protect them from clobbering.
+    ///
+    /// # Errors
+    ///
+    /// Returns a repository error when Git status or diff output cannot be
+    /// read, or when a path is not valid UTF-8 for the public path model.
+    pub fn dirtied_against(&self, commit: &str) -> Result<Dirty, BackendError> {
+        let work_dir = self.work_dir()?;
+        let commit = self.resolve_checkout_commit(commit)?.to_string();
+        let status_matches_head = self
+            .checkout_state()
+            .ok()
+            .is_some_and(|state| state.head == commit);
+        let mut tracked = BTreeSet::new();
+        for cached in [false, true] {
+            let args = diff_args(&commit, cached);
+            for path in split_nul(&self.git_bytes(&work_dir, args)?) {
+                tracked.insert(path_from_bytes(path)?);
+            }
+        }
+
+        let mut untracked = BTreeSet::new();
+        let status = self.git_bytes(
+            &work_dir,
+            [
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "-z",
+            ],
+        )?;
+        for (kind, path) in status_entries(&status) {
+            match kind {
+                StatusKind::Tracked if status_matches_head => {
+                    tracked.insert(path_from_bytes(path)?);
+                }
+                StatusKind::Untracked | StatusKind::Ignored => {
+                    untracked.insert(path_from_bytes(path)?);
+                }
+                StatusKind::Tracked => {}
+            }
+        }
+        Ok(Dirty {
+            tracked: tracked.into_iter().collect(),
+            untracked: untracked.into_iter().collect(),
+        })
+    }
+
+    /// Restore selected tracked paths to `commit` in both index and work-tree.
+    ///
+    /// Paths absent from `commit` are removed from the index only, preserving
+    /// their working-copy bytes as untracked output. All other untracked and
+    /// ignored paths are left untouched. The operation refuses before writing
+    /// if any untracked path conflicts with the target tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns a repository error when the repository is bare, memory-backed,
+    /// the target is invalid, a path is invalid, an untracked path would be
+    /// clobbered, or Git rejects restoration.
+    pub fn restore_tracked(&mut self, commit: &str, paths: &[PathBuf]) -> Result<(), BackendError> {
+        self.reject_checkout_memory("restore_tracked")?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let work_dir = self.work_dir()?;
+        let commit = self.resolve_checkout_commit(commit)?.to_string();
+        self.refuse_untracked_clobber(&commit, &work_dir)?;
+        let target_paths = self.target_paths(&commit, &work_dir)?;
+        let mut present = Vec::new();
+        let mut absent = Vec::new();
+        let mut seen = BTreeSet::new();
+        for path in paths {
+            let path = path_to_git(path)?;
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if target_paths.iter().any(|target| {
+                target == path.as_bytes()
+                    || (target.starts_with(path.as_bytes())
+                        && target.get(path.len()) == Some(&b'/'))
+            }) {
+                present.push(path);
+            } else {
+                absent.push(path);
+            }
+        }
+        if !present.is_empty() {
+            let mut args = vec![
+                "--literal-pathspecs".to_owned(),
+                "restore".to_owned(),
+                "--source".to_owned(),
+                commit.clone(),
+                "--staged".to_owned(),
+                "--worktree".to_owned(),
+                "--".to_owned(),
+            ];
+            args.extend(present);
+            self.git_bytes(&work_dir, args)?;
+        }
+        if !absent.is_empty() {
+            let mut args = vec![
+                "--literal-pathspecs".to_owned(),
+                "restore".to_owned(),
+                "--source".to_owned(),
+                commit,
+                "--staged".to_owned(),
+                "--".to_owned(),
+            ];
+            args.extend(absent);
+            self.git_bytes(&work_dir, args)?;
+        }
+        Ok(())
+    }
+
+    /// Restore the work-tree and original symbolic/detached `HEAD`.
+    ///
+    /// The original branch must still point at [`CheckoutState::head`]. The
+    /// branch is checked before and after the tree restore, and reattachment
+    /// uses a compare-and-swap edit of `HEAD`; the branch reference is never
+    /// written. Git hooks are disabled for the tree restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.branch_moved` or `repo.head_changed` when concurrent
+    /// state is detected, `repo.untracked_clobber` for a protected output, or
+    /// an explicit restoration error when the work-tree or `HEAD` edit fails.
+    pub fn restore_checkout(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
+        self.reject_checkout_memory("restore_checkout")?;
+        let work_dir = self.work_dir()?;
+        let original = self.resolve_checkout_commit(&state.head)?.to_string();
+        self.ensure_restore_head_shape(state)?;
+        if let Some(branch) = state.branch.as_deref() {
+            self.ensure_branch_matches(branch, &original)?;
+        }
+        let current = self.checkout_state()?;
+        if current.head != original {
+            let dirty = self.dirtied_against(&current.head)?;
+            if !dirty.tracked.is_empty() {
+                self.restore_tracked(&current.head, &dirty.tracked)?;
+            }
+        }
+        self.refuse_untracked_clobber(&original, &work_dir)?;
+        self.checkout_detached(&original)?;
+        if let Some(branch) = state.branch.as_deref() {
+            self.ensure_branch_matches(branch, &original)?;
+            self.restore_symbolic_head(branch, &original)?;
+        }
+        Ok(())
+    }
+
+    /// Replace the checked-out tree with `to`, using `from` as Git's known
+    /// current tree.
+    ///
+    /// `HEAD` remains symbolic when it was symbolic.  Git refuses tracked
+    /// changes that cannot be merged and this method performs an additional
+    /// path-level check so an untracked file is never overwritten by the
+    /// target tree.  The check allows unrelated untracked files to remain in
+    /// the work-tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns a repository error when the repository is bare, the target
+    /// cannot be inspected, an untracked path would be clobbered, or Git
+    /// rejects the index/work-tree update.
+    pub fn checkout_tree(&mut self, from: &str, to: &str) -> Result<(), BackendError> {
+        if self.storage == Storage::Memory {
+            return Err(BackendError::Unsupported {
+                operation: "checkout_tree".to_owned(),
+                message: "checkout_tree is unavailable in memory storage".to_owned(),
+            });
+        }
+        let work_dir = self.repo.workdir().ok_or_else(|| {
+            BackendError::new(
+                "repo.no_worktree",
+                "cannot check out a tree in a bare repository",
+            )
+        })?;
+        let from = self.resolve_tree_oid(from)?;
+        let to = self.resolve_tree_oid(to)?;
+        self.refuse_untracked_clobber(&to, work_dir)?;
+
+        let git_dir = self.repo.git_dir().to_owned();
+        let mut command = Command::new("git");
+        command
+            .arg("--git-dir")
+            .arg(&git_dir)
+            .arg("--work-tree")
+            .arg(work_dir)
+            .arg("read-tree")
+            .arg("-u")
+            .arg("-m")
+            .arg(&from)
+            .arg(&to)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .current_dir(work_dir);
+        for variable in REDIRECT_ENV {
+            command.env_remove(variable);
+        }
+
+        let output = command.output().map_err(|error| {
+            BackendError::new(
+                "repo.checkout",
+                format!("could not invoke Git read-tree: {error}"),
+            )
+        })?;
+        if output.status.success() {
+            return Ok(());
+        }
+
+        let detail = command_output(&output.stderr, &output.stdout);
+        let code = if detail.contains("local changes")
+            || detail.contains("not uptodate")
+            || detail.contains("not up-to-date")
+        {
+            "repo.dirty"
+        } else if detail.contains("would be overwritten by checkout")
+            || detail.contains("would be overwritten by merge")
+            || detail.contains("would be overwritten")
+        {
+            "repo.untracked_clobber"
+        } else {
+            "repo.checkout"
+        };
+        Err(BackendError::new(
+            code,
+            format!("Git read-tree {from} -> {to} failed: {detail}"),
+        ))
+    }
+
+    fn reject_checkout_memory(&self, operation: &str) -> Result<(), BackendError> {
+        if self.storage == Storage::Memory {
+            return Err(BackendError::Unsupported {
+                operation: operation.to_owned(),
+                message: format!("{operation} is unavailable in memory storage"),
+            });
+        }
+        Ok(())
+    }
+
+    fn resolve_checkout_commit(&self, revision: &str) -> Result<gix::ObjectId, BackendError> {
+        if revision.is_empty() {
+            return Err(BackendError::InvalidInput {
+                message: "revision is empty".to_owned(),
+            });
+        }
+        let id = self
+            .repo
+            .rev_parse_single(revision)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("revision `{revision}` could not be resolved: {source}"),
+            })?
+            .detach();
+        let object = self
+            .repo
+            .find_object(id)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("revision `{revision}` could not be read: {source}"),
+            })?;
+        object
+            .peel_to_commit()
+            .map(|commit| commit.id().detach())
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("revision `{revision}` is not a commit: {source}"),
+            })
+    }
+
+    fn checkout_detached(&self, commit: &str) -> Result<(), BackendError> {
+        let work_dir = self.work_dir()?;
+        let mut command = self.bound_git(&work_dir);
+        let hooks_path = self.repo.git_dir().join("HEAD");
+        if !hooks_path.is_file() {
+            return Err(BackendError::new(
+                "repo.hooks",
+                format!(
+                    "repository HEAD path is not a regular file: {}",
+                    hooks_path.display()
+                ),
+            ));
+        }
+        let hooks_path = hooks_path.to_str().ok_or_else(|| {
+            BackendError::new("repo.non_utf8_path", "repository hooks path is not UTF-8")
+        })?;
+        command
+            .arg("-c")
+            .arg(format!("core.hooksPath={hooks_path}"))
+            .arg("checkout")
+            .arg("--quiet")
+            .arg("--no-guess")
+            .arg("--detach")
+            .arg("--no-overwrite-ignore");
+        command
+            .arg(commit)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = command.output().map_err(|error| {
+            BackendError::new(
+                "repo.checkout",
+                format!("could not invoke Git checkout: {error}"),
+            )
+        })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let detail = command_output(&output.stderr, &output.stdout);
+        let code = if detail.contains("local changes")
+            || detail.contains("not uptodate")
+            || detail.contains("not up-to-date")
+        {
+            "repo.dirty"
+        } else if detail.contains("would be overwritten") {
+            "repo.untracked_clobber"
+        } else {
+            "repo.checkout"
+        };
+        Err(BackendError::new(
+            code,
+            format!("Git checkout to {commit} failed: {detail}"),
+        ))
+    }
+
+    fn target_paths(&self, commit: &str, work_dir: &Path) -> Result<Vec<Vec<u8>>, BackendError> {
+        let bytes = self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", commit])?;
+        Ok(split_nul(&bytes)
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect())
+    }
+
+    fn ensure_restore_head_shape(&self, state: &CheckoutState) -> Result<(), BackendError> {
+        let head = self
+            .repo
+            .head()
+            .map_err(|source| BackendError::Repository {
+                code: "repo.head".to_owned(),
+                message: format!("could not read HEAD before restoration: {source}"),
+            })?;
+        let branch = head
+            .referent_name()
+            .map(|name| std::str::from_utf8(name.as_bstr()))
+            .transpose()
+            .map_err(|source| {
+                BackendError::new(
+                    "repo.non_utf8_path",
+                    format!("HEAD symbolic reference is not UTF-8: {source}"),
+                )
+            })?;
+        let shape_changed = match (state.branch.as_deref(), branch) {
+            (Some(expected), Some(actual)) => expected != actual,
+            (Some(_) | None, None) => false,
+            (None, Some(_)) => true,
+        };
+        if shape_changed {
+            return Err(BackendError::new(
+                "repo.head_changed",
+                format!(
+                    "HEAD changed during gate: expected `{}`, found `{}`",
+                    state.branch.as_deref().unwrap_or("detached"),
+                    branch.unwrap_or("detached")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn ensure_branch_matches(&self, branch: &str, expected: &str) -> Result<(), BackendError> {
+        let mut reference = self
+            .repo
+            .try_find_reference(branch)
+            .map_err(|source| BackendError::Repository {
+                code: "repo.refs".to_owned(),
+                message: format!("could not read original branch `{branch}`: {source}"),
+            })?
+            .ok_or_else(|| {
+                BackendError::new(
+                    "repo.branch_moved",
+                    format!("original branch `{branch}` no longer exists"),
+                )
+            })?;
+        let actual = reference
+            .peel_to_id()
+            .map_err(|source| BackendError::Repository {
+                code: "repo.refs".to_owned(),
+                message: format!("could not resolve original branch `{branch}`: {source}"),
+            })?
+            .to_string();
+        if actual != expected {
+            return Err(BackendError::new(
+                "repo.branch_moved",
+                format!("original branch `{branch}` moved from `{expected}` to `{actual}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore_symbolic_head(&self, branch: &str, expected: &str) -> Result<(), BackendError> {
+        let head = self
+            .repo
+            .try_find_reference("HEAD")
+            .map_err(|source| BackendError::Repository {
+                code: "repo.head".to_owned(),
+                message: format!("could not read detached HEAD before restoration: {source}"),
+            })?
+            .ok_or_else(|| BackendError::new("repo.head", "HEAD reference is missing"))?;
+        let head_target = head.target();
+        let actual = head_target.try_id().ok_or_else(|| {
+            BackendError::new(
+                "repo.head_changed",
+                "HEAD became symbolic before restoration",
+            )
+        })?;
+        let expected_id = gix::ObjectId::from_hex(expected.as_bytes()).map_err(|source| {
+            BackendError::new(
+                "repo.invalid_object",
+                format!("invalid expected HEAD object `{expected}`: {source}"),
+            )
+        })?;
+        if actual != expected_id.as_ref() {
+            return Err(BackendError::new(
+                "repo.head_changed",
+                format!("HEAD moved from `{expected}` to `{actual}` during restoration"),
+            ));
+        }
+        let name = branch.to_owned().try_into().map_err(|source| {
+            BackendError::new("repo.head", format!("invalid branch `{branch}`: {source}"))
+        })?;
+        let head_name = "HEAD".to_owned().try_into().map_err(|source| {
+            BackendError::new("repo.head", format!("invalid HEAD name: {source}"))
+        })?;
+        let edit = gix::refs::transaction::RefEdit {
+            change: gix::refs::transaction::Change::Update {
+                log: gix::refs::transaction::LogChange {
+                    mode: gix::refs::transaction::RefLog::AndReference,
+                    force_create_reflog: false,
+                    message: "gitmonger restore checkout".into(),
+                },
+                expected: gix::refs::transaction::PreviousValue::MustExistAndMatch(
+                    gix::refs::Target::Object(actual.to_owned()),
+                ),
+                new: gix::refs::Target::Symbolic(name),
+            },
+            name: head_name,
+            deref: false,
+        };
+        self.repo
+            .edit_reference(edit)
+            .map(|_| ())
+            .map_err(|source| {
+                BackendError::new(
+                    "repo.head_restore",
+                    format!("could not reattach HEAD to `{branch}`: {source}"),
+                )
+            })
+    }
+
+    fn resolve_tree_oid(&self, value: &str) -> Result<String, BackendError> {
+        let id = self
+            .repo
+            .rev_parse_single(value)
+            .map_err(|error| {
+                BackendError::new(
+                    "repo.invalid_object",
+                    format!("checkout source `{value}` could not be resolved: {error}"),
+                )
+            })?
+            .detach();
+        let object = self.repo.find_object(id).map_err(|error| {
+            BackendError::new(
+                "repo.invalid_object",
+                format!("checkout source `{value}` could not be read: {error}"),
+            )
+        })?;
+        object
+            .peel_to_tree()
+            .map(|tree| tree.id.to_string())
+            .map_err(|error| {
+                BackendError::new(
+                    "repo.invalid_object",
+                    format!("checkout source `{value}` is not tree-like: {error}"),
+                )
+            })
+    }
+
+    fn refuse_untracked_clobber(
+        &self,
+        target: &str,
+        work_dir: &std::path::Path,
+    ) -> Result<(), BackendError> {
+        let status = self.git_bytes(
+            work_dir,
+            [
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "-z",
+            ],
+        )?;
+        let untracked = status_paths(&status);
+        if untracked.is_empty() {
+            return Ok(());
+        }
+        let target_paths =
+            self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", target])?;
+        let target_paths = split_nul(&target_paths);
+        for path in untracked {
+            if target_paths
+                .iter()
+                .any(|target_path| paths_conflict(path, target_path))
+            {
+                let path = String::from_utf8_lossy(path);
+                return Err(BackendError::new(
+                    "repo.untracked_clobber",
+                    format!("untracked path `{path}` would be overwritten by checkout"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn bound_git(&self, work_dir: &Path) -> Command {
+        let mut command = Command::new("git");
+        command
+            .arg("--git-dir")
+            .arg(self.repo.git_dir())
+            .arg("--work-tree")
+            .arg(work_dir)
+            .current_dir(work_dir);
+        for variable in REDIRECT_ENV {
+            command.env_remove(variable);
+        }
+        command
+    }
+
+    fn git_bytes<I, S>(&self, work_dir: &Path, args: I) -> Result<Vec<u8>, BackendError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.bound_git(work_dir);
+        for arg in args {
+            command.arg(arg.as_ref());
+        }
+        let output = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|error| {
+                BackendError::new("repo.checkout", format!("could not invoke Git: {error}"))
+            })?;
+        if !output.status.success() {
+            let detail = command_output(&output.stderr, &output.stdout);
+            return Err(BackendError::new(
+                "repo.checkout",
+                format!("Git command failed: {detail}"),
+            ));
+        }
+        Ok(output.stdout)
+    }
+}
+
+fn diff_args(commit: &str, cached: bool) -> Vec<String> {
+    let mut args = vec!["diff".to_owned()];
+    if cached {
+        args.push("--cached".to_owned());
+    }
+    args.extend([
+        "--name-only".to_owned(),
+        "--no-renames".to_owned(),
+        "--no-ext-diff".to_owned(),
+        "-z".to_owned(),
+        commit.to_owned(),
+        "--".to_owned(),
+    ]);
+    args
+}
+
+fn split_nul(bytes: &[u8]) -> Vec<&[u8]> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+fn status_paths(bytes: &[u8]) -> Vec<&[u8]> {
+    status_entries(bytes)
+        .into_iter()
+        .filter_map(|(kind, path)| match kind {
+            StatusKind::Untracked | StatusKind::Ignored => {
+                Some(path.strip_suffix(b"/").unwrap_or(path))
+            }
+            StatusKind::Tracked => None,
+        })
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+fn status_entries(bytes: &[u8]) -> Vec<(StatusKind, &[u8])> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter_map(|entry| {
+            if entry.len() < 3 || entry[2] != b' ' {
+                return None;
+            }
+            let kind = match &entry[..2] {
+                b"??" => StatusKind::Untracked,
+                b"!!" => StatusKind::Ignored,
+                _ => StatusKind::Tracked,
+            };
+            let path = entry
+                .get(3..)?
+                .strip_suffix(b"/")
+                .unwrap_or(entry.get(3..)?);
+            (!path.is_empty()).then_some((kind, path))
+        })
+        .collect()
+}
+
+fn path_from_bytes(path: &[u8]) -> Result<PathBuf, BackendError> {
+    let path = std::str::from_utf8(path).map_err(|source| {
+        BackendError::new(
+            "repo.non_utf8_path",
+            format!("Git returned a non-UTF-8 path: {source}"),
+        )
+    })?;
+    Ok(PathBuf::from(path))
+}
+
+fn path_to_git(path: &Path) -> Result<String, BackendError> {
+    let path = path.to_str().ok_or_else(|| {
+        BackendError::new("repo.non_utf8_path", "checkout path is not valid UTF-8")
+    })?;
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+        || path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+    {
+        return Err(BackendError::new(
+            "repo.path_conflict",
+            format!("invalid checkout path `{path}`"),
+        ));
+    }
+    Ok(path.to_owned())
+}
+
+fn format_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn paths_conflict(left: &[u8], right: &[u8]) -> bool {
+    left == right
+        || (left.len() < right.len()
+            && right.starts_with(left)
+            && right.get(left.len()) == Some(&b'/'))
+        || (right.len() < left.len()
+            && left.starts_with(right)
+            && left.get(right.len()) == Some(&b'/'))
+}
+
+fn command_output(stderr: &[u8], stdout: &[u8]) -> String {
+    let bytes = if stderr.is_empty() { stdout } else { stderr };
+    let text = String::from_utf8_lossy(bytes);
+    let text = text.trim();
+    if text.is_empty() {
+        "no diagnostic output".to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as StdError;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use gitmonger_fixtures::GitRepository;
+
+    use super::{CheckoutState, paths_conflict, status_paths};
+    use crate::write::{Storage, Writer};
+
+    type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
+
+    #[test]
+    fn detects_file_and_directory_untracked_collisions() {
+        assert!(paths_conflict(b"a", b"a"));
+        assert!(paths_conflict(b"a", b"a/b"));
+        assert!(paths_conflict(b"a/b", b"a"));
+        assert!(!paths_conflict(b"a", b"ab"));
+        assert!(!paths_conflict(b"a/b", b"a/c"));
+    }
+
+    #[test]
+    fn parses_untracked_and_ignored_status_records() {
+        let paths = status_paths(b"?? one.txt\0!! ignored.txt\0 M tracked.txt\0");
+        assert_eq!(paths, [b"one.txt".as_slice(), b"ignored.txt".as_slice()]);
+    }
+
+    #[test]
+    fn memory_writer_cannot_change_the_working_copy() -> Result {
+        let repository = GitRepository::new()?;
+        repository.write_file("tracked.txt", b"tracked\n")?;
+        repository.add_all()?;
+        repository.commit_at("initial", 1_700_000_000)?;
+        let mut writer = Writer::open(repository.path(), Storage::Memory)?;
+        let error = match writer.checkout_tree("HEAD", "HEAD") {
+            Ok(()) => return Err("memory storage unexpectedly allowed checkout".into()),
+            Err(error) => error,
+        };
+        if error.code() != "repo.unsupported" {
+            return Err(format!("unexpected error code: {}", error.code()).into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_untracked_target_path_is_not_clobbered() -> Result {
+        let repository = GitRepository::new()?;
+        repository.write_file("old.txt", b"old\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        repository.write_file(".gitignore", b"old.txt\n")?;
+        repository.write_file("new.txt", b"new\n")?;
+        repository.add_all()?;
+        let target = repository.commit_at("target", 1_700_000_001)?;
+        repository.write_file("old.txt", b"user\n")?;
+
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let error = match writer.checkout_tree(&target, &base) {
+            Ok(()) => return Err("checkout unexpectedly overwrote ignored content".into()),
+            Err(error) => error,
+        };
+        if error.code() != "repo.untracked_clobber" {
+            return Err(format!("unexpected error code: {}", error.code()).into());
+        }
+        if std::fs::read(repository.path().join("old.txt"))? != b"user\n" {
+            return Err("untracked content changed".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checkout_detaches_then_restores_symbolic_head_and_untracked_files() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.write_file(".gitignore", b"ignored.txt\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+            repository.write_file("output.log", b"gate output\n")?;
+            repository.write_file("ignored.txt", b"keep\n")?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            assert_eq!(state.head, target);
+            assert_eq!(state.branch.as_deref(), Some("refs/heads/main"));
+            writer.checkout(&base)?;
+            assert_eq!(repository.head_oid()?, base);
+            assert!(
+                repository
+                    .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .is_err()
+            );
+            assert_eq!(fs::read(repository.path().join("tracked.txt"))?, b"base\n");
+            assert_eq!(
+                fs::read(repository.path().join("output.log"))?,
+                b"gate output\n"
+            );
+            assert_eq!(fs::read(repository.path().join("ignored.txt"))?, b"keep\n");
+            assert_eq!(repository.rev_parse("refs/heads/main")?, target);
+
+            writer.restore_checkout(&state)?;
+            assert_eq!(repository.head_oid()?, target);
+            assert_eq!(
+                repository
+                    .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])?
+                    .trim(),
+                "main"
+            );
+            assert_eq!(
+                fs::read(repository.path().join("tracked.txt"))?,
+                b"target\n"
+            );
+            assert_eq!(
+                fs::read(repository.path().join("output.log"))?,
+                b"gate output\n"
+            );
+            assert_eq!(fs::read(repository.path().join("ignored.txt"))?, b"keep\n");
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn checkout_restores_an_original_detached_head() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+            repository.git(&["checkout", "--quiet", "--detach", &target])?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            assert_eq!(state.branch, None);
+            writer.checkout(&base)?;
+            writer.restore_checkout(&state)?;
+            assert_eq!(repository.head_oid()?, target);
+            assert!(
+                repository
+                    .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .is_err()
+            );
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn checkout_rejects_tracked_changes_but_allows_untracked_output() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+            repository.write_file("tracked.txt", b"user edit\n")?;
+            repository.write_file("output.log", b"untracked\n")?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let error = writer
+                .checkout(&target)
+                .expect_err("tracked edits must reject checkout");
+            assert_eq!(error.code(), "repo.dirty");
+            assert_eq!(repository.head_oid()?, target);
+            assert_eq!(
+                fs::read(repository.path().join("tracked.txt"))?,
+                b"user edit\n"
+            );
+
+            repository.write_file("tracked.txt", b"target\n")?;
+            writer.checkout(&base)?;
+            assert_eq!(repository.head_oid()?, base);
+            assert_eq!(
+                fs::read(repository.path().join("output.log"))?,
+                b"untracked\n"
+            );
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn dirtied_against_reports_index_worktree_deletion_and_untracked_paths() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("staged.txt", b"base\n")?;
+            repository.write_file("deleted.txt", b"delete me\n")?;
+            repository.write_file("unstaged.txt", b"base\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_000)?;
+            repository.write_file("staged.txt", b"staged\n")?;
+            repository.add_all()?;
+            repository.write_file("unstaged.txt", b"unstaged\n")?;
+            repository.git(&["rm", "--quiet", "--cached", "deleted.txt"])?;
+            repository.write_file("untracked.txt", b"untracked\n")?;
+
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let dirty = writer.dirtied_against(&target)?;
+            assert!(dirty.tracked.contains(&PathBuf::from("staged.txt")));
+            assert!(dirty.tracked.contains(&PathBuf::from("unstaged.txt")));
+            assert!(dirty.tracked.contains(&PathBuf::from("deleted.txt")));
+            assert!(dirty.untracked.contains(&PathBuf::from("untracked.txt")));
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn dirtied_against_uses_the_requested_commit_not_head_status() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+            repository.git(&["read-tree", "-m", "-u", &base])?;
+
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let dirty = writer.dirtied_against(&base)?;
+            assert!(dirty.tracked.is_empty());
+            assert!(dirty.untracked.is_empty());
+            assert_eq!(repository.head_oid()?, target);
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_tracked_restores_files_and_unstages_gate_additions() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("changed.txt", b"target\n")?;
+            repository.write_file("deleted.txt", b"restore\n")?;
+            repository.write_file("*.txt", b"literal\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_000)?;
+            repository.write_file("changed.txt", b"gate edit\n")?;
+            repository.remove_file("deleted.txt")?;
+            repository.write_file("*.txt", b"gate literal\n")?;
+            repository.write_file("gate-output.txt", b"keep as output\n")?;
+            repository.write_file("user-output.txt", b"user\n")?;
+            repository.git(&["add", "--", "gate-output.txt"])?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let dirty = writer.dirtied_against(&target)?;
+            assert!(dirty.tracked.contains(&PathBuf::from("changed.txt")));
+            assert!(dirty.tracked.contains(&PathBuf::from("deleted.txt")));
+            assert!(dirty.tracked.contains(&PathBuf::from("*.txt")));
+            assert!(dirty.tracked.contains(&PathBuf::from("gate-output.txt")));
+            writer.restore_tracked(&target, &dirty.tracked)?;
+
+            assert_eq!(
+                fs::read(repository.path().join("changed.txt"))?,
+                b"target\n"
+            );
+            assert_eq!(
+                fs::read(repository.path().join("deleted.txt"))?,
+                b"restore\n"
+            );
+            assert_eq!(fs::read(repository.path().join("*.txt"))?, b"literal\n");
+            assert_eq!(
+                fs::read(repository.path().join("gate-output.txt"))?,
+                b"keep as output\n"
+            );
+            assert_eq!(
+                fs::read(repository.path().join("user-output.txt"))?,
+                b"user\n"
+            );
+            let status = repository.git(&["status", "--porcelain=v1", "--", "gate-output.txt"])?;
+            assert_eq!(status.trim(), "?? gate-output.txt");
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_checkout_preserves_staged_gate_output() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            writer.checkout(&base)?;
+            repository.write_file("gate-output.txt", b"staged output\n")?;
+            repository.git(&["add", "--", "gate-output.txt"])?;
+            writer.restore_checkout(&state)?;
+
+            assert_eq!(repository.head_oid()?, target);
+            assert_eq!(
+                fs::read(repository.path().join("gate-output.txt"))?,
+                b"staged output\n"
+            );
+            let status = repository.git(&["status", "--porcelain=v1", "--", "gate-output.txt"])?;
+            assert_eq!(status.trim(), "?? gate-output.txt");
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn ignored_checkout_target_is_protected() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file(".gitignore", b"generated.txt\n")?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("generated.txt", b"committed\n")?;
+            repository.git(&["add", "--force", "--", "generated.txt"])?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+            repository.git(&["reset", "--quiet", "--hard", &base])?;
+            repository.write_file("generated.txt", b"user\n")?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let error = writer
+                .checkout(&target)
+                .expect_err("ignored target must be protected");
+            assert_eq!(error.code(), "repo.untracked_clobber");
+            assert_eq!(repository.head_oid()?, base);
+            assert_eq!(
+                fs::read(repository.path().join("generated.txt"))?,
+                b"user\n"
+            );
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_reports_a_moved_original_branch() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            writer.checkout(&base)?;
+            repository.git(&["update-ref", "refs/heads/main", &base])?;
+            let error = writer
+                .restore_checkout(&state)
+                .expect_err("moved branch must not be reattached");
+            assert_eq!(error.code(), "repo.branch_moved");
+            assert_eq!(repository.head_oid()?, base);
+            assert_eq!(repository.rev_parse("refs/heads/main")?, base);
+            assert_ne!(target, base);
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn memory_storage_rejects_all_worktree_writes() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"tracked\n")?;
+            repository.add_all()?;
+            let head = repository.commit_at("initial", 1_700_000_000)?;
+            let mut writer = Writer::open(repository.path(), Storage::Memory)?;
+            assert_eq!(
+                writer.checkout(&head).expect_err("memory checkout").code(),
+                "repo.unsupported"
+            );
+            assert_eq!(
+                writer
+                    .restore_tracked(&head, &[PathBuf::from("tracked.txt")])
+                    .expect_err("memory restore")
+                    .code(),
+                "repo.unsupported"
+            );
+            let state = CheckoutState {
+                head,
+                branch: Some("refs/heads/main".to_owned()),
+            };
+            assert_eq!(
+                writer
+                    .restore_checkout(&state)
+                    .expect_err("memory restore")
+                    .code(),
+                "repo.unsupported"
+            );
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_disables_post_checkout_hooks() {
+        (|| -> Result {
+            use std::os::unix::fs::PermissionsExt;
+
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+            fs::create_dir_all(repository.path().join(".git/hooks"))?;
+            let hook = repository.path().join(".git/hooks/post-checkout");
+            fs::write(&hook, b"#!/bin/sh\nprintf hook > hook-ran.txt\n")?;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            writer.checkout(&base)?;
+            assert!(!repository.path().join("hook-ran.txt").exists());
+            assert_eq!(repository.head_oid()?, base);
+            assert_ne!(target, base);
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+}
