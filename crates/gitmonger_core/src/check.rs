@@ -132,6 +132,7 @@ fn check_impl(
     snapshot: &Snapshot,
     catalog: Option<&crate::hunks::Catalog>,
 ) -> CheckReport {
+    let effective = crate::range::effective_plan(plan, snapshot);
     let changed_paths = snapshot
         .changes
         .iter()
@@ -140,6 +141,7 @@ fn check_impl(
 
     let mut findings = Vec::new();
     check_repository_state(snapshot, &mut findings);
+    check_authorship(snapshot, plan, &mut findings);
 
     if plan.units.is_empty() {
         findings.push(finding(
@@ -161,7 +163,16 @@ fn check_impl(
     let effective_assignments = assignments.effective();
     check_renames(snapshot, &effective_assignments, &mut findings);
     check_couples(plan, &changed_paths, &effective_assignments, &mut findings);
-    check_messages(plan, &mut findings);
+    match effective {
+        Ok(effective) => check_messages(&effective, &mut findings),
+        Err(message) => findings.push(finding(
+            "repo.resources",
+            Severity::Error,
+            None,
+            None,
+            message,
+        )),
+    }
 
     let assigned = assignments.assigned_count(&changed_paths);
     CheckReport {
@@ -171,6 +182,18 @@ fn check_impl(
             paths: changed_paths.len(),
             assigned,
         },
+    }
+}
+
+fn check_authorship(snapshot: &Snapshot, plan: &Plan, findings: &mut Vec<Finding>) {
+    if let Err(error) = crate::range::resolve_author(snapshot, &plan.policy) {
+        findings.push(finding(
+            error.code(),
+            Severity::Error,
+            None,
+            None,
+            error.message(),
+        ));
     }
 }
 
@@ -435,7 +458,10 @@ fn check_repository_state(snapshot: &Snapshot, findings: &mut Vec<Finding>) {
             "target is a merge commit",
         ));
     }
-    if snapshot.parent_count == 1 && snapshot.target_parent.as_ref() != Some(&snapshot.base) {
+    if snapshot.range.is_none()
+        && snapshot.parent_count == 1
+        && snapshot.target_parent.as_ref() != Some(&snapshot.base)
+    {
         findings.push(finding(
             "repo.base_not_parent",
             Severity::Error,
@@ -447,16 +473,22 @@ fn check_repository_state(snapshot: &Snapshot, findings: &mut Vec<Finding>) {
     if let Some(head) = &snapshot.head
         && head != &snapshot.target
     {
-        findings.push(finding(
-            "repo.target_not_head",
-            Severity::Error,
-            None,
-            None,
-            format!(
-                "target {} is not the current branch head {}",
-                snapshot.target, head
-            ),
-        ));
+        let valid_descendants = snapshot
+            .descendants
+            .as_ref()
+            .is_some_and(|chain| !chain.is_empty() && chain.last() == Some(head));
+        if !valid_descendants {
+            findings.push(finding(
+                "repo.target_not_head",
+                Severity::Error,
+                None,
+                None,
+                format!(
+                    "target {} is not the current branch head {}; no validated linear descendant chain is available",
+                    snapshot.target, head
+                ),
+            ));
+        }
     }
 }
 
@@ -983,6 +1015,8 @@ mod tests {
 
     fn snapshot(paths: &[&str]) -> Snapshot {
         Snapshot {
+            descendants: None,
+            range: None,
             head: Some("target".to_owned()),
             branch: Some("main".to_owned()),
             target: "target".to_owned(),

@@ -8,6 +8,8 @@
 //! fixed identity, fixed dates, and no hooks, so its object ids do not depend
 //! on the developer's global Git configuration.
 
+pub mod ranges;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -1036,6 +1038,7 @@ impl ImportDagFixture {
 /// created.
 pub fn import_dag_fixture() -> Result<ImportDagFixture> {
     let repository = GitRepository::new()?;
+    repository.write_file("python/__init__.py", b"# Fixture package.\n")?;
     repository.add_all()?;
     let base = repository.commit_at("fixture: import DAG base", INITIAL_TIMESTAMP)?;
 
@@ -1069,11 +1072,11 @@ pub fn import_dag_fixture() -> Result<ImportDagFixture> {
     )?;
     repository.write_file(
         &python_storage,
-        b"from model import Record\n\ndef load():\n    return Record(\"fixture\")\n",
+        b"from .model import Record\n\ndef load():\n    return Record(\"fixture\")\n",
     )?;
     repository.write_file(
         &python_api,
-        b"from storage import load\n\ndef value():\n    return load().value\n",
+        b"from .storage import load\n\ndef value():\n    return load().value\n",
     )?;
     repository.add_all()?;
     let target = repository.commit_at("fixture: import DAG target", TARGET_TIMESTAMP)?;

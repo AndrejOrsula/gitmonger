@@ -15,4 +15,4 @@ gitmonger_plan.workspace = true
 
 [features]
 default = []
-schema = ["gitmonger_core/schema"]
+schema = ["gitmonger_core/schema", "gitmonger_plan/schema"]

@@ -115,17 +115,41 @@ fn publication(previous: Option<String>) -> Publication<'static> {
         branch: "refs/heads/main",
         source: "source",
         head: "result",
+        backup_ref: Some("refs/gitmonger/backup/main/7"),
+        run_ref: Some("refs/gitmonger/run/main/7"),
         plan_ref: "refs/gitmonger/plans/source",
         previous,
         provenance: "provenance",
+        reparent_ref: None,
+        reparent_provenance: None,
+    }
+}
+
+fn reparent_publication(previous: Option<String>) -> Publication<'static> {
+    Publication {
+        allowed_untracked: &[],
+        branch: "refs/heads/main",
+        source: "source",
+        head: "result",
+        backup_ref: Some("refs/gitmonger/backup/main/7"),
+        run_ref: Some("refs/gitmonger/run/main/7"),
+        plan_ref: "refs/gitmonger/plans/source",
+        previous,
+        provenance: "provenance",
+        reparent_ref: Some("refs/gitmonger/reparents/main/7"),
+        reparent_provenance: Some("receipt"),
     }
 }
 
 #[test]
 fn publication_failure_restores_its_refs_at_each_boundary() {
-    for boundary in 0..=2 {
+    for boundary in 0..=4 {
         for previous in [None, Some("previous".to_owned())] {
-            let mut values = BTreeMap::from([("refs/heads/main".into(), "source".into())]);
+            let mut values = BTreeMap::from([
+                ("refs/heads/main".into(), "source".into()),
+                ("refs/gitmonger/backup/main/7".into(), "source".into()),
+                ("refs/gitmonger/run/main/7".into(), "result".into()),
+            ]);
             if let Some(previous) = &previous {
                 values.insert("refs/gitmonger/plans/source".into(), previous.clone());
             }
@@ -135,7 +159,7 @@ fn publication_failure_restores_its_refs_at_each_boundary() {
                 fail_after: Some(boundary),
                 concurrent_plan: false,
             };
-            let error = publish(&mut backend, publication(previous), &runner())
+            let error = publish(&mut backend, &publication(previous), &runner())
                 .expect_err("injected failure");
             assert_eq!(error.code(), "repo.ref_commit");
             assert_eq!(
@@ -147,13 +171,46 @@ fn publication_failure_restores_its_refs_at_each_boundary() {
 }
 
 #[test]
+fn reparent_publication_failure_restores_all_refs_at_each_boundary() {
+    for boundary in 0..=5 {
+        for previous in [None, Some("previous".to_owned())] {
+            let mut values = BTreeMap::from([
+                ("refs/heads/main".into(), "source".into()),
+                ("refs/gitmonger/backup/main/7".into(), "source".into()),
+                ("refs/gitmonger/run/main/7".into(), "result".into()),
+            ]);
+            if let Some(previous) = &previous {
+                values.insert("refs/gitmonger/plans/source".into(), previous.clone());
+            }
+            let before = values.clone();
+            let mut backend = References {
+                values,
+                fail_after: Some(boundary),
+                concurrent_plan: false,
+            };
+            let error = publish(&mut backend, &reparent_publication(previous), &runner())
+                .expect_err("injected publication failure");
+            assert_eq!(error.code(), "repo.ref_commit");
+            assert_eq!(
+                backend.values, before,
+                "failure after {boundary} reparent reference writes"
+            );
+        }
+    }
+}
+
+#[test]
 fn publication_cleanup_preserves_a_concurrent_provenance_change() {
     let mut backend = References {
-        values: BTreeMap::from([("refs/heads/main".into(), "source".into())]),
+        values: BTreeMap::from([
+            ("refs/heads/main".into(), "source".into()),
+            ("refs/gitmonger/backup/main/7".into(), "source".into()),
+            ("refs/gitmonger/run/main/7".into(), "result".into()),
+        ]),
         fail_after: Some(1),
         concurrent_plan: true,
     };
-    publish(&mut backend, publication(None), &runner()).expect_err("injected failure");
+    publish(&mut backend, &publication(None), &runner()).expect_err("injected failure");
     assert_eq!(
         backend.values.get("refs/heads/main").map(String::as_str),
         Some("source")

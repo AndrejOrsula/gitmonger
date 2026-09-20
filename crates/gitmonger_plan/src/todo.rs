@@ -1,0 +1,877 @@
+//! Read-only import of a `git rebase -i` todo list.
+//!
+//! The importer projects the source commits' endpoint changes onto plan units.
+//! It deliberately does not replay patches and never executes todo commands.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use gitmonger_core::{CheckReport, Plan, Unit};
+use gitmonger_vcs::{RangeInput, Snapshot, Storage, VcsBackend, Writer};
+use thiserror::Error;
+
+const MAX_TODO_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TODO_LINES: usize = 10_000;
+const MAX_SOURCE_PATHS: usize = 1_000_000;
+const MAX_SOURCE_PATH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PROJECTED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A plan and the authoritative report produced for it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TodoPlan {
+    /// The editable plan projected from the todo list.
+    pub plan: Plan,
+    /// Coverage, policy and repository-state findings for [`Self::plan`].
+    pub report: CheckReport,
+}
+
+/// A malformed todo list or repository read failure.
+#[derive(Debug, Error)]
+#[error("{message}")]
+pub struct TodoError {
+    code: String,
+    status: u8,
+    message: String,
+}
+
+impl TodoError {
+    fn new(code: impl Into<String>, status: u8, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            status,
+            message: message.into(),
+        }
+    }
+
+    /// Return the stable machine-readable error code.
+    #[must_use]
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Return the CLI exit classification for this error.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        self.status
+    }
+}
+
+impl From<gitmonger_vcs::BackendError> for TodoError {
+    fn from(error: gitmonger_vcs::BackendError) -> Self {
+        Self::new(error.code(), 5, error.to_string())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TodoCommand {
+    Pick,
+    Reword,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TodoEntry {
+    source: usize,
+    command: TodoCommand,
+}
+
+/// Import an explicitly selected linear source range and an interactive-rebase
+/// todo list without changing repository state.
+///
+/// The `target` must be an explicit `base..head` range. Todo commit arguments
+/// are matched only against the commits in that resolved range, so they cannot
+/// invoke Git revision expressions or arbitrary commands. Unsupported todo
+/// commands are rejected before any projected plan is returned.
+///
+/// This is an endpoint projection. It does not claim equivalence with Git's
+/// patch application or conflict resolution during an actual rebase.
+///
+/// # Errors
+///
+/// Returns [`TodoError`] for malformed, unsupported, oversized, or incomplete
+/// todo input, and for repository read failures. A syntactically valid import
+/// returns a [`TodoPlan`] even when its final [`CheckReport`] contains plan
+/// errors such as missing coverage.
+pub fn import_todo(repository: &Path, target: &str, todo: &str) -> Result<TodoPlan, TodoError> {
+    validate_todo_bounds(todo)?;
+    require_explicit_range(target)?;
+
+    let backend = Writer::open(repository, Storage::Memory)?;
+    let snapshot = backend.inspect(target, "auto")?;
+    let range = snapshot.range.as_ref().ok_or_else(|| {
+        TodoError::new(
+            "todo.range_required",
+            2,
+            "todo import requires an explicit non-empty linear base..head range",
+        )
+    })?;
+
+    let entries = parse_todo(todo, range)?;
+    let source_changes = source_change_paths(&backend, &snapshot, range)?;
+    let mut plan = crate::directory(&snapshot);
+    plan.units = project_units(&entries, range, &source_changes, &snapshot)?;
+
+    // Use the repository-backed checker so range authorship, inherited
+    // trailers, endpoint coverage, renames, couples, and repository state all
+    // use the same rules as every other planner backend.
+    let report = gitmonger_core::check_repository(repository, &plan)?;
+    Ok(TodoPlan { plan, report })
+}
+
+fn validate_todo_bounds(todo: &str) -> Result<(), TodoError> {
+    if todo.len() > MAX_TODO_BYTES {
+        return Err(TodoError::new(
+            "todo.input_limit",
+            2,
+            format!("interactive-rebase todo exceeds the {MAX_TODO_BYTES}-byte limit"),
+        ));
+    }
+    let mut lines = todo.lines();
+    for line_number in 1..=MAX_TODO_LINES {
+        if lines.next().is_none() {
+            return Ok(());
+        }
+        if line_number == MAX_TODO_LINES && lines.next().is_some() {
+            return Err(TodoError::new(
+                "todo.lines_limit",
+                2,
+                format!("interactive-rebase todo exceeds the {MAX_TODO_LINES}-line limit"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn require_explicit_range(target: &str) -> Result<(), TodoError> {
+    let mut parts = target.split("..");
+    let base = parts.next().unwrap_or_default();
+    let head = parts.next().unwrap_or_default();
+    if parts.next().is_some() || base.is_empty() || head.is_empty() || target.contains("...") {
+        return Err(TodoError::new(
+            "todo.range_required",
+            2,
+            "todo import requires an explicit non-empty linear base..head range",
+        ));
+    }
+    Ok(())
+}
+
+fn parse_todo(todo: &str, range: &RangeInput) -> Result<Vec<TodoEntry>, TodoError> {
+    let mut entries = Vec::new();
+    entries
+        .try_reserve(range.commits.len())
+        .map_err(|error| TodoError::new("todo.resources", 2, error.to_string()))?;
+    let mut seen = BTreeSet::new();
+    let mut have_previous_retained = false;
+
+    for (line_index, line) in todo.lines().enumerate() {
+        let line_number = line_index + 1;
+        if let Some(entry) = parse_todo_line(
+            line,
+            line_number,
+            range,
+            &mut seen,
+            &mut have_previous_retained,
+        )? {
+            entries.push(entry);
+        }
+    }
+
+    if entries.len() != range.commits.len() {
+        let missing = range
+            .commits
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !seen.contains(index))
+            .map(|(_, source)| source.oid.as_str())
+            .collect::<Vec<_>>();
+        return Err(TodoError::new(
+            "todo.missing_commit",
+            2,
+            format!(
+                "todo must contain every range commit exactly once; missing {}",
+                missing.join(", ")
+            ),
+        ));
+    }
+    Ok(entries)
+}
+
+fn parse_todo_line(
+    line: &str,
+    line_number: usize,
+    range: &RangeInput,
+    seen: &mut BTreeSet<usize>,
+    have_previous_retained: &mut bool,
+) -> Result<Option<TodoEntry>, TodoError> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    if line.contains('\0') {
+        return Err(todo_line_error(
+            "todo.syntax",
+            line_number,
+            "todo line contains a NUL byte",
+        ));
+    }
+
+    let mut words = trimmed.split_whitespace();
+    let command_word = words
+        .next()
+        .ok_or_else(|| todo_line_error("todo.syntax", line_number, "todo command is missing"))?;
+    let command = parse_todo_command(command_word, line_number)?;
+    let oid = words.next().ok_or_else(|| {
+        todo_line_error(
+            "todo.commit_missing",
+            line_number,
+            "todo command is missing its commit object id",
+        )
+    })?;
+    if oid.starts_with('-') {
+        let code = if command == TodoCommand::Fixup {
+            "todo.fixup_flag"
+        } else {
+            "todo.option"
+        };
+        return Err(todo_line_error(
+            code,
+            line_number,
+            format!("todo command does not accept option `{oid}`"),
+        ));
+    }
+    // Git writes the commit subject after the object id. It is display text,
+    // not another todo command or an argument to execute.
+
+    let source = resolve_todo_source(range, oid, line_number)?;
+    if !seen.insert(source) {
+        return Err(todo_line_error(
+            "todo.duplicate_commit",
+            line_number,
+            format!("todo commit `{oid}` appears more than once"),
+        ));
+    }
+
+    let source_record = range.commits.get(source).ok_or_else(|| {
+        todo_line_error(
+            "todo.mapping",
+            line_number,
+            "todo source entry is outside the selected range",
+        )
+    })?;
+    if command != TodoCommand::Drop && split_source_message(&source_record.message).0.is_empty() {
+        return Err(todo_line_error(
+            "todo.message",
+            line_number,
+            "retained source commit has an empty subject",
+        ));
+    }
+
+    if matches!(command, TodoCommand::Squash | TodoCommand::Fixup) && !*have_previous_retained {
+        return Err(todo_line_error(
+            "todo.no_previous",
+            line_number,
+            "squash/fixup requires a previous retained todo entry",
+        ));
+    }
+    if command != TodoCommand::Drop {
+        *have_previous_retained = true;
+    }
+
+    Ok(Some(TodoEntry { source, command }))
+}
+
+fn parse_todo_command(command: &str, line: usize) -> Result<TodoCommand, TodoError> {
+    match command {
+        "pick" | "p" => Ok(TodoCommand::Pick),
+        "reword" | "r" => Ok(TodoCommand::Reword),
+        "squash" | "s" => Ok(TodoCommand::Squash),
+        "fixup" | "f" => Ok(TodoCommand::Fixup),
+        "drop" | "d" => Ok(TodoCommand::Drop),
+        "exec" | "x" | "merge" | "m" | "reset" | "label" | "l" | "break" | "b" | "update-ref" => {
+            Err(todo_line_error(
+                "todo.unsupported_command",
+                line,
+                format!("todo command `{command}` is not supported and will not execute"),
+            ))
+        }
+        _ => Err(todo_line_error(
+            "todo.unknown_command",
+            line,
+            format!("unknown todo command `{command}`"),
+        )),
+    }
+}
+
+fn resolve_todo_source(range: &RangeInput, oid: &str, line: usize) -> Result<usize, TodoError> {
+    let matches = matching_sources(range, oid);
+    if matches.len() == 1 {
+        return matches
+            .first()
+            .copied()
+            .ok_or_else(|| TodoError::new("todo.mapping", 2, "source match disappeared"));
+    }
+    let (code, message) = if matches.len() > 1 {
+        (
+            "todo.ambiguous_commit",
+            format!("todo commit `{oid}` is ambiguous in the selected range"),
+        )
+    } else {
+        (
+            "todo.unknown_commit",
+            format!("todo commit `{oid}` is not present in the selected range"),
+        )
+    };
+    Err(todo_line_error(code, line, message))
+}
+
+fn todo_line_error(code: impl Into<String>, line: usize, message: impl Into<String>) -> TodoError {
+    TodoError::new(code, 2, format!("line {line}: {}", message.into()))
+}
+
+fn matching_sources(range: &RangeInput, oid: &str) -> Vec<usize> {
+    if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Vec::new();
+    }
+    range
+        .commits
+        .iter()
+        .enumerate()
+        .filter_map(|(index, source)| source_oid_matches(&source.oid, oid).then_some(index))
+        .collect()
+}
+
+fn source_oid_matches(source: &str, prefix: &str) -> bool {
+    source.len() >= prefix.len()
+        && source
+            .bytes()
+            .zip(prefix.bytes())
+            .all(|(source, prefix)| source.eq_ignore_ascii_case(&prefix))
+}
+
+fn source_change_paths(
+    backend: &Writer,
+    snapshot: &Snapshot,
+    range: &RangeInput,
+) -> Result<Vec<BTreeSet<String>>, TodoError> {
+    let mut changes = Vec::new();
+    changes
+        .try_reserve(range.commits.len())
+        .map_err(|error| TodoError::new("todo.resources", 2, error.to_string()))?;
+    let mut parent = snapshot.base.clone();
+    let mut source_path_count = 0_usize;
+    let mut source_path_bytes = 0_usize;
+    for source in &range.commits {
+        let source_snapshot = backend.inspect(&source.oid, &parent)?;
+        parent.clone_from(&source.oid);
+        let mut paths = BTreeSet::new();
+        for change in source_snapshot.changes {
+            if paths.contains(&change.path) {
+                continue;
+            }
+            source_path_count = source_path_count
+                .checked_add(1)
+                .filter(|count| *count <= MAX_SOURCE_PATHS)
+                .ok_or_else(|| {
+                    TodoError::new(
+                        "todo.resources",
+                        2,
+                        format!("source change evidence exceeds {MAX_SOURCE_PATHS} paths"),
+                    )
+                })?;
+            source_path_bytes = source_path_bytes
+                .checked_add(change.path.len())
+                .filter(|bytes| *bytes <= MAX_SOURCE_PATH_BYTES)
+                .ok_or_else(|| {
+                    TodoError::new(
+                        "todo.resources",
+                        2,
+                        format!("source change evidence exceeds {MAX_SOURCE_PATH_BYTES} bytes"),
+                    )
+                })?;
+            paths.insert(change.path);
+        }
+        changes.push(paths);
+    }
+    Ok(changes)
+}
+
+fn project_units(
+    entries: &[TodoEntry],
+    range: &RangeInput,
+    source_changes: &[BTreeSet<String>],
+    snapshot: &Snapshot,
+) -> Result<Vec<Unit>, TodoError> {
+    // Keep retained pick/reword entries even when every touched path is
+    // absent from the endpoint diff. Core then reports `unit.empty`, making
+    // the projection's loss visible instead of silently dropping the entry.
+    let endpoint_paths = snapshot
+        .changes
+        .iter()
+        .map(|change| change.path.clone())
+        .collect::<BTreeSet<_>>();
+    let mut units = Vec::new();
+    let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+    let mut message_bytes = 0_usize;
+
+    for entry in entries {
+        let changes = source_changes.get(entry.source).ok_or_else(|| {
+            TodoError::new(
+                "todo.mapping",
+                2,
+                format!(
+                    "todo source entry {} has no change evidence",
+                    entry.source + 1
+                ),
+            )
+        })?;
+        let touched = changes
+            .intersection(&endpoint_paths)
+            .cloned()
+            .collect::<Vec<_>>();
+        project_entry(
+            entry,
+            range,
+            touched,
+            &mut units,
+            &mut owners,
+            &mut message_bytes,
+        )?;
+    }
+
+    for (path, unit_index) in owners {
+        let unit = units.get_mut(unit_index).ok_or_else(|| {
+            TodoError::new(
+                "todo.mapping",
+                2,
+                "path owner points outside the projected plan",
+            )
+        })?;
+        unit.paths.push(path);
+    }
+    Ok(units)
+}
+
+fn project_entry(
+    entry: &TodoEntry,
+    range: &RangeInput,
+    touched: Vec<String>,
+    units: &mut Vec<Unit>,
+    owners: &mut BTreeMap<String, usize>,
+    message_bytes: &mut usize,
+) -> Result<(), TodoError> {
+    match entry.command {
+        TodoCommand::Drop => {
+            release_paths(touched, owners);
+            Ok(())
+        }
+        TodoCommand::Pick | TodoCommand::Reword => {
+            project_new_unit(entry, range, touched, units, owners, message_bytes)
+        }
+        TodoCommand::Squash | TodoCommand::Fixup => {
+            project_fold(entry, range, touched, units, owners, message_bytes)
+        }
+    }
+}
+
+fn release_paths(touched: Vec<String>, owners: &mut BTreeMap<String, usize>) {
+    for path in touched {
+        owners.remove(&path);
+    }
+}
+
+fn project_new_unit(
+    entry: &TodoEntry,
+    range: &RangeInput,
+    touched: Vec<String>,
+    units: &mut Vec<Unit>,
+    owners: &mut BTreeMap<String, usize>,
+    message_bytes: &mut usize,
+) -> Result<(), TodoError> {
+    let source = range.commits.get(entry.source).ok_or_else(|| {
+        mapping_error(format!(
+            "todo source entry {} is outside the range",
+            entry.source + 1
+        ))
+    })?;
+    let (message, body) = split_source_message(&source.message);
+    let unit_message_bytes = message
+        .len()
+        .checked_add(body.as_ref().map_or(0, String::len))
+        .ok_or_else(|| TodoError::new("todo.resources", 2, "projected message size overflow"))?;
+    *message_bytes = checked_message_bytes(*message_bytes, unit_message_bytes)?;
+    let unit_index = units.len();
+    units.push(Unit {
+        message,
+        body,
+        paths: Vec::new(),
+        hunks: Vec::new(),
+    });
+    assign_paths(touched, unit_index, owners);
+    Ok(())
+}
+
+fn project_fold(
+    entry: &TodoEntry,
+    range: &RangeInput,
+    touched: Vec<String>,
+    units: &mut [Unit],
+    owners: &mut BTreeMap<String, usize>,
+    message_bytes: &mut usize,
+) -> Result<(), TodoError> {
+    let unit_index = units
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| mapping_error("squash/fixup has no previous retained unit".to_owned()))?;
+    let source = range.commits.get(entry.source).ok_or_else(|| {
+        mapping_error(format!(
+            "todo source entry {} is outside the range",
+            entry.source + 1
+        ))
+    })?;
+    if entry.command == TodoCommand::Squash {
+        let unit = units.get_mut(unit_index).ok_or_else(|| {
+            mapping_error("squash/fixup unit index is outside the projected plan".to_owned())
+        })?;
+        append_squashed_message(unit, source, message_bytes)?;
+    }
+    assign_paths(touched, unit_index, owners);
+    Ok(())
+}
+
+fn assign_paths(touched: Vec<String>, unit_index: usize, owners: &mut BTreeMap<String, usize>) {
+    for path in touched {
+        owners.insert(path, unit_index);
+    }
+}
+
+fn checked_message_bytes(current: usize, additional: usize) -> Result<usize, TodoError> {
+    current
+        .checked_add(additional)
+        .filter(|bytes| *bytes <= MAX_PROJECTED_MESSAGE_BYTES)
+        .ok_or_else(|| {
+            TodoError::new(
+                "todo.resources",
+                2,
+                format!("projected messages exceed {MAX_PROJECTED_MESSAGE_BYTES} bytes"),
+            )
+        })
+}
+
+fn mapping_error(message: String) -> TodoError {
+    TodoError::new("todo.mapping", 2, message)
+}
+
+fn split_source_message(message: &str) -> (String, Option<String>) {
+    let message = message.trim_end_matches(['\r', '\n']);
+    let Some((subject, body)) = message.split_once('\n') else {
+        return (message.to_owned(), None);
+    };
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    (
+        subject.trim_end_matches('\r').to_owned(),
+        (!body.is_empty()).then(|| body.to_owned()),
+    )
+}
+
+fn append_squashed_message(
+    unit: &mut Unit,
+    source: &gitmonger_vcs::RangeSource,
+    message_bytes: &mut usize,
+) -> Result<(), TodoError> {
+    let (subject, body) = split_source_message(&source.message);
+    let mut addition = subject;
+    if let Some(body) = body {
+        addition.push_str("\n\n");
+        addition.push_str(&body);
+    }
+    let separator = if unit
+        .body
+        .as_ref()
+        .is_some_and(|existing| !existing.is_empty())
+    {
+        2
+    } else {
+        0
+    };
+    *message_bytes = message_bytes
+        .checked_add(separator)
+        .and_then(|bytes| bytes.checked_add(addition.len()))
+        .filter(|bytes| *bytes <= MAX_PROJECTED_MESSAGE_BYTES)
+        .ok_or_else(|| {
+            TodoError::new(
+                "todo.resources",
+                2,
+                format!("projected messages exceed {MAX_PROJECTED_MESSAGE_BYTES} bytes"),
+            )
+        })?;
+    match &mut unit.body {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("\n\n");
+            existing.push_str(&addition);
+        }
+        Some(existing) => existing.push_str(&addition),
+        body @ None => *body = Some(addition),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{import_todo, matching_sources, require_explicit_range};
+    use gitmonger_fixtures::ranges::range_fixture;
+    use gitmonger_vcs::{RangeInput, RangeSource, Signature};
+
+    fn range() -> RangeInput {
+        RangeInput {
+            base_author: Signature {
+                name: "base".into(),
+                email: "base@example.test".into(),
+                seconds: 0,
+                offset: 0,
+            },
+            commits: vec![
+                RangeSource {
+                    oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    author: Signature {
+                        name: "one".into(),
+                        email: "one@example.test".into(),
+                        seconds: 0,
+                        offset: 0,
+                    },
+                    message: "one".into(),
+                },
+                RangeSource {
+                    oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbb".into(),
+                    author: Signature {
+                        name: "two".into(),
+                        email: "two@example.test".into(),
+                        seconds: 0,
+                        offset: 0,
+                    },
+                    message: "two".into(),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn source_prefixes_are_unique_and_hex_only() {
+        let source = range();
+        let second = source
+            .commits
+            .get(1)
+            .expect("second source commit")
+            .oid
+            .clone();
+        assert_eq!(matching_sources(&source, &second), vec![1]);
+        assert!(matching_sources(&source, "not-a-revision").is_empty());
+    }
+
+    #[test]
+    fn explicit_range_is_required() {
+        assert!(require_explicit_range("base..head").is_ok());
+        assert!(require_explicit_range("HEAD").is_err());
+        assert!(require_explicit_range("base...head").is_err());
+    }
+
+    fn target(base: &str, head: &str) -> String {
+        format!("{base}..{head}")
+    }
+
+    fn todo_lines(commits: &[String], commands: &[&str]) -> String {
+        commands
+            .iter()
+            .zip(commits)
+            .map(|(command, commit)| format!("{command} {commit}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn has_finding(result: &super::TodoPlan, code: &str, path: Option<&str>) -> bool {
+        result.report.findings.iter().any(|finding| {
+            finding.code == code && path.is_none_or(|path| finding.path.as_deref() == Some(path))
+        })
+    }
+
+    fn ambiguous_prefix(commits: &[String]) -> String {
+        let first = commits.first().expect("source commits");
+        for length in 1..first.len() {
+            let mut prefixes = BTreeSet::new();
+            for commit in commits {
+                prefixes.insert(commit[..length].to_owned());
+            }
+            if let Some(prefix) = prefixes.into_iter().find(|prefix| {
+                commits
+                    .iter()
+                    .filter(|commit| commit.starts_with(prefix))
+                    .count()
+                    > 1
+            }) {
+                return prefix;
+            }
+        }
+        panic!("fixture commits have no ambiguous prefix")
+    }
+
+    #[test]
+    fn imports_reordered_entries_and_keeps_disappearing_paths_visible() {
+        let fixture = range_fixture(false).expect("range fixture");
+        let todo = todo_lines(
+            &[
+                commit(&fixture.commits, 1).to_owned(),
+                commit(&fixture.commits, 4).to_owned(),
+                commit(&fixture.commits, 2).to_owned(),
+                commit(&fixture.commits, 0).to_owned(),
+                commit(&fixture.commits, 3).to_owned(),
+            ],
+            &["pick", "pick", "drop", "pick", "pick"],
+        );
+        let imported = import_todo(
+            fixture.repository.path(),
+            &target(&fixture.base, &fixture.head),
+            &todo,
+        )
+        .expect("reordered todo imports");
+
+        assert_eq!(imported.plan.meta.base, fixture.base);
+        assert_eq!(
+            imported.plan.meta.target,
+            target(&fixture.base, &fixture.head)
+        );
+        assert!(imported.plan.units.iter().any(|unit| unit.paths.is_empty()));
+        assert!(has_finding(&imported, "unit.empty", None));
+        assert!(has_finding(
+            &imported,
+            "coverage.missing",
+            Some("delete-readd.txt")
+        ));
+    }
+
+    #[test]
+    fn rejects_missing_foreign_and_ambiguous_source_ids() {
+        let fixture = range_fixture(false).expect("range fixture");
+        let range = target(&fixture.base, &fixture.head);
+        let missing = todo_lines(
+            fixture.commits.get(..4).expect("first four source commits"),
+            &[("pick"); 4],
+        );
+        let error = import_todo(fixture.repository.path(), &range, &missing)
+            .expect_err("missing source commit");
+        assert_eq!(error.code(), "todo.missing_commit");
+        assert_eq!(error.exit_code(), 2);
+
+        let foreign = format!("pick deadbeef\n{missing}");
+        let error = import_todo(fixture.repository.path(), &range, &foreign)
+            .expect_err("foreign source commit");
+        assert_eq!(error.code(), "todo.unknown_commit");
+
+        let prefix = ambiguous_prefix(&fixture.commits);
+        let error = import_todo(fixture.repository.path(), &range, &format!("pick {prefix}"))
+            .expect_err("ambiguous source abbreviation");
+        assert_eq!(error.code(), "todo.ambiguous_commit");
+    }
+
+    #[test]
+    fn refuses_execution_and_fixup_flags() {
+        let fixture = range_fixture(false).expect("range fixture");
+        let range = target(&fixture.base, &fixture.head);
+        let error = import_todo(
+            fixture.repository.path(),
+            &range,
+            &format!("exec {} echo should-not-run", commit(&fixture.commits, 0)),
+        )
+        .expect_err("exec command");
+        assert_eq!(error.code(), "todo.unsupported_command");
+
+        let error = import_todo(
+            fixture.repository.path(),
+            &range,
+            &format!("fixup -C {}", commit(&fixture.commits, 0)),
+        )
+        .expect_err("fixup flag");
+        assert_eq!(error.code(), "todo.fixup_flag");
+    }
+
+    #[test]
+    fn drop_removes_the_last_path_owner() {
+        let fixture = range_fixture(false).expect("range fixture");
+        let todo = todo_lines(&fixture.commits, &["pick", "pick", "pick", "pick", "drop"]);
+        let imported = import_todo(
+            fixture.repository.path(),
+            &target(&fixture.base, &fixture.head),
+            &todo,
+        )
+        .expect("drop todo imports");
+        assert!(has_finding(
+            &imported,
+            "coverage.missing",
+            Some("delete-readd.txt")
+        ));
+    }
+
+    #[test]
+    fn squash_combines_messages_and_fixup_retains_the_previous_message() {
+        let fixture = range_fixture(false).expect("range fixture");
+        let todo = format!(
+            "pick {}\nsquash {}\nfixup {}\npick {}\ndrop {}",
+            commit(&fixture.commits, 1),
+            commit(&fixture.commits, 2),
+            commit(&fixture.commits, 3),
+            commit(&fixture.commits, 0),
+            commit(&fixture.commits, 4)
+        );
+        let imported = import_todo(
+            fixture.repository.path(),
+            &target(&fixture.base, &fixture.head),
+            &todo,
+        )
+        .expect("squash/fixup todo imports");
+        let first = imported.plan.units.first().expect("first projected unit");
+        assert_eq!(first.message, "fixture: range add net path");
+        let body = first.body.as_deref().expect("squashed message body");
+        assert!(body.contains("fixture: range delete path"));
+        assert!(!body.contains("fixture: range restore transient change"));
+    }
+
+    #[test]
+    fn import_does_not_change_refs_or_worktree_status() {
+        let fixture = range_fixture(false).expect("range fixture");
+        let range = target(&fixture.base, &fixture.head);
+        let todo = todo_lines(&fixture.commits, &[("pick"); 5]);
+        let before_status = fixture
+            .repository
+            .git(&["status", "--porcelain"])
+            .expect("status before import");
+        let before_refs = fixture
+            .repository
+            .git(&["for-each-ref", "--format=%(refname) %(objectname)"])
+            .expect("refs before import");
+        import_todo(fixture.repository.path(), &range, &todo).expect("todo import");
+        assert_eq!(
+            fixture
+                .repository
+                .git(&["status", "--porcelain"])
+                .expect("status after import"),
+            before_status
+        );
+        assert_eq!(
+            fixture
+                .repository
+                .git(&["for-each-ref", "--format=%(refname) %(objectname)"])
+                .expect("refs after import"),
+            before_refs
+        );
+    }
+
+    fn commit(commits: &[String], index: usize) -> &str {
+        commits
+            .get(index)
+            .map(String::as_str)
+            .expect("fixture source commit")
+    }
+}

@@ -1,0 +1,678 @@
+//! Conservative path resolution against immutable endpoint trees.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gitmonger_lang::{Language, ModuleRef, ReferenceKind};
+use gitmonger_vcs::{Snapshot, TreeEntry, VcsBackend};
+
+use super::{OrderError, PathDependency};
+use crate::{Finding, Severity};
+
+const MAX_PATHS: usize = 100_000;
+const MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) fn read<B: VcsBackend>(
+    backend: &B,
+    snapshot: &Snapshot,
+) -> Result<(Vec<PathDependency>, Vec<Finding>), OrderError> {
+    if snapshot.changes.len() > MAX_PATHS {
+        return Err(OrderError::new(
+            "order.resources",
+            "too many changed paths for dependency analysis",
+        ));
+    }
+    let mut reader = Reader {
+        backend,
+        changed: snapshot
+            .changes
+            .iter()
+            .map(|change| change.path.as_str())
+            .collect(),
+        deleted: snapshot
+            .changes
+            .iter()
+            .filter(|change| change.after.is_none())
+            .map(|change| change.path.as_str())
+            .collect(),
+        dependencies: BTreeSet::new(),
+        findings: Vec::new(),
+        total_bytes: 0,
+        dependency_bytes: 0,
+    };
+    reader.endpoint(&snapshot.target_tree, false)?;
+    if !reader.deleted.is_empty() {
+        reader.endpoint(&snapshot.base_tree, true)?;
+    }
+    let mut dependencies = Vec::new();
+    dependencies
+        .try_reserve(reader.dependencies.len())
+        .map_err(super::resources)?;
+    dependencies.extend(reader.dependencies);
+    Ok((dependencies, reader.findings))
+}
+
+struct Reader<'a, B> {
+    backend: &'a B,
+    changed: BTreeSet<&'a str>,
+    deleted: BTreeSet<&'a str>,
+    dependencies: BTreeSet<PathDependency>,
+    findings: Vec<Finding>,
+    total_bytes: usize,
+    dependency_bytes: usize,
+}
+
+impl<B: VcsBackend> Reader<'_, B> {
+    fn endpoint(&mut self, tree: &str, deletion: bool) -> Result<(), OrderError> {
+        let entries = endpoint_entries(self.backend, tree)?;
+        let paths: BTreeSet<_> = entries.keys().map(String::as_str).collect();
+        let modules = go_modules(self.backend, &entries, &mut self.total_bytes)?;
+        for (path, entry) in &entries {
+            if self.changed.contains(path.as_str()) && matches!(entry.mode, 0o100_644 | 0o100_755) {
+                self.source(path, entry, &paths, &modules, deletion)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn source(
+        &mut self,
+        path: &str,
+        entry: &TreeEntry,
+        paths: &BTreeSet<&str>,
+        modules: &BTreeMap<String, String>,
+        deletion: bool,
+    ) -> Result<(), OrderError> {
+        let Some(language) = Language::detect(path) else {
+            return Ok(());
+        };
+        let bytes = self
+            .backend
+            .read_blob_bounded(&entry.oid, source_limit(self.total_bytes)?)?;
+        account_source_bytes(&mut self.total_bytes, bytes.len())?;
+        let extraction = gitmonger_lang::extract_deps(path, &bytes)
+            .map_err(|error| OrderError::new("order.extraction", format!("{path}: {error}")))?;
+        if language == Language::Go && modules.is_empty() && !extraction.references.is_empty() {
+            push_finding(
+                &mut self.findings,
+                path,
+                "Go import resolution needs a repository go.mod; module paths were not inferred"
+                    .into(),
+            )?;
+        }
+        for diagnostic in extraction.diagnostics {
+            push_finding(
+                &mut self.findings,
+                path,
+                format!("line {}: {}", diagnostic.start_line + 1, diagnostic.message),
+            )?;
+        }
+        for reference in extraction.references {
+            let (resolved, local) = candidates(language, path, &reference, paths, modules);
+            if resolved.len() > 1 && language != Language::Go {
+                push_finding(
+                    &mut self.findings,
+                    path,
+                    format!(
+                        "reference {:?} has multiple endpoint candidates: {resolved:?}",
+                        reference.module
+                    ),
+                )?;
+                continue;
+            }
+            if resolved.is_empty() && local {
+                push_finding(
+                    &mut self.findings,
+                    path,
+                    format!(
+                        "cannot resolve local reference {:?} at line {}",
+                        reference.module,
+                        reference.start_line + 1
+                    ),
+                )?;
+            }
+            for prerequisite in resolved {
+                if prerequisite == path
+                    || !self.changed.contains(prerequisite.as_str())
+                    || (deletion && !self.deleted.contains(prerequisite.as_str()))
+                {
+                    continue;
+                }
+                if self.dependencies.len() >= 1_000_000 {
+                    return Err(OrderError::new(
+                        "order.resources",
+                        "too many extracted dependencies",
+                    ));
+                }
+                self.dependency_bytes = self
+                    .dependency_bytes
+                    .checked_add(path.len())
+                    .and_then(|bytes| bytes.checked_add(prerequisite.len()))
+                    .ok_or_else(|| super::resources("dependency path text overflow"))?;
+                if self.dependency_bytes > 64 * 1024 * 1024 {
+                    return Err(super::resources("dependency path text exceeds 64 MiB"));
+                }
+                self.dependencies.insert(PathDependency {
+                    consumer: path.into(),
+                    prerequisite,
+                    start_line: reference.start_line,
+                    end_line: reference.end_line,
+                    declaration: reference.kind == ReferenceKind::Declaration,
+                    deletion,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn endpoint_entries<B: VcsBackend>(
+    backend: &B,
+    tree: &str,
+) -> Result<BTreeMap<String, TreeEntry>, OrderError> {
+    let mut result = BTreeMap::new();
+    let mut pending = vec![(String::new(), tree.to_owned(), 0_usize)];
+    let mut visited = 0_usize;
+    while let Some((prefix, oid, depth)) = pending.pop() {
+        let children = backend.read_tree(&oid)?;
+        visited = visited
+            .checked_add(children.len())
+            .ok_or_else(|| super::resources("tree entry count overflow"))?;
+        if visited > MAX_PATHS || depth > 256 {
+            return Err(super::resources(
+                "endpoint exceeds 100000 tree entries or 256 directory levels",
+            ));
+        }
+        pending
+            .try_reserve(children.len())
+            .map_err(super::resources)?;
+        for (name, entry) in children {
+            if name.is_empty()
+                || matches!(name.as_str(), "." | "..")
+                || name.contains('/')
+                || name.contains('\0')
+            {
+                return Err(OrderError::new(
+                    "repo.invalid_path",
+                    "tree entry is not a normalized filename",
+                ));
+            }
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if path.len() > 16 * 1024 {
+                return Err(super::resources("endpoint path exceeds 16 KiB"));
+            }
+            if entry.mode == 0o040_000 {
+                pending.push((path, entry.oid, depth + 1));
+            } else {
+                result.insert(path, entry);
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn push_finding(
+    findings: &mut Vec<Finding>,
+    path: &str,
+    message: String,
+) -> Result<(), OrderError> {
+    if findings.len() >= MAX_PATHS {
+        return Err(OrderError::new(
+            "order.resources",
+            "too many extraction diagnostics",
+        ));
+    }
+    findings
+        .try_reserve(1)
+        .map_err(|error| OrderError::new("order.resources", error.to_string()))?;
+    findings.push(Finding {
+        code: "order.unresolved".into(),
+        severity: Severity::Warn,
+        path: Some(path.into()),
+        unit: None,
+        message,
+    });
+    Ok(())
+}
+
+fn go_modules<B: VcsBackend>(
+    backend: &B,
+    entries: &BTreeMap<String, TreeEntry>,
+    total_bytes: &mut usize,
+) -> Result<BTreeMap<String, String>, OrderError> {
+    let mut result = BTreeMap::new();
+    let mut manifests = 0_usize;
+    for (path, entry) in entries {
+        if path.rsplit('/').next() != Some("go.mod") || !matches!(entry.mode, 0o100_644 | 0o100_755)
+        {
+            continue;
+        }
+        manifests += 1;
+        if manifests > 1000 {
+            return Err(OrderError::new("order.resources", "too many Go modules"));
+        }
+        let bytes =
+            backend.read_blob_bounded(&entry.oid, source_limit(*total_bytes)?.min(1024 * 1024))?;
+        account_source_bytes(total_bytes, bytes.len())?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(OrderError::new(
+                "order.resources",
+                "Go module manifest exceeds 1 MiB",
+            ));
+        }
+        let Ok(source) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        for line in source.lines() {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("module") {
+                if let Some(module) = words.next() {
+                    result.insert(parent(path).into(), module.trim_matches('"').into());
+                }
+                break;
+            }
+        }
+    }
+    Ok(result)
+}
+
+fn candidates(
+    language: Language,
+    path: &str,
+    reference: &ModuleRef,
+    paths: &BTreeSet<&str>,
+    modules: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, bool) {
+    match language {
+        Language::Rust => rust(path, reference, paths),
+        Language::Python => {
+            let (resolved, local) = python(path, &reference.module, paths);
+            (resolved, local && reference.kind != ReferenceKind::Member)
+        }
+        Language::TypeScript => typescript(path, &reference.module, paths),
+        Language::Go => go(path, &reference.module, paths, modules),
+        Language::C | Language::Cpp => include(path, &reference.module, paths),
+    }
+}
+
+fn source_limit(total_bytes: usize) -> Result<usize, OrderError> {
+    MAX_BYTES
+        .checked_sub(total_bytes)
+        .map(|remaining| remaining.min(MAX_BLOB_BYTES))
+        .ok_or_else(|| super::resources("dependency analysis source budget overflow"))
+}
+
+fn account_source_bytes(total_bytes: &mut usize, bytes: usize) -> Result<(), OrderError> {
+    *total_bytes = total_bytes
+        .checked_add(bytes)
+        .ok_or_else(|| super::resources("source byte count overflow"))?;
+    if *total_bytes > MAX_BYTES {
+        return Err(super::resources(
+            "dependency analysis exceeds 256 MiB of source",
+        ));
+    }
+    Ok(())
+}
+
+fn parent(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(directory, _)| directory)
+}
+
+fn join(base: &str, suffix: &str) -> Option<String> {
+    let mut parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
+    for part in suffix.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            value => parts.push(value),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn first_matches(bases: &[String], suffixes: &[&str], paths: &BTreeSet<&str>) -> BTreeSet<String> {
+    for base in bases {
+        let matches: BTreeSet<_> = suffixes
+            .iter()
+            .map(|suffix| format!("{base}{suffix}"))
+            .filter(|candidate| paths.contains(candidate.as_str()))
+            .collect();
+        if !matches.is_empty() {
+            return matches;
+        }
+    }
+    BTreeSet::new()
+}
+
+fn rust(path: &str, reference: &ModuleRef, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
+    if reference.module.starts_with("::") {
+        return (BTreeSet::new(), false);
+    }
+    let module = reference.module.as_str();
+    let directory = parent(path);
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let current = if matches!(basename, "lib.rs" | "main.rs" | "mod.rs") {
+        directory.to_owned()
+    } else {
+        path.strip_suffix(".rs").unwrap_or(path).to_owned()
+    };
+    let root = path.rsplit_once("/src/").map_or_else(
+        || {
+            if path.starts_with("src/") {
+                "src".into()
+            } else {
+                directory.into()
+            }
+        },
+        |(prefix, _)| format!("{prefix}/src"),
+    );
+    let declaration = reference.kind == ReferenceKind::Declaration;
+    let local = declaration
+        || module.starts_with("crate::")
+        || module.starts_with("super::")
+        || module.starts_with("self::");
+    let (base, mut rest) = if let Some(rest) = module.strip_prefix("crate::") {
+        (root.clone(), rest)
+    } else if let Some(rest) = module.strip_prefix("self::") {
+        (current.clone(), rest)
+    } else {
+        (current.clone(), module)
+    };
+    let mut base = base;
+    while let Some(tail) = rest.strip_prefix("super::") {
+        if base == root || base.is_empty() {
+            return (BTreeSet::new(), true);
+        }
+        base = parent(&base).into();
+        rest = tail;
+    }
+    loop {
+        let suffix = rest.replace("::", "/");
+        let mut bases = Vec::new();
+        if let Some(candidate) = join(&base, &suffix) {
+            bases.push(candidate);
+        }
+        let found = first_matches(&bases, &[".rs", "/mod.rs"], paths);
+        if !found.is_empty() {
+            return (found, local);
+        }
+        let Some((prefix, _)) = rest.rsplit_once("::") else {
+            break;
+        };
+        rest = prefix;
+    }
+    (BTreeSet::new(), local)
+}
+
+fn python(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
+    let dots = module.bytes().take_while(|byte| *byte == b'.').count();
+    let mut directory = parent(path);
+    for _ in 1..dots {
+        if directory.is_empty() {
+            return (BTreeSet::new(), true);
+        }
+        directory = parent(directory);
+    }
+    let module = module.trim_start_matches('.');
+    let module_path = module.replace('.', "/");
+    let mut bases = Vec::new();
+    if dots == 0 {
+        bases.push(module_path.clone());
+        if let Some(candidate) = join("src", &module_path) {
+            bases.push(candidate);
+        }
+    } else if let Some(candidate) = join(directory, &module_path) {
+        bases.push(candidate);
+    }
+    let suffixes: &[&str] = if module.is_empty() {
+        &["/__init__.py"]
+    } else {
+        &[".py", "/__init__.py"]
+    };
+    let found = if dots == 0 {
+        all_matches(&bases, suffixes, paths)
+    } else {
+        first_matches(&bases, suffixes, paths)
+    };
+    // A relative package marker can name a namespace package without a file.
+    (found, dots > 0 && !module.is_empty())
+}
+
+fn all_matches(bases: &[String], suffixes: &[&str], paths: &BTreeSet<&str>) -> BTreeSet<String> {
+    bases
+        .iter()
+        .flat_map(|base| suffixes.iter().map(move |suffix| format!("{base}{suffix}")))
+        .filter(|candidate| paths.contains(candidate.as_str()))
+        .collect()
+}
+
+fn typescript(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
+    if !(module.starts_with("./") || module.starts_with("../")) {
+        return (BTreeSet::new(), false);
+    }
+    let Some(base) = join(parent(path), module) else {
+        return (BTreeSet::new(), true);
+    };
+    let mut bases = vec![base.clone()];
+    if let Some(stem) = base
+        .strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".jsx"))
+    {
+        bases.insert(0, stem.into());
+    }
+    if let Some(stem) = base.strip_suffix(".mjs") {
+        bases.insert(0, format!("{stem}.mts"));
+    }
+    if let Some(stem) = base.strip_suffix(".cjs") {
+        bases.insert(0, format!("{stem}.cts"));
+    }
+    (
+        first_matches(
+            &bases,
+            &[
+                "",
+                ".ts",
+                ".tsx",
+                ".mts",
+                ".cts",
+                ".d.ts",
+                "/index.ts",
+                "/index.tsx",
+            ],
+            paths,
+        ),
+        true,
+    )
+}
+
+fn go(
+    path: &str,
+    module: &str,
+    paths: &BTreeSet<&str>,
+    modules: &BTreeMap<String, String>,
+) -> (BTreeSet<String>, bool) {
+    let owner = modules
+        .iter()
+        .filter(|(root, _)| {
+            root.is_empty()
+                || path
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+        .max_by_key(|(root, _)| root.len());
+    let Some((root, prefix)) = owner else {
+        return (BTreeSet::new(), false);
+    };
+    let suffix = if module == prefix {
+        ""
+    } else {
+        let Some(suffix) = module
+            .strip_prefix(prefix.as_str())
+            .and_then(|tail| tail.strip_prefix('/'))
+        else {
+            return (BTreeSet::new(), false);
+        };
+        suffix
+    };
+    let Some(directory) = join(root, suffix) else {
+        return (BTreeSet::new(), true);
+    };
+    let found = paths
+        .iter()
+        .filter(|candidate| {
+            parent(candidate) == directory
+                && std::path::Path::new(candidate).extension() == Some(std::ffi::OsStr::new("go"))
+                && !candidate.ends_with("_test.go")
+        })
+        .map(|path| (*path).to_owned())
+        .collect();
+    (found, true)
+}
+
+fn include(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
+    if module.starts_with('<') {
+        return (BTreeSet::new(), false);
+    }
+    let module = module
+        .strip_prefix('"')
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(module);
+    let mut bases = Vec::new();
+    if let Some(candidate) = join(parent(path), module) {
+        bases.push(candidate);
+    }
+    if let Some(candidate) = join("", module) {
+        bases.push(candidate);
+    }
+    (first_matches(&bases, &[""], paths), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(module: &str) -> ModuleRef {
+        ModuleRef {
+            module: module.into(),
+            kind: ReferenceKind::Import,
+            start_line: 0,
+            end_line: 1,
+        }
+    }
+
+    #[test]
+    fn rust_resolves_module_prefixes_and_rejects_super_above_crate_root() {
+        let paths = BTreeSet::from(["src/alpha.rs", "src/nested/child.rs", "alpha.rs"]);
+        assert_eq!(
+            rust("src/beta.rs", &reference("super::alpha::value"), &paths).0,
+            BTreeSet::from(["src/alpha.rs".into()])
+        );
+        assert_eq!(
+            rust(
+                "src/nested/mod.rs",
+                &reference("self::child::Value"),
+                &paths
+            )
+            .0,
+            BTreeSet::from(["src/nested/child.rs".into()])
+        );
+        assert!(
+            rust("src/lib.rs", &reference("super::alpha::value"), &paths)
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn python_resolves_exact_relative_modules_without_dropping_components() {
+        let paths = BTreeSet::from(["pkg/model.py", "pkg/sub/__init__.py"]);
+        assert_eq!(
+            python("pkg/sub/service.py", "..model", &paths).0,
+            BTreeSet::from(["pkg/model.py".into()])
+        );
+        assert_eq!(
+            python("pkg/main.py", ".sub", &paths).0,
+            BTreeSet::from(["pkg/sub/__init__.py".into()])
+        );
+        assert!(python("pkg/main.py", "...pkg.model", &paths).0.is_empty());
+        assert!(python("pkg/main.py", "model.missing", &paths).0.is_empty());
+    }
+
+    #[test]
+    fn typescript_maps_javascript_specifiers_and_refuses_path_escape() {
+        let paths = BTreeSet::from(["src/model.ts", "src/view/index.tsx"]);
+        assert_eq!(
+            typescript("src/main.ts", "./model.js", &paths).0,
+            BTreeSet::from(["src/model.ts".into()])
+        );
+        assert_eq!(
+            typescript("src/main.ts", "./view", &paths).0,
+            BTreeSet::from(["src/view/index.tsx".into()])
+        );
+        assert!(
+            typescript("src/main.ts", "../../src/model", &paths)
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            typescript("src/main.ts", "react", &paths),
+            (BTreeSet::new(), false)
+        );
+    }
+
+    #[test]
+    fn go_uses_nearest_module_and_collects_package_files_excluding_tests() {
+        let paths = BTreeSet::from([
+            "nested/model/a.go",
+            "nested/model/b.go",
+            "nested/model/a_test.go",
+            "model/a.go",
+        ]);
+        let modules = BTreeMap::from([
+            (String::new(), "example.test/root".into()),
+            ("nested".into(), "example.test/nested".into()),
+        ]);
+        assert_eq!(
+            go(
+                "nested/service/main.go",
+                "example.test/nested/model",
+                &paths,
+                &modules
+            )
+            .0,
+            BTreeSet::from(["nested/model/a.go".into(), "nested/model/b.go".into()])
+        );
+        assert_eq!(
+            go(
+                "nested/service/main.go",
+                "example.test/root/model",
+                &paths,
+                &modules
+            ),
+            (BTreeSet::new(), false)
+        );
+    }
+
+    #[test]
+    fn quoted_includes_use_endpoint_paths_and_angle_includes_remain_external() {
+        let paths = BTreeSet::from(["src/model.h", "include/shared.h"]);
+        assert_eq!(
+            include("src/main.cpp", "\"model.h\"", &paths).0,
+            BTreeSet::from(["src/model.h".into()])
+        );
+        assert_eq!(
+            include("src/main.cpp", "\"../include/shared.h\"", &paths).0,
+            BTreeSet::from(["include/shared.h".into()])
+        );
+        assert_eq!(
+            include("src/main.cpp", "<model.h>", &paths),
+            (BTreeSet::new(), false)
+        );
+    }
+}

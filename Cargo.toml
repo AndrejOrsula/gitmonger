@@ -25,6 +25,8 @@ gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.1.0" }
 gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.1.0" }
 gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.1.0" }
 clap = { version = "4.5", features = ["derive"] }
+clap_complete = "=4.6.11"
+clap_mangen = "=0.3.3"
 gix = { version = "0.87", features = ["sha256"] }
 portable-pty = "0.9"
 schemars = "1.2"
@@ -38,6 +40,12 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 tree-sitter = "0.27"
+tree-sitter-c = "=0.24.2"
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-go = "=0.25.0"
+tree-sitter-python = "=0.25.0"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-typescript = "=0.23.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

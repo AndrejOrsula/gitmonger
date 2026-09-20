@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Public facade for gitmonger.
 
+pub use gitmonger_core::order::Analysis;
+pub use gitmonger_core::order::{OrderEdge, OrderError, OrderReport, order};
 pub use gitmonger_core::{
     AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, UndoReport, VerifiedCommit,
     VerifyError, VerifyOptions, VerifyReport, backups, undo, verify,
@@ -15,4 +17,13 @@ pub use gitmonger_core::{ExplainError, ExplainPath, ExplainReport, ExplainUnit, 
 pub use gitmonger_core::{
     HunkInfo, HunkPath, HunksReport, check_repository, check_with_catalog, hunks,
 };
+pub use gitmonger_plan::jj::{
+    JjError, JjRevision, JjScript, resolve_change, script, script as jj_script,
+};
+pub use gitmonger_plan::{Churn, ChurnError, ChurnPlan, churn};
+pub use gitmonger_plan::{Dependency, DependencyPlan, dependency};
 pub use gitmonger_plan::{Directory, DraftPlan, PlanContext, PlannerBackend, directory};
+pub use gitmonger_plan::{
+    ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge,
+};
+pub use gitmonger_plan::{TodoError, TodoPlan, import_todo};

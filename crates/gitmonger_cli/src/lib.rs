@@ -3,17 +3,23 @@
 
 pub mod cli;
 pub mod error;
+pub mod findings;
 pub mod gate;
+pub mod generated;
+pub mod interop;
 pub mod output;
 
 use std::ffi::OsString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use clap::Parser;
-use cli::{Cli, Command, Format, Trailer};
+use cli::{Cli, Command, ForgeProvider, Format, Strategy, Trailer};
 use error::{ErrorCode, ExitCode};
 use gate::GateArgs;
+
+const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -80,19 +86,24 @@ pub fn run() -> std::process::ExitCode {
             return render_failure(format, "usage", &Failure::usage(&error)).into();
         }
     };
-    let command = match &cli.command {
-        Command::Plan { .. } => "plan",
-        Command::Hunks { .. } => "hunks",
-        Command::Check { .. } => "check",
-        Command::Explain { .. } => "explain",
-        Command::Apply { .. } => "apply",
-        Command::Verify { .. } => "verify",
-        Command::Undo { .. } => "undo",
-        Command::Backups { .. } => "backups",
-    };
+    let command = cli.command.as_ref().map_or(
+        if cli.explain.is_some() {
+            "explain"
+        } else {
+            "usage"
+        },
+        command_name,
+    );
     match execute(&cli) {
         Ok(code) => std::process::ExitCode::from(code),
-        Err(failure) => render_failure(cli.format, command, &failure).into(),
+        Err(failure) => {
+            let output_command = if command == "plan" && failure.class == ErrorCode::Usage {
+                "usage"
+            } else {
+                command
+            };
+            render_failure(cli.format, output_command, &failure).into()
+        }
     }
 }
 
@@ -119,12 +130,62 @@ fn requested_format(arguments: &[OsString]) -> Format {
 }
 
 fn execute(cli: &Cli) -> Result<u8, Failure> {
+    if let Some(code) = cli.explain.as_deref() {
+        if cli.command.is_some() {
+            return Err(Failure::usage(
+                "--explain CODE cannot be combined with a subcommand",
+            ));
+        }
+        return execute_explain_code(code, cli.format);
+    }
+    let Some(command) = cli.command.as_ref() else {
+        return Err(Failure::usage("a subcommand is required"));
+    };
     let directory = std::env::current_dir().map_err(|error| Failure::usage(&error))?;
-    match &cli.command {
-        Command::Plan { commit, .. } => {
-            execute_plan(&directory, commit.as_deref().unwrap_or("HEAD"), cli.format)
+    match command {
+        Command::Plan { commit, strategy } => execute_plan(
+            &directory,
+            commit.as_deref().unwrap_or("HEAD"),
+            *strategy,
+            cli.format,
+        ),
+        Command::ImportTodo { todo, range } => {
+            execute_import_todo(&directory, todo, range, cli.format)
+        }
+        Command::Forge {
+            range,
+            provider,
+            remote,
+            base,
+            branch_prefix,
+            independent,
+        } => {
+            let provider = match provider {
+                ForgeProvider::Github => gitmonger::ForgeProvider::Github,
+                ForgeProvider::Gitlab => gitmonger::ForgeProvider::Gitlab,
+            };
+            let options = gitmonger::ForgeOptions {
+                provider,
+                remote: remote.to_owned(),
+                base_branch: base.to_owned(),
+                branch_prefix: branch_prefix.to_owned(),
+                stack: !independent,
+            };
+            execute_forge(&directory, range, &options, cli.format)
+        }
+        Command::Completions { shell } => execute_completions(shell, cli.format),
+        Command::Man => execute_man(cli.format),
+        Command::ResolveJj { change, jj_command } => {
+            execute_resolve_jj(&directory, change, jj_command, cli.format)
+        }
+        Command::PlanJj { change, jj_command } => {
+            execute_plan_jj(&directory, change, jj_command, cli.format)
+        }
+        Command::ExportJj { plan, jj_command } => {
+            execute_export_jj(&directory, plan, jj_command, cli.format)
         }
         Command::Hunks { commit } => execute_hunks(&directory, commit, cli.format),
+        Command::Order { plan } => execute_order(&directory, plan, cli.format),
         Command::Check { plan } => execute_check(&directory, plan, cli.format),
         Command::Explain { plan } => execute_explain(&directory, plan, cli.format),
         Command::Apply {
@@ -166,13 +227,56 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
     }
 }
 
-fn execute_plan(repository_path: &Path, target: &str, format: Format) -> Result<u8, Failure> {
-    let repository = open_repository(repository_path)?;
-    let snapshot = repository
-        .inspect(target, "auto")
-        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-    let plan = gitmonger::directory(&snapshot);
-    let report = gitmonger::check(&plan, &snapshot);
+fn command_name(command: &Command) -> &'static str {
+    match command {
+        Command::Plan { .. } => "plan",
+        Command::ImportTodo { .. } => "import-todo",
+        Command::Forge { .. } => "forge",
+        Command::Completions { .. } => "completions",
+        Command::Man => "man",
+        Command::Hunks { .. } => "hunks",
+        Command::Order { .. } => "order",
+        Command::Check { .. } => "check",
+        Command::Explain { .. } => "explain",
+        Command::Apply { .. } => "apply",
+        Command::Verify { .. } => "verify",
+        Command::Undo { .. } => "undo",
+        Command::Backups { .. } => "backups",
+        Command::ResolveJj { .. } => "resolve-jj",
+        Command::PlanJj { .. } => "plan-jj",
+        Command::ExportJj { .. } => "export-jj",
+    }
+}
+
+fn execute_plan(
+    repository_path: &Path,
+    target: &str,
+    strategy: Strategy,
+    format: Format,
+) -> Result<u8, Failure> {
+    let (plan, report) = match strategy {
+        Strategy::Dir => {
+            let repository = open_repository(repository_path)?;
+            let snapshot = repository
+                .inspect(target, "auto")
+                .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+            let plan = gitmonger::directory(&snapshot);
+            let report = gitmonger::check(&plan, &snapshot);
+            (plan, report)
+        }
+        Strategy::Dep => {
+            let dependency = gitmonger::dependency(repository_path, target)
+                .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+            (dependency.plan, dependency.report)
+        }
+        Strategy::Churn => {
+            let churn = gitmonger::churn(repository_path, target).map_err(|error| {
+                let code = error.code();
+                Failure::core(&code, error.exit_code(), error.to_string())
+            })?;
+            (churn.plan, churn.report)
+        }
+    };
     let mut stdout = io::stdout().lock();
     output::write_plan(&mut stdout, format, &plan, &report).map_err(Failure::output)?;
     if format == Format::Human && !report.findings.is_empty() {
@@ -182,11 +286,201 @@ fn execute_plan(repository_path: &Path, target: &str, format: Format) -> Result<
     Ok(report.exit_code())
 }
 
+fn execute_import_todo(
+    repository_path: &Path,
+    todo_path: &Path,
+    range: &str,
+    format: Format,
+) -> Result<u8, Failure> {
+    let todo = interop::read_todo(todo_path)
+        .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
+    let imported = gitmonger::import_todo(repository_path, range, &todo)
+        .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
+    output::write_named_plan(
+        &mut io::stdout().lock(),
+        format,
+        "import-todo",
+        &imported.plan,
+        &imported.report,
+    )
+    .map_err(Failure::output)?;
+    if format == Format::Human && !imported.report.findings.is_empty() {
+        output::write_check(&mut io::stderr().lock(), Format::Human, &imported.report)
+            .map_err(Failure::output)?;
+    }
+    Ok(imported.report.exit_code())
+}
+
+fn execute_forge(
+    repository_path: &Path,
+    range: &str,
+    options: &gitmonger::ForgeOptions,
+    format: Format,
+) -> Result<u8, Failure> {
+    let report =
+        gitmonger::forge(repository_path, range, options).map_err(|error| forge_failure(&error))?;
+    output::write_report(&mut io::stdout().lock(), format, "forge", &report, 0)
+        .map_err(Failure::output)
+}
+
+fn forge_failure(error: &gitmonger::ForgeError) -> Failure {
+    let status = match error {
+        gitmonger::ForgeError::Repository(_) | gitmonger::ForgeError::RangeRequired { .. } => 5,
+        gitmonger::ForgeError::Resources { .. } | gitmonger::ForgeError::BaseMismatch { .. } => 2,
+        gitmonger::ForgeError::InvalidBranch { .. }
+        | gitmonger::ForgeError::InvalidRemote { .. }
+        | gitmonger::ForgeError::InvalidMessage { .. } => 1,
+    };
+    Failure::core(error.code(), status, error.to_string())
+}
+
+fn execute_completions(shell: &str, format: Format) -> Result<u8, Failure> {
+    let rendered = generated::completions(shell).map_err(|error| Failure::usage(&error))?;
+    if format == Format::Human {
+        io::stdout()
+            .lock()
+            .write_all(rendered.as_bytes())
+            .map_err(Failure::output)?;
+        return Ok(0);
+    }
+    output::write_report(
+        &mut io::stdout().lock(),
+        format,
+        "completions",
+        &serde_json::json!({"text": rendered}),
+        0,
+    )
+    .map_err(Failure::output)
+}
+
+fn execute_man(format: Format) -> Result<u8, Failure> {
+    let rendered = generated::manual().map_err(|error| Failure::usage(&error))?;
+    if format == Format::Human {
+        io::stdout()
+            .lock()
+            .write_all(rendered.as_bytes())
+            .map_err(Failure::output)?;
+        return Ok(0);
+    }
+    output::write_report(
+        &mut io::stdout().lock(),
+        format,
+        "man",
+        &serde_json::json!({"text": rendered}),
+        0,
+    )
+    .map_err(Failure::output)
+}
+
+fn execute_explain_code(code: &str, format: Format) -> Result<u8, Failure> {
+    let explanation = findings::explanation(code).ok_or_else(|| {
+        let message = format!("unknown finding or error code `{code}`");
+        Failure::usage(&message)
+    })?;
+    output::write_report(&mut io::stdout().lock(), format, "explain", &explanation, 0)
+        .map_err(Failure::output)
+}
+
+fn execute_resolve_jj(
+    repository_path: &Path,
+    change: &str,
+    jj_command: &Path,
+    format: Format,
+) -> Result<u8, Failure> {
+    let revision = gitmonger::resolve_change(repository_path, change, jj_command)
+        .map_err(|error| jj_failure(&error))?;
+    output::write_report(&mut io::stdout().lock(), format, "resolve-jj", &revision, 0)
+        .map_err(Failure::output)
+}
+
+fn execute_plan_jj(
+    repository_path: &Path,
+    change: &str,
+    jj_command: &Path,
+    format: Format,
+) -> Result<u8, Failure> {
+    let revision = gitmonger::resolve_change(repository_path, change, jj_command)
+        .map_err(|error| jj_failure(&error))?;
+    let repository = open_repository(repository_path)?;
+    let snapshot = repository
+        .inspect(&revision.commit_id, "auto")
+        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+    let plan = gitmonger::directory(&snapshot);
+    let report = gitmonger::check(&plan, &snapshot);
+    output::write_named_plan(&mut io::stdout().lock(), format, "plan-jj", &plan, &report)
+        .map_err(Failure::output)?;
+    if format == Format::Human && !report.findings.is_empty() {
+        output::write_check(&mut io::stderr().lock(), Format::Human, &report)
+            .map_err(Failure::output)?;
+    }
+    Ok(report.exit_code())
+}
+
+fn execute_export_jj(
+    repository_path: &Path,
+    plan_path: &Path,
+    jj_command: &Path,
+    format: Format,
+) -> Result<u8, Failure> {
+    let plan = load_plan(plan_path)?;
+    let report = gitmonger::jj_script(repository_path, &plan, jj_command)
+        .map_err(|error| jj_failure(&error))?;
+    if format == Format::Human {
+        io::stdout()
+            .lock()
+            .write_all(report.script.as_bytes())
+            .map_err(Failure::output)?;
+        return Ok(0);
+    }
+    output::write_report(&mut io::stdout().lock(), format, "export-jj", &report, 0)
+        .map_err(Failure::output)
+}
+
+fn jj_failure(error: &gitmonger::JjError) -> Failure {
+    let status = match error {
+        gitmonger::JjError::InvalidChangeId { .. }
+        | gitmonger::JjError::InvalidExecutable { .. }
+        | gitmonger::JjError::Unsupported { .. }
+        | gitmonger::JjError::InvalidPlan { .. }
+        | gitmonger::JjError::InvalidData { .. } => 2,
+        gitmonger::JjError::Resources { .. }
+        | gitmonger::JjError::Process { .. }
+        | gitmonger::JjError::ResolutionOutput { .. }
+        | gitmonger::JjError::DivergentChange { .. }
+        | gitmonger::JjError::NonGitCommit { .. }
+        | gitmonger::JjError::Repository(_) => 5,
+    };
+    Failure::core(error.code(), status, error.to_string())
+}
+
+fn write_plan_result(
+    out: &mut impl Write,
+    format: Format,
+    plan: &gitmonger::Plan,
+    report: &gitmonger::CheckReport,
+) -> io::Result<()> {
+    output::write_plan(out, format, plan, report)
+}
+
 fn execute_hunks(repository_path: &Path, target: &str, format: Format) -> Result<u8, Failure> {
     let report = gitmonger::hunks(repository_path, target)
         .map_err(|error| repository_failure(error.code(), error.to_string()))?;
     output::write_report(&mut io::stdout().lock(), format, "hunks", &report, 0)
         .map_err(Failure::output)
+}
+
+fn execute_order(repository_path: &Path, plan_path: &Path, format: Format) -> Result<u8, Failure> {
+    let plan = load_plan(plan_path)?;
+    let report = gitmonger::order(repository_path, &plan)
+        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+    output::write_report(
+        &mut io::stdout().lock(),
+        format,
+        "order",
+        &report,
+        report.exit_code(),
+    )
+    .map_err(Failure::output)
 }
 
 fn execute_check(repository_path: &Path, plan_path: &Path, format: Format) -> Result<u8, Failure> {
@@ -311,7 +605,19 @@ fn execute_backups(
 fn load_plan(path: &Path) -> Result<gitmonger::Plan, Failure> {
     let format = gitmonger::PlanFormat::from_path(path)
         .ok_or_else(|| Failure::usage("plan extension must be .toml or .json"))?;
-    let text = std::fs::read_to_string(path).map_err(|error| Failure::usage(&error))?;
+    let file = File::open(path).map_err(|error| Failure::usage(&error))?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PLAN_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| Failure::usage(&error))?;
+    if bytes.len() > MAX_PLAN_BYTES {
+        return Err(Failure::core(
+            "plan.resources",
+            2,
+            format!("plan input exceeds the {MAX_PLAN_BYTES}-byte limit"),
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| Failure::usage(&error))?;
     gitmonger::model::parse(&text, format).map_err(|error| Failure {
         class: if error.is_schema() {
             ErrorCode::Invalid

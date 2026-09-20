@@ -17,4 +17,7 @@ path = "src/main.rs"
 gitmonger = { workspace = true, features = ["schema"] }
 schemars.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 thiserror.workspace = true
+gitmonger_fixtures.workspace = true
+tempfile.workspace = true

@@ -12,11 +12,14 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+#[cfg(test)]
+use std::cell::RefCell;
+
 use crate::write::{BackendError, Storage, Writer};
 
 /// Redirect-like Git environment variables that must not choose a repository
 /// or index different from the one opened by [`Writer`].
-const REDIRECT_ENV: &[&str] = &[
+pub(crate) const REDIRECT_ENV: &[&str] = &[
     "GIT_DIR",
     "GIT_COMMON_DIR",
     "GIT_WORK_TREE",
@@ -30,6 +33,44 @@ const REDIRECT_ENV: &[&str] = &[
     "GIT_GRAFT_FILE",
     "GIT_SHALLOW_FILE",
 ];
+
+#[cfg(test)]
+thread_local! {
+    static RESTORE_CHECKOUT_HOOK: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_restore_checkout_hook() {
+    RESTORE_CHECKOUT_HOOK.with(|hook| {
+        if let Some(callback) = hook.borrow_mut().as_mut() {
+            callback();
+        }
+    });
+}
+
+#[cfg(test)]
+struct RestoreCheckoutHookGuard;
+
+#[cfg(test)]
+fn install_restore_checkout_hook(callback: impl FnMut() + 'static) -> RestoreCheckoutHookGuard {
+    RESTORE_CHECKOUT_HOOK.with(|hook| {
+        let previous = hook.borrow_mut().replace(Box::new(callback));
+        assert!(
+            previous.is_none(),
+            "restore checkout hook already installed"
+        );
+    });
+    RestoreCheckoutHookGuard
+}
+
+#[cfg(test)]
+impl Drop for RestoreCheckoutHookGuard {
+    fn drop(&mut self) {
+        RESTORE_CHECKOUT_HOOK.with(|hook| {
+            hook.borrow_mut().take();
+        });
+    }
+}
 
 /// The repository state needed to restore `HEAD` after an in-place gate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -159,8 +200,7 @@ impl Writer {
         let commit = self.resolve_checkout_commit(commit)?.to_string();
         let status_matches_head = self
             .checkout_state()
-            .ok()
-            .is_some_and(|state| state.head == commit);
+            .is_ok_and(|state| state.head == commit);
         let mut tracked = BTreeSet::new();
         for cached in [false, true] {
             let args = diff_args(&commit, cached);
@@ -269,14 +309,15 @@ impl Writer {
     ///
     /// The original branch must still point at [`CheckoutState::head`]. The
     /// branch is checked before and after the tree restore, and reattachment
-    /// uses a compare-and-swap edit of `HEAD`; the branch reference is never
-    /// written. Git hooks are disabled for the tree restore.
+    /// holds the branch's ref lock while compare-and-swapping `HEAD`.
+    /// Git hooks are disabled for the tree restore.
     ///
     /// # Errors
     ///
     /// Returns `repo.branch_moved` or `repo.head_changed` when concurrent
-    /// state is detected, `repo.untracked_clobber` for a protected output, or
-    /// an explicit restoration error when the work-tree or `HEAD` edit fails.
+    /// state is detected, `repo.dirty` when tracked content remains changed,
+    /// `repo.untracked_clobber` for a protected output, or an explicit
+    /// restoration error when the work-tree or `HEAD` edit fails.
     pub fn restore_checkout(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
         self.reject_checkout_memory("restore_checkout")?;
         let work_dir = self.work_dir()?;
@@ -294,10 +335,16 @@ impl Writer {
         }
         self.refuse_untracked_clobber(&original, &work_dir)?;
         self.checkout_detached(&original)?;
-        if let Some(branch) = state.branch.as_deref() {
+        let branch_lock = if let Some(branch) = state.branch.as_deref() {
             self.ensure_branch_matches(branch, &original)?;
-            self.restore_symbolic_head(branch, &original)?;
-        }
+            #[cfg(test)]
+            run_restore_checkout_hook();
+            Some(self.restore_symbolic_head(branch, &original)?)
+        } else {
+            None
+        };
+        self.verify_restored_checkout(state, &original)?;
+        drop(branch_lock);
         Ok(())
     }
 
@@ -551,7 +598,52 @@ impl Writer {
         Ok(())
     }
 
-    fn restore_symbolic_head(&self, branch: &str, expected: &str) -> Result<(), BackendError> {
+    fn verify_restored_checkout(
+        &self,
+        state: &CheckoutState,
+        expected: &str,
+    ) -> Result<(), BackendError> {
+        if let Some(branch) = state.branch.as_deref() {
+            self.ensure_branch_matches(branch, expected)?;
+        }
+        let current = self.checkout_state()?;
+        if current.head != expected {
+            return Err(BackendError::new(
+                "repo.head_changed",
+                format!(
+                    "HEAD changed during restoration: expected `{expected}`, found `{}`",
+                    current.head
+                ),
+            ));
+        }
+        if current.branch != state.branch {
+            return Err(BackendError::new(
+                "repo.head_changed",
+                format!(
+                    "HEAD shape changed during restoration: expected `{}`, found `{}`",
+                    state.branch.as_deref().unwrap_or("detached"),
+                    current.branch.as_deref().unwrap_or("detached")
+                ),
+            ));
+        }
+        let dirty = self.dirtied_against(expected)?;
+        if !dirty.tracked.is_empty() {
+            return Err(BackendError::new(
+                "repo.dirty",
+                format!(
+                    "tracked paths changed during restoration: {}",
+                    format_paths(&dirty.tracked)
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn restore_symbolic_head(
+        &self,
+        branch: &str,
+        expected: &str,
+    ) -> Result<gix::lock::Marker, BackendError> {
         let head = self
             .repo
             .try_find_reference("HEAD")
@@ -579,9 +671,37 @@ impl Writer {
                 format!("HEAD moved from `{expected}` to `{actual}` during restoration"),
             ));
         }
-        let name = branch.to_owned().try_into().map_err(|source| {
+        let name: gix::refs::FullName = branch.to_owned().try_into().map_err(|source| {
             BackendError::new("repo.head", format!("invalid branch `{branch}`: {source}"))
         })?;
+        let branch_lock = self.hold_branch_lock(branch)?;
+        self.ensure_branch_matches(branch, expected)?;
+        let branch_reference = self
+            .repo
+            .try_find_reference(branch)
+            .map_err(|source| BackendError::Repository {
+                code: "repo.refs".to_owned(),
+                message: format!("could not read original branch `{branch}`: {source}"),
+            })?
+            .ok_or_else(|| {
+                BackendError::new(
+                    "repo.branch_moved",
+                    format!("original branch `{branch}` no longer exists"),
+                )
+            })?;
+        let branch_target = branch_reference.target();
+        let branch_id = branch_target.try_id().ok_or_else(|| {
+            BackendError::new(
+                "repo.branch_moved",
+                format!("original branch `{branch}` is no longer a direct reference"),
+            )
+        })?;
+        if branch_id != expected_id.as_ref() {
+            return Err(BackendError::new(
+                "repo.branch_moved",
+                format!("original branch `{branch}` moved from `{expected}` to `{branch_id}`"),
+            ));
+        }
         let head_name = "HEAD".to_owned().try_into().map_err(|source| {
             BackendError::new("repo.head", format!("invalid HEAD name: {source}"))
         })?;
@@ -595,20 +715,41 @@ impl Writer {
                 expected: gix::refs::transaction::PreviousValue::MustExistAndMatch(
                     gix::refs::Target::Object(actual.to_owned()),
                 ),
-                new: gix::refs::Target::Symbolic(name),
+                new: gix::refs::Target::Symbolic(name.clone()),
             },
             name: head_name,
             deref: false,
         };
         self.repo
             .edit_reference(edit)
-            .map(|_| ())
+            .map(|_| branch_lock)
             .map_err(|source| {
                 BackendError::new(
                     "repo.head_restore",
-                    format!("could not reattach HEAD to `{branch}`: {source}"),
+                    format!("could not reattach HEAD to `{branch}` while guarded: {source}"),
                 )
             })
+    }
+
+    fn hold_branch_lock(&self, branch: &str) -> Result<gix::lock::Marker, BackendError> {
+        let relative = branch.strip_prefix("refs/").ok_or_else(|| {
+            BackendError::new(
+                "repo.head_restore",
+                format!("cannot guard non-reference branch `{branch}`"),
+            )
+        })?;
+        let resource = self.repo.common_dir().join("refs").join(relative);
+        gix::lock::Marker::acquire_to_hold_resource(
+            &resource,
+            gix::lock::acquire::Fail::Immediately,
+            Some(self.repo.common_dir().to_owned()),
+        )
+        .map_err(|source| {
+            BackendError::new(
+                "repo.head_restore",
+                format!("could not guard original branch `{branch}`: {source}"),
+            )
+        })
     }
 
     fn resolve_tree_oid(&self, value: &str) -> Result<String, BackendError> {
@@ -836,13 +977,19 @@ fn command_output(stderr: &[u8], stdout: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::error::Error as StdError;
     use std::fs;
     use std::path::PathBuf;
+    use std::process::{Command, Stdio};
+    use std::rc::Rc;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use gitmonger_fixtures::GitRepository;
 
-    use super::{CheckoutState, paths_conflict, status_paths};
+    use super::{CheckoutState, install_restore_checkout_hook, paths_conflict, status_paths};
     use crate::write::{Storage, Writer};
 
     type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
@@ -1202,6 +1349,152 @@ mod tests {
             assert_eq!(repository.head_oid()?, base);
             assert_eq!(repository.rev_parse("refs/heads/main")?, base);
             assert_ne!(target, base);
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_does_not_reattach_while_the_original_branch_is_moving() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            writer.checkout(&base)?;
+
+            let marker_resource = repository.path().join(".git/refs/heads/main");
+            let marker_slot = Rc::new(RefCell::new(None));
+            let updater_slot = Rc::new(RefCell::new(None));
+            let (started_sender, started_receiver) = mpsc::channel();
+            let updater_path = repository.path().to_owned();
+            let updater_target = base.clone();
+            let marker_slot_hook = Rc::clone(&marker_slot);
+            let updater_slot_hook = Rc::clone(&updater_slot);
+            let hook = install_restore_checkout_hook(move || {
+                let marker = gix::lock::Marker::acquire_to_hold_resource(
+                    &marker_resource,
+                    gix::lock::acquire::Fail::Immediately,
+                    None,
+                )
+                .expect("branch marker");
+                let path = updater_path.clone();
+                let target = updater_target.clone();
+                let sender = started_sender.clone();
+                let handle = thread::spawn(move || {
+                    sender.send(()).expect("branch updater start");
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        let mut command = Command::new("git");
+                        for (name, _) in std::env::vars_os() {
+                            if name.to_string_lossy().starts_with("GIT_") {
+                                command.env_remove(name);
+                            }
+                        }
+                        let status = command
+                            .current_dir(&path)
+                            .args(["update-ref", "refs/heads/main", &target])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .expect("branch update");
+                        if status.success() {
+                            return Ok(());
+                        }
+                        let last_status = status.code();
+                        if Instant::now() >= deadline {
+                            return Err(format!(
+                                "branch update deadline expired; last raw status: {last_status:?}"
+                            ));
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                });
+                started_receiver.recv().expect("branch updater ready");
+                marker_slot_hook.borrow_mut().replace(marker);
+                updater_slot_hook.borrow_mut().replace(handle);
+            });
+
+            let result = writer.restore_checkout(&state);
+            drop(hook);
+            drop(marker_slot.borrow_mut().take());
+            let updater = updater_slot
+                .borrow_mut()
+                .take()
+                .ok_or("branch updater was not installed")?;
+            let updater_result = updater
+                .join()
+                .map_err(|_| std::io::Error::other("branch updater panicked"))?;
+            if let Err(message) = updater_result {
+                return Err(std::io::Error::other(message).into());
+            }
+
+            let error = result.expect_err("a concurrent branch move must prevent reattachment");
+            assert_eq!(error.code(), "repo.head_restore");
+            assert_eq!(repository.rev_parse("refs/heads/main")?, base);
+            assert_eq!(repository.head_oid()?, target);
+            assert!(
+                repository
+                    .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .is_err()
+            );
+            assert_ne!(target, base);
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_reports_a_branch_move_after_the_final_precheck() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let base = repository.commit_at("base", 1_700_000_000)?;
+            repository.write_file("tracked.txt", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_001)?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            writer.checkout(&base)?;
+
+            let path = repository.path().to_owned();
+            let branch_target = base.clone();
+            let hook = install_restore_checkout_hook(move || {
+                let mut command = Command::new("git");
+                for (name, _) in std::env::vars_os() {
+                    if name.to_string_lossy().starts_with("GIT_") {
+                        command.env_remove(name);
+                    }
+                }
+                let status = command
+                    .current_dir(path.as_path())
+                    .args(["update-ref", "refs/heads/main", &branch_target])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .expect("branch update");
+                assert!(status.success(), "branch update status: {status:?}");
+            });
+
+            let result = writer.restore_checkout(&state);
+            drop(hook);
+            let error = result.expect_err("a post-precheck branch move must be rejected");
+            assert_eq!(error.code(), "repo.branch_moved");
+            assert_eq!(repository.rev_parse("refs/heads/main")?, base);
+            assert_eq!(repository.head_oid()?, target);
+            assert!(
+                repository
+                    .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+                    .is_err()
+            );
             Ok(())
         })()
         .expect("checkout fixture");

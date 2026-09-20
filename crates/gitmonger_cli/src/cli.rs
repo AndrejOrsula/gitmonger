@@ -16,12 +16,25 @@ pub enum Format {
     Json,
 }
 
-/// The planner available in the P1 command surface.
+/// The planner available in the command surface.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Strategy {
     /// Group changed paths by directory.
     #[default]
     Dir,
+    /// Group changed paths using extracted dependencies.
+    Dep,
+    /// Group changed paths using commit churn evidence.
+    Churn,
+}
+
+/// Review provider used by the forge command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ForgeProvider {
+    /// GitHub's `gh pr create` command.
+    Github,
+    /// GitLab's `glab mr create` command.
+    Gitlab,
 }
 
 /// The optional trailer policy for applied commits.
@@ -34,20 +47,90 @@ pub enum Trailer {
 /// The commands implemented by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Propose a read-only plan for a commit.
+    /// Propose a read-only plan for a commit or range.
     Plan {
-        /// Commit to plan, or the current branch head when omitted.
-        #[arg(value_name = "COMMIT")]
+        /// Commit or range to plan, or the current branch head when omitted.
+        #[arg(value_name = "COMMIT|RANGE")]
         commit: Option<String>,
         /// Planning strategy.
         #[arg(long, value_enum, default_value_t = Strategy::Dir)]
         strategy: Strategy,
     },
-    /// List bounded spine-file hunks for a commit.
+    /// Import a bounded interactive-rebase todo list as a read-only plan.
+    ImportTodo {
+        /// Todo-list file to read.
+        #[arg(value_name = "TODO")]
+        todo: PathBuf,
+        /// Explicit linear source range.
+        #[arg(long, required = true, value_name = "RANGE")]
+        range: String,
+    },
+    /// Print branch, push, and review-request commands for a source range.
+    Forge {
+        /// Explicit linear source range.
+        #[arg(value_name = "RANGE")]
+        range: String,
+        /// Review provider whose command syntax is printed.
+        #[arg(long, value_enum, default_value_t = ForgeProvider::Github)]
+        provider: ForgeProvider,
+        /// Remote passed to each printed `git push` command.
+        #[arg(long, default_value = "origin")]
+        remote: String,
+        /// Authored base branch for the first review request.
+        #[arg(long, required = true, value_name = "BRANCH")]
+        base: String,
+        /// Prefix used for generated branches.
+        #[arg(long, default_value = "gitmonger")]
+        branch_prefix: String,
+        /// Cherry-pick each unit onto the authored base for independent requests.
+        #[arg(long)]
+        independent: bool,
+    },
+    /// Render shell completion for the selected shell.
+    Completions {
+        /// Shell accepted by clap-complete.
+        shell: String,
+    },
+    /// Render the root manual page.
+    Man,
+    /// Resolve one Jujutsu change ID to its Git commit object ID.
+    ResolveJj {
+        /// Jujutsu change ID or unambiguous prefix.
+        #[arg(value_name = "CHANGE")]
+        change: String,
+        /// Jujutsu executable invoked directly.
+        #[arg(long, default_value = "jj", value_name = "PATH")]
+        jj_command: PathBuf,
+    },
+    /// Plan a Jujutsu change through the existing directory planner.
+    PlanJj {
+        /// Jujutsu change ID or unambiguous prefix.
+        #[arg(value_name = "CHANGE")]
+        change: String,
+        /// Jujutsu executable invoked directly.
+        #[arg(long, default_value = "jj", value_name = "PATH")]
+        jj_command: PathBuf,
+    },
+    /// Render a print-only Jujutsu split script for a checked plan.
+    ExportJj {
+        /// Plan file to export.
+        #[arg(value_name = "PLAN")]
+        plan: PathBuf,
+        /// Jujutsu executable invoked directly.
+        #[arg(long, default_value = "jj", value_name = "PATH")]
+        jj_command: PathBuf,
+    },
+    /// List bounded spine-file hunks for a commit or range.
     Hunks {
-        /// Commit whose changed paths should be catalogued.
-        #[arg(value_name = "COMMIT")]
+        /// Commit or range whose changed paths should be catalogued.
+        #[arg(value_name = "COMMIT|RANGE")]
         commit: String,
+    },
+    /// Report dependency ordering for a plan without editing it.
+    Order {
+        /// Plan file to inspect.
+        #[arg(value_name = "PLAN")]
+        plan: PathBuf,
     },
     /// Check a plan against the repository.
     Check {
@@ -124,9 +207,12 @@ pub struct Cli {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value = "human")]
     pub format: Format,
+    /// Explain one stable finding or error code without opening a repository.
+    #[arg(long, global = true, value_name = "CODE")]
+    pub explain: Option<String>,
     /// Requested operation.
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 #[cfg(test)]
@@ -141,10 +227,10 @@ mod tests {
         assert_eq!(cli.format, Format::Human);
         assert_eq!(
             cli.command,
-            Command::Plan {
+            Some(Command::Plan {
                 commit: None,
                 strategy: Strategy::Dir,
-            }
+            })
         );
     }
 
@@ -153,9 +239,9 @@ mod tests {
         let cli = Cli::parse_from(["gitmonger", "hunks", "HEAD"]);
         assert_eq!(
             cli.command,
-            Command::Hunks {
+            Some(Command::Hunks {
                 commit: "HEAD".into(),
-            }
+            })
         );
     }
 
@@ -165,17 +251,17 @@ mod tests {
         assert_eq!(cli.format, Format::Json);
         assert_eq!(
             cli.command,
-            Command::Check {
+            Some(Command::Check {
                 plan: "plan.toml".into(),
-            }
+            })
         );
     }
 
     #[test]
-    fn clap_keeps_unwired_strategies_out_of_the_surface() {
-        let error = Cli::try_parse_from(["gitmonger", "plan", "--strategy", "dep"])
-            .expect_err("dep is a later phase");
-        assert_eq!(error.exit_code(), 2);
+    fn parses_code_explanation_without_a_subcommand() {
+        let cli = Cli::parse_from(["gitmonger", "--explain", "coverage.missing"]);
+        assert_eq!(cli.explain.as_deref(), Some("coverage.missing"));
+        assert!(cli.command.is_none());
     }
 
     #[test]
@@ -183,14 +269,14 @@ mod tests {
         let cli = Cli::parse_from(["gitmonger", "apply", "plan.toml"]);
         assert_eq!(
             cli.command,
-            Command::Apply {
+            Some(Command::Apply {
                 plan: "plan.toml".into(),
                 gate: GateArgs::default(),
                 apply: false,
                 published: false,
                 require_good_signature: false,
                 trailer: None,
-            }
+            })
         );
     }
 
@@ -210,7 +296,7 @@ mod tests {
         ]);
         assert_eq!(
             cli.command,
-            Command::Apply {
+            Some(Command::Apply {
                 plan: "plan.toml".into(),
                 gate: GateArgs {
                     gate: None,
@@ -222,7 +308,7 @@ mod tests {
                 published: true,
                 require_good_signature: true,
                 trailer: Some(Trailer::SplitFrom),
-            }
+            })
         );
     }
 
@@ -239,7 +325,7 @@ mod tests {
         ]);
         assert_eq!(
             cli.command,
-            Command::Verify {
+            Some(Command::Verify {
                 range: "base..head".into(),
                 gate: GateArgs {
                     gate: None,
@@ -249,7 +335,7 @@ mod tests {
                 },
                 against: "head".into(),
                 require_good_signature: false,
-            }
+            })
         );
     }
 
@@ -263,10 +349,10 @@ mod tests {
     #[test]
     fn undo_defaults_to_a_dry_run() {
         let cli = Cli::parse_from(["gitmonger", "undo"]);
-        assert_eq!(cli.command, Command::Undo { apply: false });
+        assert_eq!(cli.command, Some(Command::Undo { apply: false }));
 
         let cli = Cli::parse_from(["gitmonger", "undo", "--apply"]);
-        assert_eq!(cli.command, Command::Undo { apply: true });
+        assert_eq!(cli.command, Some(Command::Undo { apply: true }));
     }
 
     #[test]
@@ -274,11 +360,11 @@ mod tests {
         let cli = Cli::parse_from(["gitmonger", "backups"]);
         assert_eq!(
             cli.command,
-            Command::Backups {
+            Some(Command::Backups {
                 prune: false,
                 keep: 3,
                 apply: false,
-            }
+            })
         );
     }
 
@@ -291,11 +377,11 @@ mod tests {
         let cli = Cli::parse_from(["gitmonger", "backups", "--prune", "--keep", "0"]);
         assert_eq!(
             cli.command,
-            Command::Backups {
+            Some(Command::Backups {
                 prune: true,
                 keep: 0,
                 apply: false,
-            }
+            })
         );
     }
 }

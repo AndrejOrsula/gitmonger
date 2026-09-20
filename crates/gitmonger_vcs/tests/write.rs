@@ -4,6 +4,7 @@
 
 use std::error::Error as StdError;
 use std::fs;
+use std::io::Write as _;
 use std::process::Command;
 
 use gitmonger_fixtures::GitRepository;
@@ -362,6 +363,219 @@ fn open_reports_missing_repository_with_stable_code() {
         assert_eq!(error.code(), "repo.no_repository");
         assert!(!error.message().is_empty());
         assert!(matches!(error, BackendError::Repository { .. }));
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn signing_ignores_ambient_repository_and_object_redirects() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let _keys = configure_ssh_signer(&repository)?;
+        let redirected = tempdir()?;
+        let objects = redirected.path().join("objects");
+        fs::create_dir(&objects)?;
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", "writer_signing_redirect_child", "--nocapture"])
+            .env("GITMONGER_WRITER_TEST_REPO", repository.path())
+            .env("GITMONGER_WRITER_TEST_TARGET", target)
+            .env("GIT_OBJECT_DIRECTORY", &objects)
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                repository.path().join(".git/objects"),
+            )
+            .env("GIT_NAMESPACE", "gitmonger-redirect-test")
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::read_dir(&objects)?.count(),
+            0,
+            "signing wrote to redirected storage"
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn writer_signing_redirect_child() {
+    let result: Result = (|| {
+        let Some(path) = std::env::var_os("GITMONGER_WRITER_TEST_REPO") else {
+            return Ok(());
+        };
+        let target = std::env::var("GITMONGER_WRITER_TEST_TARGET")?;
+        let mut writer = Writer::open(std::path::Path::new(&path), Storage::Persistent)?;
+        assert_eq!(writer.state()?.head.as_deref(), Some(target.as_str()));
+        let source = writer.read_commit(&target)?;
+        for mode in [SignMode::Native, SignMode::GitBinary] {
+            let oid = writer.commit(&signed_spec(&source, mode))?;
+            assert_eq!(writer.read_commit(&oid)?.tree, source.tree);
+            assert_eq!(writer.signature_state(&oid)?, 'G');
+        }
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn oversized_commit_read_returns_resource_error() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let mut writer = Writer::open(repository.path(), Storage::Memory)?;
+        let source = writer.read_commit(&target)?;
+        let mut spec = signed_spec(&source, SignMode::Off);
+        spec.message = "x".repeat(16 * 1024 * 1024);
+        let oid = writer.commit(&spec)?;
+        let Err(error) = writer.read_commit(&oid) else {
+            return Err("oversized commit was accepted".into());
+        };
+        assert_eq!(error.code(), "repo.resources");
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn generic_bounded_blob_read_enforces_limit() {
+    let result: Result = (|| {
+        fn bounded<B: VcsBackend>(
+            backend: &B,
+            oid: &str,
+            limit: usize,
+        ) -> std::result::Result<Vec<u8>, BackendError> {
+            backend.read_blob_bounded(oid, limit)
+        }
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let source = writer.read_commit(&target)?;
+        let entry = writer
+            .read_tree(&source.tree)?
+            .into_iter()
+            .find(|(path, _)| path == "changed.txt")
+            .ok_or("missing changed.txt")?
+            .1;
+        assert_eq!(bounded(&writer, &entry.oid, 7)?, b"target\n");
+        assert_eq!(
+            bounded(&writer, &entry.oid, 6)
+                .expect_err("blob too large")
+                .code(),
+            "repo.resources"
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+fn write_loose_object(repository: &GitRepository, oid: &str, body: &[u8]) -> Result {
+    let mut compressed =
+        gix::zlib::stream::deflate::Write::new(Vec::new(), gix::zlib::Compression::BEST_SPEED);
+    compressed.write_all(body)?;
+    compressed.flush()?;
+    let object_dir = repository.path().join(".git/objects").join(&oid[..2]);
+    fs::create_dir_all(&object_dir)?;
+    fs::write(object_dir.join(&oid[2..]), compressed.into_inner())?;
+    Ok(())
+}
+
+#[test]
+fn bounded_tree_read_checks_header_before_decoding() {
+    let result: Result = (|| {
+        let repository = GitRepository::new()?;
+        let path = repository.path().join("oversized-tree");
+        fs::write(&path, vec![b'x'; 4096])?;
+        let oid = repository.git(&[
+            "hash-object",
+            "--literally",
+            "-w",
+            "-t",
+            "tree",
+            "oversized-tree",
+        ])?;
+        fs::remove_file(path)?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let error = writer
+            .read_tree_bounded(oid.trim(), 1024)
+            .expect_err("oversized tree must be rejected before decode");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains("4096"), "{error}");
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn bounded_tree_read_checks_header_before_materializing_object() {
+    let result: Result = (|| {
+        let repository = GitRepository::new()?;
+        let oid = "0123456789012345678901234567890123456789";
+        write_loose_object(&repository, oid, b"tree 16777217\0short")?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let error = writer
+            .read_tree_bounded(oid, 1024)
+            .expect_err("declared oversized tree must be rejected from its header");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains("16777217"), "{error}");
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn inspection_rejects_oversized_target_and_sampled_ancestor() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let source = writer.read_commit(&target)?;
+        let mut spec = signed_spec(&source, SignMode::Off);
+        spec.message = "x".repeat(16 * 1024 * 1024);
+        let oversized = writer.commit(&spec)?;
+        let backend = gitmonger_vcs::GitBackend::open(repository.path())?;
+        let Err(error) = backend.inspect(&oversized, "auto") else {
+            return Err("oversized target was accepted".into());
+        };
+        assert_eq!(error.code(), "repo.resources");
+        spec.message = "Small child".into();
+        spec.parents = vec![oversized];
+        let child = writer.commit(&spec)?;
+        let Err(error) = backend.inspect(&child, &target) else {
+            return Err("oversized sampled ancestor was accepted".into());
+        };
+        assert_eq!(error.code(), "repo.resources");
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn annotated_tag_depth_is_bounded_for_reads_and_inspection() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let mut previous = target.clone();
+        for depth in 1..=64 {
+            let name = format!("nested-{depth}");
+            repository.git(&["tag", "-a", "-m", "nested tag", &name, &previous])?;
+            previous = name;
+        }
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let inspector = gitmonger_vcs::GitBackend::open(repository.path())?;
+        assert_eq!(writer.read_commit(&previous)?.oid, target);
+        assert_eq!(inspector.inspect(&previous, "auto")?.target, target);
+        repository.git(&["tag", "-a", "-m", "one too many", "nested-65", &previous])?;
+        assert_eq!(
+            writer
+                .read_commit("nested-65")
+                .expect_err("tag limit")
+                .code(),
+            "repo.resources"
+        );
+        assert_eq!(
+            inspector
+                .inspect("nested-65", "auto")
+                .expect_err("tag limit")
+                .code(),
+            "repo.resources"
+        );
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");

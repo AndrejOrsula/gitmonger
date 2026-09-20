@@ -188,7 +188,7 @@ pub struct Policy {
     pub couples: Vec<Vec<String>>,
     /// Gate command argv, passed directly without a shell.
     pub gate: Vec<String>,
-    /// One author identity for a multi-author range (reserved for P4).
+    /// Author selector for a multi-author range: `head`, `base`, or `Name <email>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
 }

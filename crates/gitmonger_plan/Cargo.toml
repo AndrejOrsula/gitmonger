@@ -12,5 +12,16 @@ workspace = true
 [dependencies]
 gitmonger_core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+gitmonger_vcs.workspace = true
+schemars = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+gitmonger_fixtures.workspace = true
+
+[features]
+default = []
+schema = ["dep:schemars", "gitmonger_core/schema"]

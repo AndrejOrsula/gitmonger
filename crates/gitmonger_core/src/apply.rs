@@ -1,6 +1,6 @@
 //! The verified replay entry point. Persistent writes are coordinated here.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,12 @@ use serde::Serialize;
 
 use crate::metadata::{CommitTimes, PreparedDates, Timestamp};
 use crate::{CheckReport, Finding, Plan, Severity, Summary, check_with_catalog, model};
+
+const DESCENDANT_LIMIT: usize = 4096;
+const DESCENDANT_MESSAGE_LIMIT: usize = 1024 * 1024;
+const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
+const DESCENDANT_IDENTITY_LIMIT: usize = 1024 * 1024;
+const PROVENANCE_BLOB_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Optional provenance trailer generated during replay.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -52,6 +58,21 @@ pub struct AppliedCommit {
     pub signature: Option<char>,
 }
 
+/// One source descendant recreated as a continuation of the split prefix.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppliedDescendant {
+    /// Original source descendant object id.
+    pub source_oid: String,
+    /// Recreated descendant object id.
+    pub oid: String,
+    /// Exact source tree identity retained by the rewritten commit.
+    pub tree: String,
+    /// Exact source commit message.
+    pub message: String,
+    /// Git's signature status, when signing was requested and executed.
+    pub signature: Option<char>,
+}
+
 /// A verified series and its publication result.
 #[derive(Debug, Serialize)]
 pub struct ApplyReport {
@@ -67,20 +88,32 @@ pub struct ApplyReport {
     pub unsigned_preview: bool,
     /// Original target commit.
     pub source: String,
+    /// Original branch head before replay.
+    pub original_head: String,
+    /// Original branch-head tree.
+    pub original_tree: String,
     /// Resolved base commit.
     pub base: String,
     /// Last commit of the verified series.
     pub head: String,
     /// Verified final tree.
     pub tree: String,
+    /// Last commit in the split prefix.
+    pub split_head: String,
+    /// Tree proven for the split prefix.
+    pub split_tree: String,
     /// Ordered series.
     pub commits: Vec<AppliedCommit>,
+    /// Recreated descendants, oldest first.
+    pub descendants: Vec<AppliedDescendant>,
     /// Backup slot, when persistent replay succeeded.
     pub backup_ref: Option<String>,
     /// Run slot, when persistent replay succeeded.
     pub run_ref: Option<String>,
     /// Published provenance reference.
     pub plan_ref: Option<String>,
+    /// Published reparent receipt reference, when descendants were rewritten.
+    pub reparent_ref: Option<String>,
 }
 
 /// Failure of validation, replay, verification or publication.
@@ -143,9 +176,22 @@ impl ApplyError {
     }
 
     fn invalid(report: CheckReport) -> Self {
+        let code = report
+            .findings
+            .iter()
+            .find(|finding| {
+                matches!(
+                    finding.code.as_str(),
+                    "repo.range_multi_author"
+                        | "plan.author"
+                        | "repo.target_not_head"
+                        | "repo.descendants"
+                )
+            })
+            .map_or("plan.invalid", |finding| finding.code.as_str());
         Self {
             gate: None,
-            code: "plan.invalid".into(),
+            code: code.into(),
             status: report.exit_code(),
             message: "plan failed validation".into(),
             source: None,
@@ -195,7 +241,11 @@ struct Prepared {
     plan: Plan,
     checked: CheckReport,
     snapshot: gitmonger_vcs::Snapshot,
+    base: gitmonger_vcs::write::CommitRecord,
     source: gitmonger_vcs::write::CommitRecord,
+    original: gitmonger_vcs::write::CommitRecord,
+    descendants: Vec<gitmonger_vcs::write::CommitRecord>,
+    author: Signature,
     runner: Signature,
     dates: PreparedDates,
     sign: SignMode,
@@ -212,20 +262,36 @@ fn prepare<B: VcsBackend>(
         crate::gate::process::validate_argv(&gate.argv)
             .map_err(|error| ApplyError::new("usage", 1, error.to_string()))?;
     }
-    model::to_toml(plan).map_err(|error| ApplyError::new("plan.schema", 2, error.to_string()))?;
+    let _ = canonical_plan_text(plan)?;
     let snapshot = backend
         .inspect(&plan.meta.target, &plan.meta.base)
         .map_err(ApplyError::backend)?;
     let source = backend
         .read_commit(&snapshot.target)
         .map_err(ApplyError::backend)?;
+    let base = backend
+        .read_commit(&snapshot.base)
+        .map_err(ApplyError::backend)?;
+    let original_oid = snapshot
+        .head
+        .clone()
+        .ok_or_else(|| ApplyError::new("repo.unborn", 5, "current branch has no HEAD commit"))?;
+    let original = backend
+        .read_commit(&original_oid)
+        .map_err(ApplyError::backend)?;
+    for record in [&base, &source, &original] {
+        crate::resource::record_bytes(record)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    }
     let runner = if options.write || plan.policy.signoff {
         backend.runner().map_err(ApplyError::backend)?
     } else {
-        source.committer.clone()
+        crate::resource::copy_signature(&source.committer)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?
     };
-    let mut effective = plan.clone();
-    effective.meta.target.clone_from(&snapshot.target);
+    let mut effective = crate::range::effective_plan(plan, &snapshot)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    effective.meta.target = snapshot.plan_target();
     effective.meta.base.clone_from(&snapshot.base);
     for unit in &mut effective.units {
         if effective.policy.signoff {
@@ -239,19 +305,20 @@ fn prepare<B: VcsBackend>(
             append_trailer(&mut unit.body, "Split-from", &snapshot.target);
         }
     }
+    let _ = canonical_plan_text(&effective)?;
     let catalog = crate::hunks::Catalog::read(backend, &snapshot).map_err(ApplyError::backend)?;
     let mut checked = check_with_catalog(&effective, &snapshot, &catalog);
-    if effective.policy.author.is_some() {
-        checked.findings.push(finding(
-            "plan.unsupported_policy",
-            Severity::Error,
-            None,
-            "author overrides are reserved for range input",
-        ));
-    }
     if !checked.ok() {
         return Err(ApplyError::invalid(checked));
     }
+    let descendants = validate_descendants(backend, &snapshot, &original)?;
+    let author = match crate::range::resolve_author(&snapshot, &effective.policy)
+        .map_err(|error| ApplyError::new(error.code(), 2, error.message()))?
+    {
+        Some(author) => author,
+        None => crate::resource::copy_signature(&source.author)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
+    };
     check_publication(backend, &snapshot, options, &mut checked)?;
     let signed = effective.policy.sign.map_or_else(
         || backend.signing_default().map_err(ApplyError::backend),
@@ -277,12 +344,105 @@ fn prepare<B: VcsBackend>(
         plan: effective,
         checked,
         snapshot,
+        base,
         source,
+        original,
+        descendants,
+        author,
         runner,
         dates,
         sign,
         catalog,
     })
+}
+
+fn validate_descendants<B: VcsBackend>(
+    backend: &B,
+    snapshot: &gitmonger_vcs::Snapshot,
+    original: &gitmonger_vcs::write::CommitRecord,
+) -> Result<Vec<gitmonger_vcs::write::CommitRecord>, ApplyError> {
+    if snapshot.target == original.oid {
+        if snapshot
+            .descendants
+            .as_ref()
+            .is_some_and(|chain| !chain.is_empty())
+        {
+            return Err(ApplyError::new(
+                "repo.descendants",
+                5,
+                "HEAD equals target but descendant evidence is non-empty",
+            ));
+        }
+        return Ok(Vec::new());
+    }
+    let Some(ids) = snapshot.descendants.as_ref() else {
+        return Err(ApplyError::new(
+            "repo.descendants",
+            5,
+            "target is below HEAD but no validated descendant chain is available",
+        ));
+    };
+    if ids.is_empty() || ids.len() > DESCENDANT_LIMIT || ids.last() != Some(&original.oid) {
+        return Err(ApplyError::new(
+            "repo.descendants",
+            5,
+            "descendant evidence is empty, exceeds the safety bound, or does not end at HEAD",
+        ));
+    }
+    let mut descendants = Vec::new();
+    descendants
+        .try_reserve_exact(ids.len())
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    let mut parent = snapshot.target.clone();
+    let mut total_message_bytes = 0usize;
+    let mut retained_metadata_bytes = 0usize;
+    for oid in ids {
+        let record = backend.read_commit(oid).map_err(ApplyError::backend)?;
+        if record.parents.len() != 1 || record.parents.first() != Some(&parent) {
+            return Err(ApplyError::new(
+                "repo.descendants",
+                5,
+                format!("descendant {oid} is not a single-parent continuation of {parent}"),
+            ));
+        }
+        if record.message.len() > DESCENDANT_MESSAGE_LIMIT {
+            return Err(ApplyError::new(
+                "repo.resources",
+                5,
+                format!("descendant {oid} message exceeds {DESCENDANT_MESSAGE_LIMIT} bytes"),
+            ));
+        }
+        total_message_bytes = total_message_bytes
+            .checked_add(record.message.len())
+            .ok_or_else(|| {
+                ApplyError::new("repo.resources", 5, "descendant message size overflow")
+            })?;
+        if total_message_bytes > DESCENDANT_MESSAGE_TOTAL_LIMIT {
+            return Err(ApplyError::new(
+                "repo.resources",
+                5,
+                format!("descendant messages exceed {DESCENDANT_MESSAGE_TOTAL_LIMIT} bytes"),
+            ));
+        }
+        if record.author.name.len() > DESCENDANT_IDENTITY_LIMIT
+            || record.author.email.len() > DESCENDANT_IDENTITY_LIMIT
+            || record.committer.name.len() > DESCENDANT_IDENTITY_LIMIT
+            || record.committer.email.len() > DESCENDANT_IDENTITY_LIMIT
+        {
+            return Err(ApplyError::new(
+                "repo.resources",
+                5,
+                format!("descendant {oid} identity exceeds {DESCENDANT_IDENTITY_LIMIT} bytes"),
+            ));
+        }
+        let record_bytes = crate::resource::record_bytes(&record)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+        crate::resource::add_retained(&mut retained_metadata_bytes, record_bytes)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+        parent.clone_from(oid);
+        descendants.push(record);
+    }
+    Ok(descendants)
 }
 
 fn check_publication<B: VcsBackend>(
@@ -291,11 +451,15 @@ fn check_publication<B: VcsBackend>(
     options: &ApplyOptions,
     checked: &mut CheckReport,
 ) -> Result<(), ApplyError> {
+    // Every later source commit in a linear range contains its oldest member.
+    // The head alone would miss a published prefix below unpublished commits.
+    let source = snapshot
+        .range
+        .as_ref()
+        .and_then(|range| range.commits.first())
+        .map_or(snapshot.target.as_str(), |commit| commit.oid.as_str());
     let publication = backend
-        .published(
-            &snapshot.target,
-            snapshot.branch.as_deref().unwrap_or_default(),
-        )
+        .published(source, snapshot.branch.as_deref().unwrap_or_default())
         .map_err(ApplyError::backend)?;
     if !publication.remote_refs.is_empty() {
         let shared = publication.remote_refs.len() > 1
@@ -312,7 +476,7 @@ fn check_publication<B: VcsBackend>(
             },
             None,
             format!(
-                "target is reachable from {}; shared publication requires --published",
+                "source commit {source} is reachable from {}; shared publication requires --published",
                 publication.remote_refs.join(", ")
             ),
         ));
@@ -321,6 +485,22 @@ fn check_publication<B: VcsBackend>(
         return Err(ApplyError::invalid(checked.clone()));
     }
     Ok(())
+}
+
+fn canonical_plan_text(plan: &Plan) -> Result<String, ApplyError> {
+    let text = model::to_toml(plan)
+        .map_err(|error| ApplyError::new("plan.schema", 2, error.to_string()))?;
+    if text.len() > PROVENANCE_BLOB_LIMIT {
+        return Err(ApplyError::new(
+            "repo.resources",
+            5,
+            format!(
+                "canonical plan provenance has {} bytes; limit is {PROVENANCE_BLOB_LIMIT} bytes",
+                text.len()
+            ),
+        ));
+    }
+    Ok(text)
 }
 
 fn prepare_dates(
@@ -393,8 +573,17 @@ fn append_trailer(body: &mut Option<String>, name: &str, value: &str) {
     body.push_str(value);
 }
 
-fn message(subject: &str, body: Option<&str>) -> String {
-    let mut message = subject.to_owned();
+fn message(subject: &str, body: Option<&str>) -> Result<String, ApplyError> {
+    let capacity = subject
+        .len()
+        .checked_add(body.map_or(0, str::len))
+        .and_then(|bytes| bytes.checked_add(3))
+        .ok_or_else(|| ApplyError::new("repo.resources", 5, "commit message size overflow"))?;
+    let mut message = String::new();
+    message
+        .try_reserve_exact(capacity)
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    message.push_str(subject);
     if let Some(body) = body {
         message.push_str("\n\n");
         message.push_str(body);
@@ -402,7 +591,7 @@ fn message(subject: &str, body: Option<&str>) -> String {
     if !message.ends_with('\n') {
         message.push('\n');
     }
-    message
+    Ok(message)
 }
 
 fn finding(
@@ -433,13 +622,12 @@ fn source_times(source: &gitmonger_vcs::write::CommitRecord) -> CommitTimes {
     }
 }
 
-fn with_time(identity: &Signature, time: Timestamp) -> Signature {
-    Signature {
-        name: identity.name.clone(),
-        email: identity.email.clone(),
-        seconds: time.seconds,
-        offset: time.offset,
-    }
+fn with_time(identity: &Signature, time: Timestamp) -> Result<Signature, ApplyError> {
+    let mut copied = crate::resource::copy_signature(identity)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    copied.seconds = time.seconds;
+    copied.offset = time.offset;
+    Ok(copied)
 }
 
 fn apply_backend<B: VcsBackend>(
@@ -450,12 +638,15 @@ fn apply_backend<B: VcsBackend>(
     clock: &mut impl FnMut() -> Result<Timestamp, String>,
     mut before_commit: impl FnMut(usize, &mut CommitSpec),
 ) -> Result<ApplyReport, ApplyError> {
-    let mut prepared = prepare(backend, repository, plan, options)?;
-    let _gate_lock = if options.write && options.gate.is_some() {
+    // Persistent replay owns the repository operation lock for the complete
+    // transaction, including inspection and slot reservation.  Previews are
+    // memory-only and deliberately remain unlocked.
+    let _operation_lock = if options.write {
         Some(backend.acquire_gate_lock().map_err(ApplyError::backend)?)
     } else {
         None
     };
+    let mut prepared = prepare(backend, repository, plan, options)?;
     let branch = prepared
         .snapshot
         .branch
@@ -467,7 +658,7 @@ fn apply_backend<B: VcsBackend>(
         Some(reserve_slot(
             backend,
             &branch,
-            &prepared.snapshot.target,
+            &prepared.original.oid,
             &prepared.runner,
             now.seconds,
         )?)
@@ -483,13 +674,22 @@ fn apply_backend<B: VcsBackend>(
             clock,
             &mut before_commit,
         )?;
+        ensure_verifier_budget(&prepared, &series)?;
         let gate = run_gate(backend, &mut prepared, &series, options)?;
         let allowed_untracked = gate
             .as_ref()
             .map_or(&[][..], |report| report.untracked.as_slice());
         let plan_ref = if options.write {
-            match publish_series(backend, &prepared, &branch, &series.head, allowed_untracked) {
-                Ok(reference) => Some(reference),
+            match publish_series(
+                backend,
+                &prepared,
+                &series,
+                &branch,
+                slots.as_ref().map(|pair| pair.0.as_str()),
+                slots.as_ref().map(|pair| pair.1.as_str()),
+                allowed_untracked,
+            ) {
+                Ok(publication) => Some(publication),
                 Err(mut error) => {
                     error.gate = gate.map(Box::new);
                     return Err(error);
@@ -501,20 +701,26 @@ fn apply_backend<B: VcsBackend>(
         Ok((series, plan_ref, gate))
     })();
     match result {
-        Ok((series, plan_ref, gate)) => Ok(ApplyReport {
+        Ok((series, publication, gate)) => Ok(ApplyReport {
             gate,
             findings: prepared.checked.findings,
             summary: prepared.checked.summary,
             applied: options.write,
             unsigned_preview: !options.write,
             source: prepared.snapshot.target,
+            original_head: prepared.original.oid,
+            original_tree: prepared.original.tree,
             base: prepared.snapshot.base,
             head: series.head,
             tree: series.tree,
+            split_head: series.split_head,
+            split_tree: series.split_tree,
             commits: series.commits,
+            descendants: series.descendants,
             backup_ref: slots.as_ref().map(|pair| pair.0.clone()),
             run_ref: slots.as_ref().map(|pair| pair.1.clone()),
-            plan_ref,
+            plan_ref: publication.as_ref().map(|value| value.plan_ref.clone()),
+            reparent_ref: publication.and_then(|value| value.reparent_ref),
         }),
         Err(mut error) => {
             if let Some((backup, run)) = slots {
@@ -527,8 +733,17 @@ fn apply_backend<B: VcsBackend>(
 
 struct Series {
     commits: Vec<AppliedCommit>,
+    descendants: Vec<AppliedDescendant>,
+    retained_commit_bytes: usize,
+    split_head: String,
+    split_tree: String,
     head: String,
     tree: String,
+}
+
+struct PublishedSeries {
+    plan_ref: String,
+    reparent_ref: Option<String>,
 }
 
 fn run_gate<B: VcsBackend>(
@@ -547,7 +762,8 @@ fn run_gate<B: VcsBackend>(
     let count = series
         .commits
         .len()
-        .checked_add(2)
+        .checked_add(series.descendants.len())
+        .and_then(|count| count.checked_add(2))
         .ok_or_else(|| ApplyError::new("repo.resources", 5, "gate series too large"))?;
     commits
         .try_reserve_exact(count)
@@ -585,6 +801,23 @@ fn run_gate<B: VcsBackend>(
             paths: paths.into_iter().collect(),
         });
     }
+    for (index, (commit, source)) in series
+        .descendants
+        .iter()
+        .zip(&prepared.descendants)
+        .enumerate()
+    {
+        let descendant = index
+            .checked_add(1)
+            .ok_or_else(|| ApplyError::new("repo.resources", 5, "descendant index overflow"))?;
+        let paths = descendant_gate_paths(backend, source)?;
+        commits.push(GateCommit {
+            stage: GateStage::Descendant { descendant },
+            oid: commit.oid.clone(),
+            tree: commit.tree.clone(),
+            paths,
+        });
+    }
     let report = crate::gate::session::execute(backend, &commits, options, Some(&prepared.runner));
     if report.exit_code() != 0 {
         let first = report
@@ -607,14 +840,107 @@ fn run_gate<B: VcsBackend>(
     Ok(Some(report))
 }
 
-fn build_series<B: VcsBackend>(
+fn descendant_gate_paths<B: VcsBackend>(
+    backend: &B,
+    source: &gitmonger_vcs::write::CommitRecord,
+) -> Result<Vec<String>, ApplyError> {
+    let parent = source.parents.first().ok_or_else(|| {
+        ApplyError::new(
+            "repo.descendants",
+            5,
+            format!("descendant {} has no parent", source.oid),
+        )
+    })?;
+    let snapshot = backend
+        .inspect(&source.oid, parent)
+        .map_err(ApplyError::backend)?;
+    let mut paths = Vec::new();
+    paths
+        .try_reserve(snapshot.changes.len())
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    for change in snapshot.changes {
+        if change
+            .after
+            .as_ref()
+            .is_some_and(|entry| matches!(entry.mode, 0o100_644 | 0o100_755))
+        {
+            paths.push(change.path);
+        }
+    }
+    Ok(paths)
+}
+
+fn account_created_commit<B: VcsBackend>(
+    backend: &B,
+    oid: &str,
+    retained_commit_bytes: &mut usize,
+) -> Result<(), ApplyError> {
+    let record = backend.read_commit(oid).map_err(ApplyError::backend)?;
+    let bytes = crate::resource::record_bytes(&record)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    crate::resource::add_retained(retained_commit_bytes, bytes)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))
+}
+
+fn retained_output_bytes(prepared: &Prepared, series: &Series) -> Result<usize, ApplyError> {
+    let mut retained = 0usize;
+    let base_bytes = crate::resource::record_bytes(&prepared.base)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    crate::resource::add_retained(&mut retained, base_bytes)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    crate::resource::add_retained(&mut retained, series.retained_commit_bytes)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    Ok(retained)
+}
+
+fn ensure_verifier_budget(prepared: &Prepared, series: &Series) -> Result<(), ApplyError> {
+    let retained = retained_output_bytes(prepared, series)?;
+    let output_oids = series_oids(series)?;
+    let mut transient = if output_oids.contains(prepared.source.oid.as_str()) {
+        0
+    } else {
+        crate::resource::record_bytes(&prepared.source)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?
+    };
+    if !output_oids.contains(prepared.original.oid.as_str()) {
+        let original_bytes = crate::resource::record_bytes(&prepared.original)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+        transient = transient.max(original_bytes);
+    }
+    for record in &prepared.descendants {
+        if !output_oids.contains(record.oid.as_str()) {
+            let bytes = crate::resource::record_bytes(record)
+                .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+            transient = transient.max(bytes);
+        }
+    }
+    crate::resource::ensure_retained(retained, transient)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    Ok(())
+}
+
+fn series_oids(series: &Series) -> Result<HashSet<&str>, ApplyError> {
+    let capacity = series
+        .commits
+        .len()
+        .checked_add(series.descendants.len())
+        .ok_or_else(|| ApplyError::new("repo.resources", 5, "output OID count overflow"))?;
+    let mut oids = HashSet::new();
+    oids.try_reserve(capacity)
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    oids.extend(series.commits.iter().map(|commit| commit.oid.as_str()));
+    oids.extend(series.descendants.iter().map(|commit| commit.oid.as_str()));
+    Ok(oids)
+}
+
+fn build_split_prefix<B: VcsBackend>(
     backend: &mut B,
     prepared: &mut Prepared,
     options: &ApplyOptions,
     run_ref: Option<&str>,
     clock: &mut impl FnMut() -> Result<Timestamp, String>,
     before_commit: &mut impl FnMut(usize, &mut CommitSpec),
-) -> Result<Series, ApplyError> {
+) -> Result<(Vec<AppliedCommit>, String, usize), ApplyError> {
     let mut commits = Vec::new();
     commits
         .try_reserve(prepared.plan.units.len())
@@ -622,6 +948,7 @@ fn build_series<B: VcsBackend>(
     let mut parent = prepared.snapshot.base.clone();
     let mut tree = prepared.snapshot.base_tree.clone();
     let mut selected = BTreeMap::new();
+    let mut retained_commit_bytes = 0usize;
     for (index, unit) in prepared.plan.units.iter().enumerate() {
         let number = index
             .checked_add(1)
@@ -637,10 +964,10 @@ fn build_series<B: VcsBackend>(
         let mut spec = CommitSpec {
             tree: tree.clone(),
             parents: vec![parent.clone()],
-            author: with_time(&prepared.source.author, times.author),
-            committer: with_time(&prepared.source.committer, times.committer),
-            message: message(&unit.message, unit.body.as_deref()),
-            extra_headers: prepared.source.extra_headers.clone(),
+            author: with_time(&prepared.author, times.author)?,
+            committer: with_time(&prepared.source.committer, times.committer)?,
+            message: message(&unit.message, unit.body.as_deref())?,
+            extra_headers: copy_headers(&prepared.source.extra_headers, true)?,
             sign: prepared.sign,
         };
         before_commit(number, &mut spec);
@@ -663,10 +990,12 @@ fn build_series<B: VcsBackend>(
             backend,
             prepared.sign,
             options.require_good_signature,
-            number,
+            Some(number),
+            "unit",
             &oid,
             &mut prepared.checked.findings,
         )?;
+        account_created_commit(backend, &oid, &mut retained_commit_bytes)?;
         parent.clone_from(&oid);
         commits.push(AppliedCommit {
             unit: number,
@@ -676,22 +1005,225 @@ fn build_series<B: VcsBackend>(
             signature,
         });
     }
-    let actual = backend.tree_of(&parent).map_err(ApplyError::backend)?;
-    if actual != prepared.snapshot.target_tree {
+    Ok((commits, parent, retained_commit_bytes))
+}
+
+fn build_series<B: VcsBackend>(
+    backend: &mut B,
+    prepared: &mut Prepared,
+    options: &ApplyOptions,
+    run_ref: Option<&str>,
+    clock: &mut impl FnMut() -> Result<Timestamp, String>,
+    before_commit: &mut impl FnMut(usize, &mut CommitSpec),
+) -> Result<Series, ApplyError> {
+    let (commits, parent, mut retained_commit_bytes) =
+        build_split_prefix(backend, prepared, options, run_ref, clock, before_commit)?;
+    let split_tree = backend.tree_of(&parent).map_err(ApplyError::backend)?;
+    if split_tree != prepared.snapshot.target_tree {
         return Err(ApplyError::new(
             "verify.tree_mismatch",
             4,
             format!(
-                "final tree {actual} differs from target tree {}",
-                prepared.snapshot.target_tree
+                "split prefix tree {split_tree} differs from target tree {}",
+                prepared.snapshot.target_tree,
             ),
         ));
     }
+    let (parent, descendants) = build_descendants(
+        backend,
+        prepared,
+        options,
+        run_ref,
+        parent,
+        &mut retained_commit_bytes,
+        before_commit,
+    )?;
+    let actual = backend.tree_of(&parent).map_err(ApplyError::backend)?;
+    if actual != prepared.original.tree {
+        return Err(ApplyError::new(
+            "verify.tree_mismatch",
+            4,
+            format!(
+                "final tree {actual} differs from original HEAD tree {}",
+                prepared.original.tree
+            ),
+        ));
+    }
+    let split_head = commits.last().map_or_else(
+        || prepared.snapshot.base.clone(),
+        |commit| commit.oid.clone(),
+    );
     Ok(Series {
         commits,
         head: parent,
         tree: actual,
+        descendants,
+        retained_commit_bytes,
+        split_head,
+        split_tree,
     })
+}
+
+fn build_descendants<B: VcsBackend>(
+    backend: &mut B,
+    prepared: &mut Prepared,
+    options: &ApplyOptions,
+    run_ref: Option<&str>,
+    mut parent: String,
+    retained_commit_bytes: &mut usize,
+    before_commit: &mut impl FnMut(usize, &mut CommitSpec),
+) -> Result<(String, Vec<AppliedDescendant>), ApplyError> {
+    let mut descendants = Vec::new();
+    descendants
+        .try_reserve(prepared.descendants.len())
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    for (index, source) in prepared.descendants.iter().enumerate() {
+        let descendant = index
+            .checked_add(1)
+            .ok_or_else(|| ApplyError::new("repo.resources", 5, "descendant index overflow"))?;
+        let mut spec = CommitSpec {
+            tree: source.tree.clone(),
+            parents: vec![parent.clone()],
+            author: crate::resource::copy_signature(&source.author)
+                .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
+            committer: crate::resource::copy_signature(&source.committer)
+                .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
+            message: crate::resource::copy_text(&source.message)
+                .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
+            extra_headers: copy_headers(&source.extra_headers, false)?,
+            sign: prepared.sign,
+        };
+        let callback_number = prepared
+            .plan
+            .units
+            .len()
+            .checked_add(descendant)
+            .ok_or_else(|| ApplyError::new("repo.resources", 5, "commit index overflow"))?;
+        before_commit(callback_number, &mut spec);
+        let oid = backend.commit(&spec).map_err(ApplyError::backend)?;
+        verify_descendant_record(backend, source, &spec, &oid)?;
+        if let Some(run) = run_ref {
+            backend
+                .edit_refs(
+                    &[RefEdit {
+                        name: run.into(),
+                        expected: Some(parent.clone()),
+                        new: Some(oid.clone()),
+                    }],
+                    &prepared.runner,
+                )
+                .map_err(ApplyError::backend)?;
+        }
+        let signature = verify_created_signature(
+            backend,
+            prepared.sign,
+            options.require_good_signature,
+            None,
+            &format!("descendant {descendant}"),
+            &oid,
+            &mut prepared.checked.findings,
+        )?;
+        account_created_commit(backend, &oid, retained_commit_bytes)?;
+        parent.clone_from(&oid);
+        descendants.push(AppliedDescendant {
+            source_oid: source.oid.clone(),
+            oid,
+            tree: spec.tree,
+            message: spec.message,
+            signature,
+        });
+    }
+    Ok((parent, descendants))
+}
+
+fn verify_descendant_record<B: VcsBackend>(
+    backend: &B,
+    source: &gitmonger_vcs::write::CommitRecord,
+    spec: &CommitSpec,
+    oid: &str,
+) -> Result<(), ApplyError> {
+    let actual = backend.read_commit(oid).map_err(ApplyError::backend)?;
+    let headers_match = same_non_signature_headers(&actual.extra_headers, &source.extra_headers);
+    if actual.tree != source.tree
+        || actual.parents != spec.parents
+        || actual.author != source.author
+        || actual.committer != source.committer
+        || actual.message != source.message
+        || !headers_match
+    {
+        return Err(ApplyError::new(
+            "verify.descendant_mismatch",
+            4,
+            format!(
+                "rewritten descendant {oid} does not preserve source {} metadata",
+                source.oid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn copy_headers(
+    headers: &[(String, Vec<u8>)],
+    include_signatures: bool,
+) -> Result<Vec<(String, Vec<u8>)>, ApplyError> {
+    let mut copied = Vec::new();
+    copied
+        .try_reserve_exact(headers.len())
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    for (name, value) in headers {
+        if !include_signatures
+            && (name.eq_ignore_ascii_case("gpgsig") || name.eq_ignore_ascii_case("gpgsig-sha256"))
+        {
+            continue;
+        }
+        let name = crate::resource::copy_text(name)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(value.len())
+            .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+        bytes.extend_from_slice(value);
+        copied.push((name, bytes));
+    }
+    Ok(copied)
+}
+
+fn same_non_signature_headers(left: &[(String, Vec<u8>)], right: &[(String, Vec<u8>)]) -> bool {
+    let left = left.iter().filter(|(name, _)| {
+        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
+    });
+    let right = right.iter().filter(|(name, _)| {
+        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
+    });
+    left.eq(right)
+}
+
+fn ensure_plan_budget<B: VcsBackend>(
+    backend: &B,
+    prepared: &Prepared,
+    series: &Series,
+    plan_oid: &str,
+    target: &str,
+) -> Result<(), ApplyError> {
+    let retained = retained_output_bytes(prepared, series)?;
+    let mut current = backend.read_commit(plan_oid).map_err(ApplyError::backend)?;
+    for _ in 0..4096 {
+        let bytes = crate::resource::record_bytes(&current)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+        crate::resource::ensure_retained(retained, bytes)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+        let Some(parent) = current.parents.first() else {
+            break;
+        };
+        if current.parents.len() != 1 || parent == target {
+            break;
+        }
+        let parent = parent.clone();
+        drop(current);
+        current = backend.read_commit(&parent).map_err(ApplyError::backend)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn hunk_edits(
@@ -760,7 +1292,8 @@ fn verify_created_signature<B: VcsBackend>(
     backend: &B,
     sign: SignMode,
     strict: bool,
-    unit: usize,
+    unit: Option<usize>,
+    kind: &str,
     oid: &str,
     findings: &mut Vec<Finding>,
 ) -> Result<Option<char>, ApplyError> {
@@ -773,14 +1306,14 @@ fn verify_created_signature<B: VcsBackend>(
         crate::signature::SignatureDisposition::Warning => findings.push(finding(
             "repo.signature_untrusted",
             Severity::Warn,
-            Some(unit),
-            format!("Git signature status is {status}"),
+            unit,
+            format!("{kind} signature status is {status}"),
         )),
         crate::signature::SignatureDisposition::Error => {
             return Err(ApplyError::new(
                 "repo.signature_invalid",
                 5,
-                format!("unit {unit} has Git signature status {status}"),
+                format!("{kind} {oid} has Git signature status {status}"),
             ));
         }
     }
@@ -790,20 +1323,16 @@ fn verify_created_signature<B: VcsBackend>(
 fn publish_series<B: VcsBackend>(
     backend: &mut B,
     prepared: &Prepared,
+    series: &Series,
     branch: &str,
-    head: &str,
+    backup_ref: Option<&str>,
+    run_ref: Option<&str>,
     allowed_untracked: &[PathBuf],
-) -> Result<String, ApplyError> {
-    assert_current(
-        backend,
-        branch,
-        &prepared.snapshot.target,
-        allowed_untracked,
-    )?;
-    let name = format!("refs/gitmonger/plans/{}", prepared.snapshot.target);
-    let previous = backend.ref_value(&name).map_err(ApplyError::backend)?;
-    let text = model::to_toml(&prepared.plan)
-        .map_err(|error| ApplyError::new("plan.schema", 2, error.to_string()))?;
+) -> Result<PublishedSeries, ApplyError> {
+    assert_current(backend, branch, &prepared.original.oid, allowed_untracked)?;
+    let plan_name = format!("refs/gitmonger/plans/{}", prepared.snapshot.target);
+    let previous = backend.ref_value(&plan_name).map_err(ApplyError::backend)?;
+    let text = canonical_plan_text(&prepared.plan)?;
     let provenance = backend
         .store_plan(
             previous.as_deref().unwrap_or(&prepared.snapshot.target),
@@ -811,20 +1340,65 @@ fn publish_series<B: VcsBackend>(
             &prepared.runner,
         )
         .map_err(ApplyError::backend)?;
-    publish(
+    ensure_plan_budget(
         backend,
-        Publication {
-            branch,
-            source: &prepared.snapshot.target,
-            head,
-            plan_ref: &name,
-            previous,
-            provenance: &provenance,
-            allowed_untracked,
-        },
-        &prepared.runner,
+        prepared,
+        series,
+        &provenance,
+        &prepared.original.oid,
     )?;
-    Ok(name)
+    let (reparent_name, reparent_provenance) = if prepared.descendants.is_empty() {
+        (None, None)
+    } else {
+        let run_ref = run_ref.ok_or_else(|| {
+            ApplyError::new(
+                "repo.refs",
+                5,
+                "reparented publication has no reserved run slot",
+            )
+        })?;
+        let name = reparent_ref_name(run_ref)?;
+        let receipt = backend
+            .store_plan(&prepared.original.oid, &text, &prepared.runner)
+            .map_err(ApplyError::backend)?;
+        ensure_plan_budget(backend, prepared, series, &receipt, &prepared.original.oid)?;
+        (Some(name), Some(receipt))
+    };
+    let publication = Publication {
+        branch,
+        source: &prepared.original.oid,
+        head: &series.head,
+        backup_ref,
+        run_ref,
+        plan_ref: &plan_name,
+        previous,
+        provenance: &provenance,
+        reparent_ref: reparent_name.as_deref(),
+        reparent_provenance: reparent_provenance.as_deref(),
+        allowed_untracked,
+    };
+    publish(backend, &publication, &prepared.runner)?;
+    Ok(PublishedSeries {
+        plan_ref: plan_name,
+        reparent_ref: reparent_name,
+    })
+}
+
+fn reparent_ref_name(run_ref: &str) -> Result<String, ApplyError> {
+    let tail = run_ref.strip_prefix("refs/gitmonger/run/").ok_or_else(|| {
+        ApplyError::new("repo.refs", 5, "reserved run ref has an invalid namespace")
+    })?;
+    let (branch, slot) = tail.rsplit_once('/').ok_or_else(|| {
+        ApplyError::new("repo.refs", 5, "reserved run ref has no branch and slot")
+    })?;
+    if branch.is_empty() || slot.is_empty() {
+        return Err(ApplyError::new(
+            "repo.refs",
+            5,
+            "reserved run ref has an empty branch or slot",
+        ));
+    }
+    Ok(format!("refs/gitmonger/reparents/{branch}/{slot}"))
 }
 
 fn cleanup_failed_run<B: VcsBackend>(
@@ -844,7 +1418,7 @@ fn cleanup_failed_run<B: VcsBackend>(
     if let Err(failure) = backend.edit_refs(
         &[RefEdit {
             name: backup,
-            expected: Some(prepared.snapshot.target.clone()),
+            expected: Some(prepared.original.oid.clone()),
             new: None,
         }],
         &prepared.runner,
@@ -902,9 +1476,10 @@ fn reserve_slot<B: VcsBackend>(
         .ok_or_else(|| ApplyError::new("repo.detached", 5, "HEAD does not name a local branch"))?;
     let backup_prefix = format!("refs/gitmonger/backup/{branch}/");
     let run_prefix = format!("refs/gitmonger/run/{branch}/");
+    let receipt_prefix = format!("refs/gitmonger/reparents/{branch}/");
     let mut slot = u64::try_from(now)
         .map_err(|_| ApplyError::new("repo.clock", 5, "clock predates the Unix epoch"))?;
-    for prefix in [&backup_prefix, &run_prefix] {
+    for prefix in [&backup_prefix, &run_prefix, &receipt_prefix] {
         for reference in backend.refs(prefix).map_err(ApplyError::backend)? {
             if let Some(existing) = reference
                 .name
@@ -920,10 +1495,15 @@ fn reserve_slot<B: VcsBackend>(
     for _ in 0..32 {
         let backup = format!("{backup_prefix}{slot}");
         let run = format!("{run_prefix}{slot}");
+        let receipt = format!("{receipt_prefix}{slot}");
         if backend
             .ref_value(&run)
             .map_err(ApplyError::backend)?
             .is_none()
+            && backend
+                .ref_value(&receipt)
+                .map_err(ApplyError::backend)?
+                .is_none()
         {
             match backend.edit_refs(
                 &[RefEdit {
@@ -998,68 +1578,170 @@ struct Publication<'a> {
     branch: &'a str,
     source: &'a str,
     head: &'a str,
+    backup_ref: Option<&'a str>,
+    run_ref: Option<&'a str>,
     plan_ref: &'a str,
     previous: Option<String>,
     provenance: &'a str,
+    reparent_ref: Option<&'a str>,
+    reparent_provenance: Option<&'a str>,
 }
 
 fn publish<B: VcsBackend>(
     backend: &mut B,
-    publication: Publication<'_>,
+    publication: &Publication<'_>,
     runner: &Signature,
 ) -> Result<(), ApplyError> {
-    let Publication {
-        allowed_untracked,
-        branch,
-        source,
-        head,
-        plan_ref,
-        previous,
-        provenance,
-    } = publication;
-    let edits = [
-        RefEdit {
-            name: plan_ref.into(),
-            expected: previous.clone(),
-            new: Some(provenance.into()),
-        },
-        RefEdit {
-            name: branch.into(),
-            expected: Some(source.into()),
-            new: Some(head.into()),
-        },
-    ];
+    let edits = publication_edits(backend, publication)?;
     let result = backend
         .edit_refs(&edits, runner)
         .map_err(ApplyError::backend)
-        .and_then(|()| assert_current(backend, branch, head, allowed_untracked));
+        .and_then(|()| {
+            assert_current(
+                backend,
+                publication.branch,
+                publication.head,
+                publication.allowed_untracked,
+            )
+        });
     if let Err(mut error) = result {
-        for (name, written, old) in [
-            (branch, head, Some(source.to_owned())),
-            (plan_ref, provenance, previous),
-        ] {
-            match backend.ref_value(name) {
-                Ok(Some(current)) if current == written => {
-                    if let Err(cleanup) = backend.edit_refs(
-                        &[RefEdit {
-                            name: name.into(),
-                            expected: Some(written.into()),
-                            new: old,
-                        }],
-                        runner,
-                    ) {
-                        let _ = write!(error.message, "; cannot restore {name}: {cleanup}");
-                    }
-                }
-                Ok(_) => {}
-                Err(inspect) => {
-                    let _ = write!(error.message, "; cannot inspect {name}: {inspect}");
-                }
-            }
-        }
+        rollback_publication(backend, publication, runner, &mut error);
         return Err(error);
     }
     Ok(())
+}
+
+fn publication_edits<B: VcsBackend>(
+    backend: &B,
+    publication: &Publication<'_>,
+) -> Result<Vec<RefEdit>, ApplyError> {
+    let recovery_refs =
+        usize::from(publication.backup_ref.is_some()) + usize::from(publication.run_ref.is_some());
+    if let Some(name) = publication.backup_ref {
+        validate_recovery_ref(backend, name, publication.source, "backup")?;
+    }
+    if let Some(name) = publication.run_ref {
+        validate_recovery_ref(backend, name, publication.head, "run")?;
+    }
+    let mut edits = Vec::new();
+    edits
+        .try_reserve(if publication.reparent_ref.is_some() {
+            3 + recovery_refs
+        } else {
+            2 + recovery_refs
+        })
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    edits.push(RefEdit {
+        name: publication.plan_ref.to_owned(),
+        expected: publication.previous.clone(),
+        new: Some(publication.provenance.to_owned()),
+    });
+    if let (Some(name), Some(receipt)) = (publication.reparent_ref, publication.reparent_provenance)
+    {
+        edits.push(RefEdit {
+            name: name.to_owned(),
+            expected: None,
+            new: Some(receipt.to_owned()),
+        });
+    }
+    // Keep recovery refs in the same compare-and-swap transaction as the
+    // branch update. These no-op updates make a concurrent deletion or
+    // replacement abort before the branch can move.
+    if let Some(name) = publication.backup_ref {
+        edits.push(RefEdit {
+            name: name.to_owned(),
+            expected: Some(publication.source.to_owned()),
+            new: Some(publication.source.to_owned()),
+        });
+    }
+    if let Some(name) = publication.run_ref {
+        edits.push(RefEdit {
+            name: name.to_owned(),
+            expected: Some(publication.head.to_owned()),
+            new: Some(publication.head.to_owned()),
+        });
+    }
+    edits.push(RefEdit {
+        name: publication.branch.to_owned(),
+        expected: Some(publication.source.to_owned()),
+        new: Some(publication.head.to_owned()),
+    });
+    Ok(edits)
+}
+
+fn rollback_publication<B: VcsBackend>(
+    backend: &mut B,
+    publication: &Publication<'_>,
+    runner: &Signature,
+    error: &mut ApplyError,
+) {
+    let mut written_refs = Vec::new();
+    if written_refs
+        .try_reserve(if publication.reparent_ref.is_some() {
+            3
+        } else {
+            2
+        })
+        .is_err()
+    {
+        let _ = write!(error.message, "; cannot reserve publication rollback state");
+        return;
+    }
+    written_refs.push((
+        publication.branch,
+        publication.head,
+        Some(publication.source.to_owned()),
+    ));
+    if let (Some(name), Some(receipt)) = (publication.reparent_ref, publication.reparent_provenance)
+    {
+        written_refs.push((name, receipt, None));
+    }
+    written_refs.push((
+        publication.plan_ref,
+        publication.provenance,
+        publication.previous.clone(),
+    ));
+    for (name, written, old) in written_refs {
+        match backend.ref_value(name) {
+            Ok(Some(current)) if current == written => {
+                if let Err(cleanup) = backend.edit_refs(
+                    &[RefEdit {
+                        name: name.to_owned(),
+                        expected: Some(written.to_owned()),
+                        new: old,
+                    }],
+                    runner,
+                ) {
+                    let _ = write!(error.message, "; cannot restore {name}: {cleanup}");
+                }
+            }
+            Ok(_) => {}
+            Err(inspect) => {
+                let _ = write!(error.message, "; cannot inspect {name}: {inspect}");
+            }
+        }
+    }
+}
+
+fn validate_recovery_ref<B: VcsBackend>(
+    backend: &B,
+    name: &str,
+    expected: &str,
+    kind: &str,
+) -> Result<(), ApplyError> {
+    match backend.ref_value(name).map_err(ApplyError::backend)? {
+        Some(actual) if actual == expected => Ok(()),
+        Some(actual) => Err(ApplyError::new(
+            "repo.ref_prepare",
+            5,
+            format!("reserved {kind} ref {name} changed to {actual} before publication"),
+        )),
+        None => Err(ApplyError::new(
+            "repo.ref_prepare",
+            5,
+            format!("reserved {kind} ref {name} disappeared before publication"),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1068,7 +1750,7 @@ mod publication_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gitmonger_fixtures::blob_fixture;
+    use gitmonger_fixtures::{GitRepository, blob_fixture};
 
     #[test]
     fn repeated_clock_reserves_distinct_slots_and_provenance_chains() {
@@ -1138,6 +1820,99 @@ mod tests {
                 .expect("backups")
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn active_apply_slot_cannot_be_pruned() {
+        let fixture = blob_fixture().expect("fixture");
+        let repository = fixture.fixture().repository();
+        let mut plan =
+            model::parse(fixture.reference_plan(), model::PlanFormat::Toml).expect("plan");
+        plan.policy.sign = Some(false);
+        let mut backend = Writer::open(repository.path(), Storage::Persistent).expect("backend");
+        let mut prune_error = None;
+        let report = apply_backend(
+            &mut backend,
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+            &mut || {
+                Ok(Timestamp {
+                    seconds: 1_800_000_000,
+                    offset: 0,
+                })
+            },
+            |_, _| {
+                if prune_error.is_none() {
+                    prune_error = Some(
+                        crate::backups(repository.path(), true, 0, true)
+                            .expect_err("pruning must be blocked by the active apply lock")
+                            .code()
+                            .to_owned(),
+                    );
+                }
+            },
+        )
+        .expect("apply");
+        assert!(report.applied);
+        assert_eq!(prune_error.as_deref(), Some("repo.gate_lock"));
+    }
+
+    #[test]
+    fn changed_backup_ref_prevents_publication() {
+        let fixture = blob_fixture().expect("fixture");
+        let repository = fixture.fixture().repository();
+        let mut plan =
+            model::parse(fixture.reference_plan(), model::PlanFormat::Toml).expect("plan");
+        plan.policy.sign = Some(false);
+        let original = repository.head_oid().expect("original head");
+        let final_unit = plan.units.len();
+        let error = apply_backend(
+            &mut Writer::open(repository.path(), Storage::Persistent).expect("backend"),
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+            &mut || {
+                Ok(Timestamp {
+                    seconds: 1_800_000_000,
+                    offset: 0,
+                })
+            },
+            |unit, _| {
+                if unit == final_unit {
+                    let backup = repository
+                        .git(&[
+                            "for-each-ref",
+                            "--format=%(refname)",
+                            "refs/gitmonger/backup/",
+                        ])
+                        .expect("backup ref");
+                    let backup = backup.lines().next().expect("reserved backup ref");
+                    repository
+                        .git(&["update-ref", "-d", backup])
+                        .expect("delete backup ref");
+                }
+            },
+        )
+        .expect_err("publication must require its own backup ref");
+        assert_eq!(error.code(), "repo.ref_prepare");
+        assert_eq!(repository.head_oid().expect("head"), original);
+        assert!(
+            repository
+                .git(&[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/gitmonger/plans/"
+                ])
+                .expect("plan refs")
+                .is_empty()
         );
     }
 
@@ -1272,6 +2047,109 @@ mod tests {
             backend
                 .refs("refs/gitmonger/plans/")
                 .expect("plans")
+                .is_empty()
+        );
+        assert_eq!(backend.refs("refs/gitmonger/run/").expect("runs").len(), 1);
+        assert!(error.run_ref.is_some());
+        assert!(
+            repository
+                .git(&["status", "--porcelain"])
+                .expect("status")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn corrupt_rewritten_final_descendant_leaves_only_run_ref_and_never_moves_branch() {
+        let repository = GitRepository::new().expect("repository");
+        repository
+            .write_file("a.txt", b"base\n")
+            .expect("base file");
+        repository.add_all().expect("base index");
+        let base = repository
+            .commit_at("base", 1_700_000_000)
+            .expect("base commit");
+        repository
+            .write_file("a.txt", b"target\n")
+            .expect("target file");
+        repository.add_all().expect("target index");
+        let target = repository
+            .commit_at("target", 1_700_000_001)
+            .expect("target commit");
+        repository
+            .write_file("a.txt", b"descendant\n")
+            .expect("descendant file");
+        repository.add_all().expect("descendant index");
+        let original = repository
+            .commit_at("descendant", 1_700_000_002)
+            .expect("descendant commit");
+        let original_file = std::fs::read(repository.path().join("a.txt")).expect("file");
+        let index = std::fs::read(repository.path().join(".git/index")).expect("index");
+
+        let fixture = blob_fixture().expect("fixture");
+        let mut plan = model::parse(fixture.reference_plan(), model::PlanFormat::Toml)
+            .expect("reference plan");
+        plan.meta.base = base;
+        plan.meta.target = target;
+        plan.units = vec![model::Unit {
+            message: "split target".to_owned(),
+            body: None,
+            paths: vec!["a.txt".to_owned()],
+            hunks: Vec::new(),
+        }];
+        plan.policy.sign = Some(false);
+
+        let mut backend = Writer::open(repository.path(), Storage::Persistent).expect("backend");
+        let base_tree = backend.tree_of(&plan.meta.base).expect("base tree");
+        let split_count = plan.units.len();
+        let error = apply_backend(
+            &mut backend,
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+            &mut || {
+                Ok(Timestamp {
+                    seconds: 1_800_000_000,
+                    offset: 0,
+                })
+            },
+            |number, spec| {
+                if number == split_count + 1 {
+                    spec.tree.clone_from(&base_tree);
+                }
+            },
+        )
+        .expect_err("rewritten descendant corruption must fail verification");
+
+        assert_eq!(error.exit_code(), 4);
+        assert_eq!(repository.head_oid().expect("head after failure"), original);
+        assert_eq!(
+            std::fs::read(repository.path().join("a.txt")).expect("file after failure"),
+            original_file
+        );
+        assert_eq!(
+            std::fs::read(repository.path().join(".git/index")).expect("index after failure"),
+            index
+        );
+        assert!(
+            backend
+                .refs("refs/gitmonger/backup/")
+                .expect("backups")
+                .is_empty()
+        );
+        assert!(
+            backend
+                .refs("refs/gitmonger/plans/")
+                .expect("plans")
+                .is_empty()
+        );
+        assert!(
+            backend
+                .refs("refs/gitmonger/reparents/")
+                .expect("reparent receipts")
                 .is_empty()
         );
         assert_eq!(backend.refs("refs/gitmonger/run/").expect("runs").len(), 1);

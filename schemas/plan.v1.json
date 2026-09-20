@@ -114,7 +114,7 @@
       "description": "Commit policy and gate configuration.",
       "properties": {
         "author": {
-          "description": "One author identity for a multi-author range (reserved for P4).",
+          "description": "Author selector for a multi-author range: `head`, `base`, or `Name <email>`.",
           "type": [
             "string",
             "null"

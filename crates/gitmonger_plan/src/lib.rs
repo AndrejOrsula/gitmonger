@@ -1,6 +1,17 @@
 #![forbid(unsafe_code)]
 //! Planner backend boundary and built-in planning strategies.
 
+mod dep;
+pub use dep::{Dependency, DependencyPlan, dependency};
+pub mod churn;
+pub use churn::{Churn, ChurnError, ChurnPlan, churn};
+pub mod forge;
+pub use forge::{ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge};
+pub mod jj;
+mod process;
+pub mod todo;
+pub use todo::{TodoError, TodoPlan, import_todo};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use gitmonger_core::{
@@ -14,7 +25,9 @@ pub struct PlanContext<'a> {
 }
 
 /// A planner's output: grouping, ordering and messages only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DraftPlan {
     /// Ordered proposed commit units.
     pub units: Vec<Unit>,
@@ -138,7 +151,7 @@ pub fn directory(snapshot: &Snapshot) -> Plan {
         .unwrap_or_else(|never| match never {});
     Plan {
         meta: Meta {
-            target: snapshot.target.clone(),
+            target: snapshot.plan_target(),
             base: snapshot.base.clone(),
             timestamps: Timestamps::Preserve,
             schedule: None,
@@ -158,6 +171,8 @@ mod tests {
 
     fn snapshot(paths: &[&str]) -> Snapshot {
         Snapshot {
+            range: None,
+            descendants: None,
             head: Some("target".into()),
             branch: Some("refs/heads/main".into()),
             target: "target".into(),

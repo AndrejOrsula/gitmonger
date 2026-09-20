@@ -19,6 +19,23 @@ use gitmonger_vcs::{
     BackendError, ChangedEntry, HunkEdit, Storage, TextEdit, TreeEntry, VcsBackend, Writer,
 };
 
+const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
+const MAX_SPLIT_COMMITS: usize = 100_000;
+const MAX_DESCENDANT_COMMITS: usize = 4096;
+const MAX_OUTPUT_COMMITS: usize = MAX_SPLIT_COMMITS + MAX_DESCENDANT_COMMITS;
+#[cfg(test)]
+const MAX_COMMIT_OBJECT_BYTES: usize = crate::resource::MAX_COMMIT_OBJECT_BYTES;
+const PROVENANCE_BLOB_LIMIT: usize = crate::resource::MAX_RETAINED_COMMIT_BYTES;
+const REPEATED_BLOB_LIMIT: usize = 16 * 1024 * 1024;
+/// Maximum uncompressed bytes admitted for one foreign tree object.
+const MAX_TREE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum tree entries visited while comparing one pair of foreign trees.
+const MAX_TREE_ENTRY_VISITS: usize = 1_000_000;
+/// Maximum estimated bytes for retained evidence or one comparison's temporary
+/// tree evidence; the combined peak is checked before materialization.
+const MAX_TREE_EVIDENCE_BYTES: usize = 256 * 1024 * 1024;
+const TREE_EVIDENCE_OVERHEAD: usize = 32;
+
 /// Options controlling foreign-history verification.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct VerifyOptions {
@@ -236,22 +253,73 @@ pub fn verify_with_backend<B: VcsBackend>(
         });
     }
     let inputs = load_inputs(backend, range, against)?;
+    let receipt = discover_reparent_receipt(
+        backend,
+        &inputs.against_oid,
+        &inputs.head_oid,
+        &inputs.base.oid,
+        inputs.retained_commit_bytes,
+    )?;
+    let receipt_error = receipt.as_ref().and_then(|receipt| receipt.error.clone());
+    let has_reparent_plan = receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.plan.is_some());
+    if !has_reparent_plan && inputs.records.len() > MAX_SPLIT_COMMITS {
+        return Err(VerifyError::Resources {
+            message: format!(
+                "verification output contains {} split units; limit is {MAX_SPLIT_COMMITS}",
+                inputs.records.len()
+            ),
+        });
+    }
+    if let Some(receipt) = receipt
+        && let Some(plan) = receipt.plan.clone()
+    {
+        return verify_reparent_with_backend(backend, inputs, receipt, &plan, options);
+    }
+    verify_ordinary_with_backend(backend, inputs, receipt_error, options)
+}
+
+fn verify_ordinary_with_backend<B: VcsBackend>(
+    backend: &B,
+    inputs: VerifyInputs,
+    receipt_error: Option<String>,
+    options: &VerifyOptions,
+) -> Result<VerifyReport, VerifyError> {
     let source_changes = source_changes(inputs.snapshot.changes);
     let source_paths = source_changes.keys().cloned().collect::<BTreeSet<_>>();
     let mut findings = Vec::new();
+    if let Some(error) = receipt_error {
+        findings.push(finding(
+            "verify.plan_drift",
+            Severity::Warn,
+            None,
+            None,
+            format!("matching reparent receipt is unreadable: {error}"),
+        ));
+    }
     let audited = audit_records(
         backend,
         &inputs.records,
         &source_paths,
         options.require_good_signature,
+        None,
         &mut findings,
     )?;
     let output_changes = audited.output_changes;
     let per_commit_changes = audited.per_commit_changes;
-    append_unknown_output_findings(&mut findings, &source_paths, &per_commit_changes);
+    let mut retained = RetainedEvidenceBudget {
+        bytes: audited.evidence_bytes,
+    };
+    append_unknown_output_findings(
+        &mut findings,
+        &source_paths,
+        &per_commit_changes,
+        &mut retained,
+    )?;
     audit_coverage(backend, &source_changes, &output_changes, &mut findings)?;
 
-    if inputs.head.tree != inputs.against.tree {
+    if inputs.head_tree != inputs.against_tree {
         findings.push(finding(
             "verify.tree_mismatch",
             Severity::Error,
@@ -259,34 +327,22 @@ pub fn verify_with_backend<B: VcsBackend>(
             None,
             format!(
                 "range head tree {} does not match against tree {}",
-                inputs.head.tree, inputs.against.tree
+                inputs.head_tree, inputs.against_tree
             ),
         ));
     }
 
     audit_provenance(
         backend,
-        &inputs.against,
+        &inputs.against_oid,
         &inputs.base,
         &inputs.records,
         &per_commit_changes,
         &mut findings,
+        inputs.retained_commit_bytes,
     )?;
 
-    findings.sort_by(|left, right| {
-        (
-            left.code.as_str(),
-            left.path.as_deref().unwrap_or_default(),
-            left.unit.unwrap_or(usize::MAX),
-            left.message.as_str(),
-        )
-            .cmp(&(
-                right.code.as_str(),
-                right.path.as_deref().unwrap_or_default(),
-                right.unit.unwrap_or(usize::MAX),
-                right.message.as_str(),
-            ))
-    });
+    sort_findings(&mut findings);
     let assigned = source_paths
         .iter()
         .filter(|path| {
@@ -304,14 +360,609 @@ pub fn verify_with_backend<B: VcsBackend>(
             assigned,
         },
         base: inputs.base.oid,
-        head: inputs.head.oid,
-        against: inputs.against.oid,
-        tree: inputs.head.tree,
+        head: inputs.head_oid,
+        against: inputs.against_oid,
+        tree: inputs.head_tree,
         commits: audited.verified_commits,
         matches: false,
     };
     report.matches = report.exit_code() == 0;
     Ok(report)
+}
+
+fn verify_reparent_with_backend<B: VcsBackend>(
+    backend: &B,
+    inputs: VerifyInputs,
+    receipt: ReparentReceipt,
+    plan: &Plan,
+    options: &VerifyOptions,
+) -> Result<VerifyReport, VerifyError> {
+    let split_count = plan.units.len();
+    if split_count > MAX_SPLIT_COMMITS {
+        return Err(VerifyError::Resources {
+            message: format!(
+                "captured reparent plan contains {split_count} split units; limit is {MAX_SPLIT_COMMITS}"
+            ),
+        });
+    }
+    let (split_snapshot, source_target_oid, source_suffix) =
+        reparent_source_records(backend, &inputs, plan)?;
+    let mut findings = Vec::new();
+    validate_reparent_counts(
+        split_count,
+        source_suffix.oids.len(),
+        inputs.records.len(),
+        &mut findings,
+    )?;
+    let audit = audit_reparent_outputs(
+        backend,
+        &inputs,
+        &split_snapshot,
+        split_count,
+        &source_suffix,
+        options,
+        &mut findings,
+    )?;
+    let prefix_per_commit = audit
+        .audited
+        .per_commit_changes
+        .get(..split_count)
+        .unwrap_or(&[]);
+    let source_target = backend
+        .read_commit(&source_target_oid)
+        .map_err(VerifyError::Backend)?;
+    let source_target_bytes = validate_commit_record(&source_target)?;
+    ensure_source_record_budget(&inputs, &source_target.oid, source_target_bytes)?;
+    append_reparent_plan_findings(
+        backend,
+        &ReparentPlanContext {
+            plan,
+            split_snapshot: &split_snapshot,
+            source_target: &source_target,
+            inputs: &inputs,
+            split_count,
+            prefix_per_commit,
+        },
+        receipt.error,
+        &mut findings,
+    );
+    sort_findings(&mut findings);
+    let mut report = reparent_report(inputs, findings, audit);
+    report.matches = report.exit_code() == 0;
+    Ok(report)
+}
+
+fn reparent_source_records<B: VcsBackend>(
+    backend: &B,
+    inputs: &VerifyInputs,
+    plan: &Plan,
+) -> Result<(gitmonger_vcs::Snapshot, String, SourceSuffix), VerifyError> {
+    let split_snapshot = backend
+        .inspect(&plan.meta.target, &plan.meta.base)
+        .map_err(VerifyError::Backend)?;
+    let (source_target_oid, source_target_bytes) = {
+        let source_target = backend
+            .read_commit(&split_snapshot.target)
+            .map_err(VerifyError::Backend)?;
+        let bytes = validate_commit_record(&source_target)?;
+        (source_target.oid.clone(), bytes)
+    };
+    ensure_source_record_budget(inputs, &source_target_oid, source_target_bytes)?;
+    let mut output_oids = HashSet::new();
+    output_oids
+        .try_reserve(inputs.records.len())
+        .map_err(|error| allocation_error(&format!("reparent output OIDs: {error}")))?;
+    output_oids.extend(inputs.records.iter().map(|record| record.oid.as_str()));
+    let source_suffix = reparent_source_suffix(
+        backend,
+        &source_target_oid,
+        &inputs.against_oid,
+        inputs.retained_commit_bytes,
+        &output_oids,
+    )?;
+    Ok((split_snapshot, source_target_oid, source_suffix))
+}
+
+fn ensure_source_record_budget(
+    inputs: &VerifyInputs,
+    oid: &str,
+    bytes: usize,
+) -> Result<(), VerifyError> {
+    if inputs.records.iter().any(|record| record.oid == oid) {
+        return Ok(());
+    }
+    crate::resource::ensure_retained(inputs.retained_commit_bytes, bytes)
+        .map_err(|message| VerifyError::Resources { message })
+}
+
+fn validate_reparent_counts(
+    split_count: usize,
+    suffix_count: usize,
+    output_count: usize,
+    findings: &mut Vec<Finding>,
+) -> Result<(), VerifyError> {
+    if split_count == 0 {
+        findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            "captured reparent plan contains no split units".to_owned(),
+        ));
+    }
+    if suffix_count == 0 {
+        findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            "matching reparent receipt has an empty source suffix".to_owned(),
+        ));
+    }
+    let expected_count = split_count
+        .checked_add(suffix_count)
+        .ok_or_else(|| allocation_error("reparent commit count overflow"))?;
+    if output_count != expected_count {
+        findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            format!(
+                "reparent output contains {output_count} commits; captured plan expects {expected_count}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn reparent_report(
+    inputs: VerifyInputs,
+    findings: Vec<Finding>,
+    audit: ReparentAudit,
+) -> VerifyReport {
+    let assigned = audit
+        .source_path_set
+        .iter()
+        .filter(|path| {
+            audit
+                .prefix_changes
+                .get(*path)
+                .is_some_and(|changes| !changes.is_empty())
+        })
+        .count();
+    VerifyReport {
+        gate: None,
+        findings,
+        summary: Summary {
+            units: inputs.records.len(),
+            paths: audit.source_path_set.len(),
+            assigned,
+        },
+        base: inputs.base.oid,
+        head: inputs.head_oid,
+        against: inputs.against_oid,
+        tree: inputs.head_tree,
+        commits: audit.audited.verified_commits,
+        matches: false,
+    }
+}
+
+fn audit_reparent_outputs<B: VcsBackend>(
+    backend: &B,
+    inputs: &VerifyInputs,
+    split_snapshot: &gitmonger_vcs::Snapshot,
+    split_count: usize,
+    source_suffix: &SourceSuffix,
+    options: &VerifyOptions,
+    findings: &mut Vec<Finding>,
+) -> Result<ReparentAudit, VerifyError> {
+    let source_paths = source_changes(split_snapshot.changes.clone());
+    let source_path_set = source_paths.keys().cloned().collect::<BTreeSet<_>>();
+    let audited = audit_records(
+        backend,
+        &inputs.records,
+        &source_path_set,
+        options.require_good_signature,
+        Some(split_count),
+        findings,
+    )?;
+    let prefix_per_commit = audited.per_commit_changes.get(..split_count).unwrap_or(&[]);
+    let mut retained = RetainedEvidenceBudget {
+        bytes: audited.evidence_bytes,
+    };
+    append_unknown_output_findings(findings, &source_path_set, prefix_per_commit, &mut retained)?;
+    let prefix_changes =
+        prefix_output_changes(&audited.output_changes, split_count, retained.bytes)?;
+    audit_coverage(backend, &source_paths, &prefix_changes, findings)?;
+    if inputs.head_tree != inputs.against_tree {
+        findings.push(finding(
+            "verify.tree_mismatch",
+            Severity::Error,
+            None,
+            None,
+            format!(
+                "range head tree {} does not match against tree {}",
+                inputs.head_tree, inputs.against_tree
+            ),
+        ));
+    }
+    match inputs
+        .records
+        .get(split_count.checked_sub(1).unwrap_or(usize::MAX))
+    {
+        Some(split) if split.tree != split_snapshot.target_tree => findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            format!(
+                "split-prefix tree {} differs from captured target tree {}",
+                split.tree, split_snapshot.target_tree
+            ),
+        )),
+        None if split_count != 0 => findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            "reparent output has no split-prefix head".to_owned(),
+        )),
+        _ => {}
+    }
+    compare_reparent_suffix(
+        backend,
+        &source_suffix.oids,
+        inputs.records.get(split_count..).unwrap_or(&[]),
+        inputs
+            .records
+            .get(split_count.checked_sub(1).unwrap_or(usize::MAX)),
+        findings,
+    )?;
+    Ok(ReparentAudit {
+        audited,
+        source_path_set,
+        prefix_changes,
+    })
+}
+
+fn append_reparent_plan_findings<B: VcsBackend>(
+    backend: &B,
+    context: &ReparentPlanContext<'_>,
+    receipt_error: Option<String>,
+    findings: &mut Vec<Finding>,
+) {
+    let mut drift = Vec::new();
+    match crate::hunks::Catalog::read(backend, context.split_snapshot) {
+        Ok(catalog) => compare_plan(
+            backend,
+            context.plan,
+            (&context.source_target.oid, &context.inputs.base),
+            context
+                .inputs
+                .records
+                .get(..context.split_count)
+                .unwrap_or(&[]),
+            context.prefix_per_commit,
+            Some(&catalog),
+            &mut drift,
+        ),
+        Err(error) => findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            format!("split-prefix hunk catalog is unreadable: {error}"),
+        )),
+    }
+    if let Some(error) = receipt_error {
+        drift.push(error);
+    }
+    if !drift.is_empty() {
+        append_plan_drift(findings, drift);
+    }
+}
+
+struct ReparentAudit {
+    audited: AuditedRecords,
+    source_path_set: BTreeSet<String>,
+    prefix_changes: BTreeMap<String, Vec<CommitPathChange>>,
+}
+
+struct ReparentPlanContext<'a> {
+    plan: &'a Plan,
+    split_snapshot: &'a gitmonger_vcs::Snapshot,
+    source_target: &'a gitmonger_vcs::CommitRecord,
+    inputs: &'a VerifyInputs,
+    split_count: usize,
+    prefix_per_commit: &'a [Vec<ChangedEntry>],
+}
+
+fn prefix_output_changes(
+    changes: &BTreeMap<String, Vec<CommitPathChange>>,
+    count: usize,
+    initial_bytes: usize,
+) -> Result<BTreeMap<String, Vec<CommitPathChange>>, VerifyError> {
+    let mut retained = BTreeMap::new();
+    let mut budget = RetainedEvidenceBudget {
+        bytes: initial_bytes,
+    };
+    for (path, entries) in changes {
+        let mut prefix = Vec::new();
+        for entry in entries.iter().filter(|entry| entry.commit <= count) {
+            let entry_bytes = commit_path_change_evidence_bytes(entry)?;
+            budget.retain(
+                path.len()
+                    .checked_add(TREE_EVIDENCE_OVERHEAD)
+                    .and_then(|bytes| bytes.checked_add(entry_bytes))
+                    .ok_or_else(|| allocation_error("reparent path accounting overflowed"))?,
+                "reparent path changes",
+            )?;
+            prefix
+                .try_reserve(1)
+                .map_err(|error| allocation_error(&format!("reparent path changes: {error}")))?;
+            prefix.push(entry.clone());
+        }
+        if !prefix.is_empty() {
+            retained.insert(path.clone(), prefix);
+        }
+    }
+    Ok(retained)
+}
+
+fn reparent_source_suffix<B: VcsBackend>(
+    backend: &B,
+    target: &str,
+    head: &str,
+    retained_commit_bytes: usize,
+    output_oids: &HashSet<&str>,
+) -> Result<SourceSuffix, VerifyError> {
+    let mut current = backend.read_commit(head).map_err(VerifyError::Backend)?;
+    let mut reverse = Vec::new();
+    let mut seen = HashSet::new();
+    let mut source_bytes = 0usize;
+    while current.oid != target {
+        if reverse.len() >= MAX_DESCENDANT_COMMITS {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "source descendant suffix exceeds {MAX_DESCENDANT_COMMITS}-commit limit"
+                ),
+            });
+        }
+        seen.try_reserve(1)
+            .map_err(|error| allocation_error(&format!("verification traversal set: {error}")))?;
+        if !seen.insert(current.oid.clone()) {
+            return Err(VerifyError::NonLinearRange {
+                range: format!("{target}..{head}"),
+                message: "source descendant suffix repeats a commit".to_owned(),
+            });
+        }
+        if current.parents.len() != 1 {
+            return Err(VerifyError::NonLinearRange {
+                range: format!("{target}..{head}"),
+                message: format!("source descendant {} is not single-parent", current.oid),
+            });
+        }
+        let bytes = validate_commit_record(&current)?;
+        crate::resource::add_retained(&mut source_bytes, bytes)
+            .map_err(|message| VerifyError::Resources { message })?;
+        if !output_oids.contains(current.oid.as_str()) {
+            crate::resource::ensure_retained(retained_commit_bytes, bytes)
+                .map_err(|message| VerifyError::Resources { message })?;
+        }
+        let parent = current
+            .parents
+            .first()
+            .ok_or_else(|| allocation_error("source descendant parent disappeared"))?
+            .clone();
+        reverse
+            .try_reserve(1)
+            .map_err(|error| allocation_error(&format!("source descendant records: {error}")))?;
+        reverse.push(current.oid.clone());
+        drop(current);
+        current = backend.read_commit(&parent).map_err(VerifyError::Backend)?;
+    }
+    reverse.reverse();
+    Ok(SourceSuffix { oids: reverse })
+}
+
+fn discover_reparent_receipt<B: VcsBackend>(
+    backend: &B,
+    against_oid: &str,
+    output_head: &str,
+    expected_base: &str,
+    retained_commit_bytes: usize,
+) -> Result<Option<ReparentReceipt>, VerifyError> {
+    let refs = backend
+        .refs(REPARENT_PREFIX)
+        .map_err(VerifyError::Backend)?;
+    for reference in refs {
+        let Some(tail) = reference.name.strip_prefix(REPARENT_PREFIX) else {
+            continue;
+        };
+        let Some((branch, slot)) = tail.rsplit_once('/') else {
+            continue;
+        };
+        if branch.is_empty() || slot.is_empty() {
+            continue;
+        }
+        let run_ref = format!("refs/gitmonger/run/{branch}/{slot}");
+        if backend
+            .ref_value(&run_ref)
+            .map_err(VerifyError::Backend)?
+            .as_deref()
+            != Some(output_head)
+        {
+            continue;
+        }
+        let commit = match backend.read_commit(&reference.oid) {
+            Ok(commit) => commit,
+            Err(error) => {
+                return Ok(Some(ReparentReceipt {
+                    plan: None,
+                    error: Some(format!(
+                        "matching reparent receipt {} is unreadable: {error}",
+                        reference.name
+                    )),
+                }));
+            }
+        };
+        let bytes = validate_commit_record(&commit)?;
+        crate::resource::ensure_retained(retained_commit_bytes, bytes)
+            .map_err(|message| VerifyError::Resources { message })?;
+        if commit.parents.len() != 1
+            || commit.parents.first().map(String::as_str) != Some(against_oid)
+        {
+            return Ok(Some(ReparentReceipt {
+                plan: None,
+                error: Some(format!(
+                    "matching reparent receipt {} has an unexpected parent",
+                    reference.name
+                )),
+            }));
+        }
+        match read_plan_from_receipt(backend, &commit) {
+            Ok(plan) => {
+                let base_matches = backend
+                    .inspect(&plan.meta.target, &plan.meta.base)
+                    .is_ok_and(|snapshot| snapshot.base == expected_base);
+                if !base_matches {
+                    return Ok(Some(ReparentReceipt {
+                        plan: None,
+                        error: Some(format!(
+                            "matching reparent receipt {} resolves to a different base",
+                            reference.name
+                        )),
+                    }));
+                }
+                return Ok(Some(ReparentReceipt {
+                    plan: Some(plan),
+                    error: None,
+                }));
+            }
+            Err(error) => {
+                return Ok(Some(ReparentReceipt {
+                    plan: None,
+                    error: Some(error),
+                }));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_plan_from_receipt<B: VcsBackend>(
+    backend: &B,
+    receipt: &gitmonger_vcs::CommitRecord,
+) -> Result<Plan, String> {
+    let entries = backend
+        .read_tree_bounded(&receipt.tree, MAX_TREE_OBJECT_BYTES)
+        .map_err(|error| format!("receipt tree is unreadable: {error}"))?;
+    if entries.len() != 1 {
+        return Err("receipt tree must contain exactly one entry".to_owned());
+    }
+    let Some((path, entry)) = entries.first() else {
+        return Err("receipt tree has no plan.toml entry".to_owned());
+    };
+    if path != "plan.toml" || entry.mode != 0o100_644 {
+        return Err("receipt tree must contain exactly one regular plan.toml".to_owned());
+    }
+    let bytes = backend
+        .read_blob_bounded(&entry.oid, PROVENANCE_BLOB_LIMIT)
+        .map_err(|error| format!("receipt plan.toml is unreadable: {error}"))?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("receipt plan.toml is not UTF-8: {error}"))?;
+    model::parse(text, PlanFormat::Toml)
+        .map_err(|error| format!("receipt plan.toml is invalid: {error}"))
+}
+
+fn compare_reparent_suffix<B: VcsBackend>(
+    backend: &B,
+    source_oids: &[String],
+    rewritten: &[gitmonger_vcs::CommitRecord],
+    split: Option<&gitmonger_vcs::CommitRecord>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), VerifyError> {
+    let Some(split) = split else {
+        findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            "reparent output has no split-prefix head".to_owned(),
+        ));
+        return Ok(());
+    };
+    if source_oids.len() != rewritten.len() {
+        findings.push(finding(
+            "verify.reparent",
+            Severity::Error,
+            None,
+            None,
+            "rewritten descendant suffix length differs from source suffix".to_owned(),
+        ));
+        return Ok(());
+    }
+    let mut parent = split.oid.clone();
+    for (index, (source_oid, rewritten)) in source_oids.iter().zip(rewritten).enumerate() {
+        let source = backend
+            .read_commit(source_oid)
+            .map_err(VerifyError::Backend)?;
+        validate_commit_record(&source)?;
+        let Some(expected_parent) = rewritten.parents.first() else {
+            findings.push(finding(
+                "verify.reparent",
+                Severity::Error,
+                None,
+                None,
+                format!("rewritten descendant {} has no parent", rewritten.oid),
+            ));
+            continue;
+        };
+        if rewritten.parents.len() != 1 || expected_parent != &parent {
+            findings.push(finding(
+                "verify.reparent",
+                Severity::Error,
+                None,
+                None,
+                format!(
+                    "rewritten descendant {} has an unexpected parent",
+                    rewritten.oid
+                ),
+            ));
+        }
+        if rewritten.tree != source.tree
+            || rewritten.message != source.message
+            || rewritten.author != source.author
+            || rewritten.committer != source.committer
+            || !same_non_signature_headers(&rewritten.extra_headers, &source.extra_headers)
+        {
+            findings.push(finding(
+                "verify.reparent",
+                Severity::Error,
+                None,
+                None,
+                format!(
+                    "rewritten descendant {} does not preserve source metadata {} at position {}",
+                    rewritten.oid,
+                    source.oid,
+                    index + 1
+                ),
+            ));
+        }
+        parent.clone_from(&rewritten.oid);
+    }
+    Ok(())
+}
+
+fn same_non_signature_headers(left: &[(String, Vec<u8>)], right: &[(String, Vec<u8>)]) -> bool {
+    let left = left.iter().filter(|(name, _)| {
+        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
+    });
+    let right = right.iter().filter(|(name, _)| {
+        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
+    });
+    left.eq(right)
 }
 
 fn run_gate<B: VcsBackend>(
@@ -356,6 +1007,12 @@ fn gate_commits<B: VcsBackend>(
     commits
         .try_reserve_exact(capacity)
         .map_err(|error| allocation_error(&format!("gate commit sequence: {error}")))?;
+    let descendant_start =
+        discover_reparent_receipt(backend, &target.oid, &report.head, &report.base, 0)
+            .ok()
+            .flatten()
+            .and_then(|receipt| receipt.plan)
+            .map(|plan| plan.units.len());
     commits.push(crate::gate::session::GateCommit {
         stage: crate::GateStage::Base,
         oid: base.oid,
@@ -375,9 +1032,14 @@ fn gate_commits<B: VcsBackend>(
         let record = backend
             .read_commit(&verified.oid)
             .map_err(VerifyError::Backend)?;
-        let changes = commit_changes(backend, &record)?;
+        let changes = commit_changes(backend, &record, 0)?;
         commits.push(crate::gate::session::GateCommit {
-            stage: crate::GateStage::Unit { unit },
+            stage: descendant_start.filter(|start| index >= *start).map_or(
+                crate::GateStage::Unit { unit },
+                |start| crate::GateStage::Descendant {
+                    descendant: index.saturating_sub(start).saturating_add(1),
+                },
+            ),
             oid: record.oid,
             tree: record.tree,
             paths: gate_paths(&changes),
@@ -401,10 +1063,27 @@ fn gate_paths(changes: &[ChangedEntry]) -> Vec<String> {
 
 struct VerifyInputs {
     base: gitmonger_vcs::CommitRecord,
-    head: gitmonger_vcs::CommitRecord,
-    against: gitmonger_vcs::CommitRecord,
+    head_oid: String,
+    head_tree: String,
+    against_oid: String,
+    against_tree: String,
     records: Vec<gitmonger_vcs::CommitRecord>,
+    retained_commit_bytes: usize,
     snapshot: gitmonger_vcs::Snapshot,
+}
+
+struct BoundedRecords {
+    records: Vec<gitmonger_vcs::CommitRecord>,
+    retained_commit_bytes: usize,
+}
+
+struct SourceSuffix {
+    oids: Vec<String>,
+}
+
+struct ReparentReceipt {
+    plan: Option<Plan>,
+    error: Option<String>,
 }
 
 fn load_inputs<B: VcsBackend>(
@@ -416,25 +1095,45 @@ fn load_inputs<B: VcsBackend>(
     let base = backend
         .read_commit(base_ref)
         .map_err(VerifyError::Backend)?;
+    let base_bytes = validate_commit_record(&base)?;
     let head = backend
         .read_commit(head_ref)
         .map_err(VerifyError::Backend)?;
+    validate_commit_record(&head)?;
+    let head_oid = head.oid.clone();
+    let head_tree = head.tree.clone();
     if base.oid == head.oid {
         return Err(VerifyError::InvalidRange {
             range: range.to_owned(),
             message: "range must contain at least one commit".to_owned(),
         });
     }
-    let records = linear_range(backend, range, base.oid.as_str(), head.clone())?;
-    let against = backend.read_commit(against).map_err(VerifyError::Backend)?;
+    let (against_oid, against_tree) = {
+        let against = backend.read_commit(against).map_err(VerifyError::Backend)?;
+        validate_commit_record(&against)?;
+        (against.oid.clone(), against.tree.clone())
+    };
+    let base_oid = base.oid.clone();
+    let mut retained_commit_bytes = 0usize;
+    add_retained_commit_bytes(&mut retained_commit_bytes, base_bytes)?;
+    let bounded = linear_range(
+        backend,
+        range,
+        base_oid.as_str(),
+        head,
+        retained_commit_bytes,
+    )?;
     let snapshot = backend
-        .inspect(&against.oid, &base.oid)
+        .inspect(&against_oid, &base_oid)
         .map_err(VerifyError::Backend)?;
     Ok(VerifyInputs {
         base,
-        head,
-        against,
-        records,
+        head_oid,
+        head_tree,
+        against_oid,
+        against_tree,
+        records: bounded.records,
+        retained_commit_bytes: bounded.retained_commit_bytes,
         snapshot,
     })
 }
@@ -443,6 +1142,33 @@ struct AuditedRecords {
     verified_commits: Vec<VerifiedCommit>,
     output_changes: BTreeMap<String, Vec<CommitPathChange>>,
     per_commit_changes: Vec<Vec<ChangedEntry>>,
+    evidence_bytes: usize,
+}
+
+fn changed_entry_evidence_bytes(change: &ChangedEntry) -> Result<usize, VerifyError> {
+    path_entry_evidence_bytes(&change.path, change.before.as_ref(), change.after.as_ref())
+}
+
+fn commit_path_change_evidence_bytes(change: &CommitPathChange) -> Result<usize, VerifyError> {
+    path_entry_evidence_bytes("", change.before.as_ref(), change.after.as_ref())
+}
+
+fn path_entry_evidence_bytes(
+    path: &str,
+    before: Option<&TreeEntry>,
+    after: Option<&TreeEntry>,
+) -> Result<usize, VerifyError> {
+    let mut bytes = path
+        .len()
+        .checked_add(TREE_EVIDENCE_OVERHEAD)
+        .ok_or_else(|| allocation_error("tree path accounting overflowed"))?;
+    for entry in [before, after].into_iter().flatten() {
+        bytes = bytes
+            .checked_add(entry.oid.len())
+            .and_then(|bytes| bytes.checked_add(TREE_EVIDENCE_OVERHEAD))
+            .ok_or_else(|| allocation_error("tree entry accounting overflowed"))?;
+    }
+    Ok(bytes)
 }
 
 fn audit_records<B: VcsBackend>(
@@ -450,45 +1176,82 @@ fn audit_records<B: VcsBackend>(
     records: &[gitmonger_vcs::CommitRecord],
     source_paths: &BTreeSet<String>,
     require_good_signature: bool,
+    descendant_start: Option<usize>,
     findings: &mut Vec<Finding>,
 ) -> Result<AuditedRecords, VerifyError> {
     let mut output_changes = BTreeMap::<String, Vec<CommitPathChange>>::new();
     let mut per_commit_changes = Vec::new();
     let mut verified_commits = Vec::new();
+    let mut evidence = RetainedEvidenceBudget::default();
+    findings
+        .try_reserve(records.len())
+        .map_err(|error| allocation_error(&format!("verification findings: {error}")))?;
     for (commit_index, record) in records.iter().enumerate() {
         let signature = backend
             .signature_state(&record.oid)
             .map_err(VerifyError::Backend)?;
+        evidence.retain(
+            record
+                .oid
+                .len()
+                .checked_add(TREE_EVIDENCE_OVERHEAD)
+                .ok_or_else(|| allocation_error("verified commit accounting overflowed"))?,
+            "commit evidence",
+        )?;
+        verified_commits
+            .try_reserve(1)
+            .map_err(|error| allocation_error(&format!("verified commits: {error}")))?;
         verified_commits.push(VerifiedCommit {
             oid: record.oid.clone(),
             signature,
         });
+        let position = commit_index
+            .checked_add(1)
+            .ok_or_else(|| allocation_error("verification commit index overflow"))?;
+        let (unit, label) = if let Some(start) = descendant_start
+            && let Some(descendant) = commit_index.checked_sub(start)
+        {
+            let descendant = descendant
+                .checked_add(1)
+                .ok_or_else(|| allocation_error("verification descendant index overflow"))?;
+            (None, format!("descendant {descendant}"))
+        } else {
+            (Some(position), "commit".to_owned())
+        };
         append_signature_finding(
             findings,
-            commit_index + 1,
+            unit,
+            &label,
             &record.oid,
             signature,
             require_good_signature,
         );
-        let changes = commit_changes(backend, record)?;
+        let changes = commit_changes(backend, record, evidence.bytes)?;
         for change in &changes {
+            evidence.retain(changed_entry_evidence_bytes(change)?, "path changes")?;
             if source_paths.contains(&change.path) {
-                output_changes
-                    .entry(change.path.clone())
-                    .or_default()
-                    .push(CommitPathChange {
-                        commit: commit_index + 1,
-                        before: change.before.clone(),
-                        after: change.after.clone(),
-                    });
+                evidence.retain(changed_entry_evidence_bytes(change)?, "path audit")?;
+                let retained = output_changes.entry(change.path.clone()).or_default();
+                retained
+                    .try_reserve(1)
+                    .map_err(|error| allocation_error(&format!("path audit changes: {error}")))?;
+                retained.push(CommitPathChange {
+                    commit: commit_index + 1,
+                    before: change.before.clone(),
+                    after: change.after.clone(),
+                });
             }
         }
+        per_commit_changes
+            .try_reserve(1)
+            .map_err(|error| allocation_error(&format!("per-commit changes: {error}")))?;
         per_commit_changes.push(changes);
     }
     Ok(AuditedRecords {
         verified_commits,
         output_changes,
         per_commit_changes,
+        evidence_bytes: evidence.bytes,
     })
 }
 
@@ -516,19 +1279,46 @@ fn invalid_range(range: &str, message: &str) -> VerifyError {
     }
 }
 
+fn validate_commit_record(record: &gitmonger_vcs::CommitRecord) -> Result<usize, VerifyError> {
+    crate::resource::record_bytes(record).map_err(|message| VerifyError::Resources { message })
+}
+
+fn account_commit_record(
+    record: &gitmonger_vcs::CommitRecord,
+    retained_bytes: &mut usize,
+) -> Result<(), VerifyError> {
+    let bytes = validate_commit_record(record)?;
+    add_retained_commit_bytes(retained_bytes, bytes)
+}
+
+fn add_retained_commit_bytes(retained_bytes: &mut usize, bytes: usize) -> Result<(), VerifyError> {
+    crate::resource::add_retained(retained_bytes, bytes)
+        .map_err(|message| VerifyError::Resources { message })
+}
+
 fn linear_range<B: VcsBackend>(
     backend: &B,
     range: &str,
     base_oid: &str,
     head_record: gitmonger_vcs::CommitRecord,
-) -> Result<Vec<gitmonger_vcs::CommitRecord>, VerifyError> {
+    mut retained_commit_bytes: usize,
+) -> Result<BoundedRecords, VerifyError> {
     let mut records = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     let mut current = head_record;
     loop {
         if current.oid == base_oid {
             break;
         }
+        if records.len() >= MAX_OUTPUT_COMMITS {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "verification output exceeds {MAX_OUTPUT_COMMITS} commits ({MAX_SPLIT_COMMITS} split units plus {MAX_DESCENDANT_COMMITS} descendants)"
+                ),
+            });
+        }
+        seen.try_reserve(1)
+            .map_err(|error| allocation_error(&format!("verification traversal set: {error}")))?;
         if !seen.insert(current.oid.clone()) {
             return Err(VerifyError::NonLinearRange {
                 range: range.to_owned(),
@@ -554,6 +1344,10 @@ fn linear_range<B: VcsBackend>(
                     range: range.to_owned(),
                     message: format!("commit {} has no parent", current.oid),
                 })?;
+        account_commit_record(&current, &mut retained_commit_bytes)?;
+        records
+            .try_reserve(1)
+            .map_err(|error| allocation_error(&format!("verification commit records: {error}")))?;
         records.push(current);
         current = backend.read_commit(&parent).map_err(VerifyError::Backend)?;
     }
@@ -564,7 +1358,10 @@ fn linear_range<B: VcsBackend>(
         ));
     }
     records.reverse();
-    Ok(records)
+    Ok(BoundedRecords {
+        records,
+        retained_commit_bytes,
+    })
 }
 
 fn source_changes(changes: Vec<ChangedEntry>) -> BTreeMap<String, ChangedEntry> {
@@ -577,6 +1374,7 @@ fn source_changes(changes: Vec<ChangedEntry>) -> BTreeMap<String, ChangedEntry> 
 fn commit_changes<B: VcsBackend>(
     backend: &B,
     record: &gitmonger_vcs::CommitRecord,
+    retained_bytes: usize,
 ) -> Result<Vec<ChangedEntry>, VerifyError> {
     let parent = record
         .parents
@@ -586,34 +1384,165 @@ fn commit_changes<B: VcsBackend>(
             message: "range commit has no parent".to_owned(),
         })?;
     let parent_record = backend.read_commit(parent).map_err(VerifyError::Backend)?;
-    let before = flatten_tree(backend, &parent_record.tree)?;
-    let after = flatten_tree(backend, &record.tree)?;
-    Ok(tree_changes(&before, &after))
+    if parent_record.tree == record.tree {
+        return Ok(Vec::new());
+    }
+    let parent_tree = parent_record.tree.clone();
+    drop(parent_record);
+    let mut budget = TreeTraversalBudget::default();
+    let before = flatten_tree(backend, &parent_tree, &mut budget, retained_bytes)?;
+    let after = flatten_tree(backend, &record.tree, &mut budget, retained_bytes)?;
+    tree_changes(&before, &after, &mut budget, retained_bytes)
+}
+
+#[derive(Default)]
+struct TreeTraversalBudget {
+    entry_visits: usize,
+    bytes: usize,
+}
+
+impl TreeTraversalBudget {
+    fn ensure_available(&self, retained_bytes: usize) -> Result<(), VerifyError> {
+        if self.entry_visits >= MAX_TREE_ENTRY_VISITS {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "verification tree traversal exceeds {MAX_TREE_ENTRY_VISITS} entry visits"
+                ),
+            });
+        }
+        if self.bytes >= MAX_TREE_EVIDENCE_BYTES
+            || retained_bytes
+                .checked_add(self.bytes)
+                .is_none_or(|bytes| bytes >= MAX_TREE_EVIDENCE_BYTES)
+        {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "verification temporary tree evidence exceeds {MAX_TREE_EVIDENCE_BYTES} bytes"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, retained_bytes: usize) -> Result<(), VerifyError> {
+        self.ensure_available(retained_bytes)?;
+        self.entry_visits = self
+            .entry_visits
+            .checked_add(1)
+            .ok_or_else(|| allocation_error("tree entry visit count overflowed"))?;
+        if self.entry_visits > MAX_TREE_ENTRY_VISITS {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "verification tree traversal exceeds {MAX_TREE_ENTRY_VISITS} entry visits"
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    fn retain(
+        &mut self,
+        bytes: usize,
+        retained_bytes: usize,
+        label: &str,
+    ) -> Result<(), VerifyError> {
+        let total = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| allocation_error("tree evidence byte count overflowed"))?;
+        if total > MAX_TREE_EVIDENCE_BYTES
+            || retained_bytes
+                .checked_add(total)
+                .is_none_or(|total| total > MAX_TREE_EVIDENCE_BYTES)
+        {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "verification temporary {label} plus retained evidence exceeds {MAX_TREE_EVIDENCE_BYTES} bytes"
+                ),
+            });
+        }
+        self.bytes = total;
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct RetainedEvidenceBudget {
+    bytes: usize,
+}
+
+impl RetainedEvidenceBudget {
+    fn retain(&mut self, bytes: usize, label: &str) -> Result<(), VerifyError> {
+        let total = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| allocation_error("retained tree evidence byte count overflowed"))?;
+        if total > MAX_TREE_EVIDENCE_BYTES {
+            return Err(VerifyError::Resources {
+                message: format!(
+                    "verification retained {label} exceeds {MAX_TREE_EVIDENCE_BYTES} bytes"
+                ),
+            });
+        }
+        self.bytes = total;
+        Ok(())
+    }
+}
+
+enum TreeWork {
+    Enter { prefix: String, tree: String },
+    Exit(String),
 }
 
 fn flatten_tree<B: VcsBackend>(
     backend: &B,
     root: &str,
+    budget: &mut TreeTraversalBudget,
+    retained_bytes: usize,
 ) -> Result<BTreeMap<String, TreeEntry>, VerifyError> {
     let mut entries = BTreeMap::new();
     let mut pending = Vec::new();
     pending
         .try_reserve(1)
         .map_err(|error| allocation_error(&format!("tree traversal stack: {error}")))?;
-    pending.push((String::new(), root.to_owned()));
-    let mut seen_trees = HashSet::new();
-    while let Some((prefix, tree)) = pending.pop() {
-        if seen_trees.contains(&tree) {
+    pending.push(TreeWork::Enter {
+        prefix: String::new(),
+        tree: root.to_owned(),
+    });
+    let mut ancestors = HashSet::new();
+    while let Some(work) = pending.pop() {
+        let (prefix, tree) = match work {
+            TreeWork::Enter { prefix, tree } => (prefix, tree),
+            TreeWork::Exit(tree) => {
+                ancestors.remove(&tree);
+                continue;
+            }
+        };
+        budget.ensure_available(retained_bytes)?;
+        ancestors
+            .try_reserve(1)
+            .map_err(|error| allocation_error(&format!("tree ancestor set: {error}")))?;
+        if !ancestors.insert(tree.clone()) {
             return Err(VerifyError::InvalidTree {
                 tree,
-                message: "tree graph contains a cycle or duplicate subtree".to_owned(),
+                message: "tree graph contains a cycle along one path".to_owned(),
             });
         }
-        let children = backend.read_tree(&tree).map_err(VerifyError::Backend)?;
-        seen_trees
+        let children = backend
+            .read_tree_bounded(&tree, MAX_TREE_OBJECT_BYTES)
+            .map_err(VerifyError::Backend)?;
+        pending
             .try_reserve(1)
-            .map_err(|error| allocation_error(&format!("tree traversal set: {error}")))?;
+            .map_err(|error| allocation_error(&format!("tree traversal stack: {error}")))?;
+        pending.push(TreeWork::Exit(tree.clone()));
         for (name, entry) in children {
+            budget.visit(retained_bytes)?;
+            let child_bytes = name
+                .len()
+                .checked_add(entry.oid.len())
+                .and_then(|bytes| bytes.checked_add(TREE_EVIDENCE_OVERHEAD))
+                .ok_or_else(|| allocation_error("tree entry accounting overflowed"))?;
+            budget.retain(child_bytes, retained_bytes, "tree evidence")?;
             if name.is_empty() || name.contains('/') || name == "." || name == ".." {
                 return Err(VerifyError::InvalidTree {
                     tree: tree.clone(),
@@ -621,11 +1550,21 @@ fn flatten_tree<B: VcsBackend>(
                 });
             }
             let path = join_tree_path(&prefix, &name, &tree)?;
+            budget.retain(
+                path.len()
+                    .checked_add(TREE_EVIDENCE_OVERHEAD)
+                    .ok_or_else(|| allocation_error("tree path accounting overflowed"))?,
+                retained_bytes,
+                "tree paths",
+            )?;
             if is_tree_mode(entry.mode) {
                 pending
                     .try_reserve(1)
                     .map_err(|error| allocation_error(&format!("tree traversal stack: {error}")))?;
-                pending.push((path, entry.oid));
+                pending.push(TreeWork::Enter {
+                    prefix: path,
+                    tree: entry.oid,
+                });
             } else if entries.insert(path.clone(), entry).is_some() {
                 return Err(VerifyError::InvalidTree {
                     tree: tree.clone(),
@@ -633,7 +1572,6 @@ fn flatten_tree<B: VcsBackend>(
                 });
             }
         }
-        seen_trees.insert(tree);
     }
     Ok(entries)
 }
@@ -662,40 +1600,108 @@ fn join_tree_path(prefix: &str, name: &str, tree: &str) -> Result<String, Verify
 fn tree_changes(
     before: &BTreeMap<String, TreeEntry>,
     after: &BTreeMap<String, TreeEntry>,
-) -> Vec<ChangedEntry> {
-    let paths = before
-        .keys()
-        .chain(after.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    paths
-        .into_iter()
-        .filter_map(|path| {
-            let old = before.get(&path);
-            let new = after.get(&path);
-            (old != new).then(|| ChangedEntry {
-                path,
-                before: old.cloned(),
-                after: new.cloned(),
-            })
-        })
-        .collect()
+    budget: &mut TreeTraversalBudget,
+    retained_bytes: usize,
+) -> Result<Vec<ChangedEntry>, VerifyError> {
+    let mut before = before.iter().peekable();
+    let mut after = after.iter().peekable();
+    let mut changes = Vec::new();
+    loop {
+        let next = match (before.peek(), after.peek()) {
+            (None, None) => break,
+            (Some((path, entry)), None) => (path.as_str(), Some(*entry), None),
+            (None, Some((path, entry))) => (path.as_str(), None, Some(*entry)),
+            (Some((before_path, before_entry)), Some((after_path, after_entry))) => {
+                match before_path.cmp(after_path) {
+                    std::cmp::Ordering::Less => (before_path.as_str(), Some(*before_entry), None),
+                    std::cmp::Ordering::Greater => (after_path.as_str(), None, Some(*after_entry)),
+                    std::cmp::Ordering::Equal => (
+                        before_path.as_str(),
+                        Some(*before_entry),
+                        Some(*after_entry),
+                    ),
+                }
+            }
+        };
+        match (before.peek(), after.peek()) {
+            (Some((before_path, _)), Some((after_path, _))) if before_path == after_path => {
+                before.next();
+                after.next();
+            }
+            (Some((before_path, _)), _) if before_path.as_str() == next.0 => {
+                before.next();
+            }
+            (_, Some((after_path, _))) if after_path.as_str() == next.0 => {
+                after.next();
+            }
+            _ => return Err(allocation_error("tree change merge lost its cursor")),
+        }
+        if next.1 != next.2 {
+            append_tree_change(&mut changes, budget, retained_bytes, next.0, next.1, next.2)?;
+        }
+    }
+    Ok(changes)
+}
+
+fn append_tree_change(
+    changes: &mut Vec<ChangedEntry>,
+    budget: &mut TreeTraversalBudget,
+    retained_bytes: usize,
+    path: &str,
+    before: Option<&TreeEntry>,
+    after: Option<&TreeEntry>,
+) -> Result<(), VerifyError> {
+    let mut bytes = path
+        .len()
+        .checked_add(TREE_EVIDENCE_OVERHEAD)
+        .ok_or_else(|| allocation_error("tree change path accounting overflowed"))?;
+    for entry in [before, after].into_iter().flatten() {
+        bytes = bytes
+            .checked_add(entry.oid.len())
+            .and_then(|bytes| bytes.checked_add(TREE_EVIDENCE_OVERHEAD))
+            .ok_or_else(|| allocation_error("tree change accounting overflowed"))?;
+    }
+    budget.retain(bytes, retained_bytes, "tree changes")?;
+    changes
+        .try_reserve(1)
+        .map_err(|error| allocation_error(&format!("tree changes: {error}")))?;
+    changes.push(ChangedEntry {
+        path: path.to_owned(),
+        before: before.cloned(),
+        after: after.cloned(),
+    });
+    Ok(())
 }
 
 fn append_unknown_output_findings(
     findings: &mut Vec<Finding>,
     source_paths: &BTreeSet<String>,
     per_commit_changes: &[Vec<ChangedEntry>],
-) {
+    retained: &mut RetainedEvidenceBudget,
+) -> Result<(), VerifyError> {
     let mut unknown = BTreeSet::new();
     for changes in per_commit_changes {
         for change in changes {
             if !source_paths.contains(&change.path) {
+                if unknown.contains(&change.path) {
+                    continue;
+                }
+                retained.retain(
+                    change
+                        .path
+                        .len()
+                        .checked_add(TREE_EVIDENCE_OVERHEAD)
+                        .ok_or_else(|| allocation_error("unknown path accounting overflowed"))?,
+                    "unknown verification paths",
+                )?;
                 unknown.insert(change.path.clone());
             }
         }
     }
     for path in unknown {
+        findings
+            .try_reserve(1)
+            .map_err(|error| allocation_error(&format!("unknown path findings: {error}")))?;
         findings.push(finding(
             "coverage.unknown",
             Severity::Error,
@@ -704,6 +1710,7 @@ fn append_unknown_output_findings(
             format!("output history changes path {path} absent from net base..against diff"),
         ));
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -773,7 +1780,7 @@ fn audit_coverage<B: VcsBackend>(
             continue;
         }
 
-        let base_bytes = read_entry_bytes(backend, source.before.as_ref())?;
+        let base_bytes = read_entry_bytes(backend, source.before.as_ref(), REPEATED_BLOB_LIMIT)?;
         let audit = audit_repeated_text(backend, &base_bytes, changes)?;
         if audit.overlap {
             findings.push(finding(
@@ -807,11 +1814,14 @@ fn is_regular_same_mode_transition(change: &CommitPathChange) -> bool {
 fn read_entry_bytes<B: VcsBackend>(
     backend: &B,
     entry: Option<&TreeEntry>,
+    limit: usize,
 ) -> Result<Vec<u8>, VerifyError> {
     let Some(entry) = entry else {
         return Ok(Vec::new());
     };
-    backend.read_blob(&entry.oid).map_err(VerifyError::Backend)
+    backend
+        .read_blob_bounded(&entry.oid, limit)
+        .map_err(VerifyError::Backend)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -843,8 +1853,8 @@ fn audit_repeated_text<B: VcsBackend>(
         .try_reserve(changes.len())
         .map_err(|error| allocation_error(&format!("stable hunk scripts: {error}")))?;
     for change in changes {
-        let before = read_entry_bytes(backend, change.before.as_ref())?;
-        let after = read_entry_bytes(backend, change.after.as_ref())?;
+        let before = read_entry_bytes(backend, change.before.as_ref(), REPEATED_BLOB_LIMIT)?;
+        let after = read_entry_bytes(backend, change.after.as_ref(), REPEATED_BLOB_LIMIT)?;
         let edits = match gitmonger_vcs::line_edits(&before, &after) {
             Ok(edits) => edits,
             Err(gitmonger_vcs::DiffError::Binary) => {
@@ -1026,7 +2036,8 @@ fn allocation_error(message: &str) -> VerifyError {
 
 fn append_signature_finding(
     findings: &mut Vec<Finding>,
-    unit: usize,
+    unit: Option<usize>,
+    label: &str,
     oid: &str,
     status: char,
     strict: bool,
@@ -1055,20 +2066,21 @@ fn append_signature_finding(
         "verify.signature",
         severity,
         None,
-        Some(unit),
-        format!("commit {oid} reports signature status {status}: {detail}"),
+        unit,
+        format!("{label} {oid} reports signature status {status}: {detail}"),
     ));
 }
 
 fn audit_provenance<B: VcsBackend>(
     backend: &B,
-    against: &gitmonger_vcs::CommitRecord,
+    against_oid: &str,
     base: &gitmonger_vcs::CommitRecord,
     records: &[gitmonger_vcs::CommitRecord],
     per_commit_changes: &[Vec<ChangedEntry>],
     findings: &mut Vec<Finding>,
+    retained_commit_bytes: usize,
 ) -> Result<(), VerifyError> {
-    let ref_name = format!("refs/gitmonger/plans/{}", against.oid);
+    let ref_name = format!("refs/gitmonger/plans/{against_oid}");
     let Some(plan_oid) = backend.ref_value(&ref_name).map_err(VerifyError::Backend)? else {
         return Ok(());
     };
@@ -1083,7 +2095,7 @@ fn audit_provenance<B: VcsBackend>(
             return Ok(());
         }
     };
-    let entries = match backend.read_tree(&plan_commit.tree) {
+    let entries = match backend.read_tree_bounded(&plan_commit.tree, MAX_TREE_OBJECT_BYTES) {
         Ok(entries) => entries,
         Err(error) => {
             drift.push(format!("provenance tree is unreadable: {error}"));
@@ -1091,6 +2103,14 @@ fn audit_provenance<B: VcsBackend>(
             return Ok(());
         }
     };
+    ensure_provenance_target(backend, against_oid, records, retained_commit_bytes)?;
+    audit_provenance_chain(
+        backend,
+        plan_commit,
+        against_oid,
+        retained_commit_bytes,
+        &mut drift,
+    )?;
     if entries.len() != 1
         || entries
             .first()
@@ -1105,7 +2125,7 @@ fn audit_provenance<B: VcsBackend>(
         append_plan_drift(findings, drift);
         return Ok(());
     };
-    let bytes = match backend.read_blob(&plan_entry.oid) {
+    let bytes = match backend.read_blob_bounded(&plan_entry.oid, PROVENANCE_BLOB_LIMIT) {
         Ok(bytes) => bytes,
         Err(error) => {
             drift.push(format!("plan.toml blob is unreadable: {error}"));
@@ -1147,7 +2167,7 @@ fn audit_provenance<B: VcsBackend>(
     compare_plan(
         backend,
         &plan,
-        (against, base),
+        (against_oid, base),
         records,
         per_commit_changes,
         catalog.as_ref(),
@@ -1159,41 +2179,98 @@ fn audit_provenance<B: VcsBackend>(
     Ok(())
 }
 
+fn ensure_provenance_target<B: VcsBackend>(
+    backend: &B,
+    against_oid: &str,
+    records: &[gitmonger_vcs::CommitRecord],
+    retained_commit_bytes: usize,
+) -> Result<(), VerifyError> {
+    if records.iter().any(|record| record.oid == against_oid) {
+        return Ok(());
+    }
+    let target = backend
+        .read_commit(against_oid)
+        .map_err(VerifyError::Backend)?;
+    let bytes = validate_commit_record(&target)?;
+    crate::resource::ensure_retained(retained_commit_bytes, bytes)
+        .map_err(|message| VerifyError::Resources { message })
+}
+
+fn audit_provenance_chain<B: VcsBackend>(
+    backend: &B,
+    mut current: gitmonger_vcs::CommitRecord,
+    target: &str,
+    retained_commit_bytes: usize,
+    drift: &mut Vec<String>,
+) -> Result<(), VerifyError> {
+    for _ in 0..4096 {
+        let bytes = validate_commit_record(&current)?;
+        crate::resource::ensure_retained(retained_commit_bytes, bytes)
+            .map_err(|message| VerifyError::Resources { message })?;
+        if current.parents.len() != 1 {
+            let detail = if current.parents.is_empty() {
+                format!("provenance commit {} has no parent", current.oid)
+            } else {
+                format!(
+                    "provenance commit {} has {} parents",
+                    current.oid,
+                    current.parents.len()
+                )
+            };
+            drift.push(format!(
+                "{detail}; expected one parent ending at target {target}"
+            ));
+            return Ok(());
+        }
+        let Some(parent) = current.parents.first().cloned() else {
+            drift.push(format!(
+                "provenance commit {} has no readable parent; expected one parent ending at target {target}",
+                current.oid
+            ));
+            return Ok(());
+        };
+        if parent == target {
+            return Ok(());
+        }
+        drop(current);
+        current = match backend.read_commit(&parent) {
+            Ok(commit) => commit,
+            Err(error) => {
+                drift.push(format!(
+                    "provenance parent {parent} is unreadable before target {target}: {error}"
+                ));
+                return Ok(());
+            }
+        };
+    }
+    drift.push(format!(
+        "provenance parent chain exceeds safety bound before target {target}"
+    ));
+    Ok(())
+}
+
 fn compare_plan<B: VcsBackend>(
     backend: &B,
     plan: &Plan,
-    range: (&gitmonger_vcs::CommitRecord, &gitmonger_vcs::CommitRecord),
+    range: (&str, &gitmonger_vcs::CommitRecord),
     records: &[gitmonger_vcs::CommitRecord],
     per_commit_changes: &[Vec<ChangedEntry>],
     catalog: Option<&crate::hunks::Catalog>,
     drift: &mut Vec<String>,
 ) {
-    let (against, base) = range;
-    let target_matches = if plan.meta.target == against.oid {
-        true
-    } else {
-        backend
-            .read_commit(&plan.meta.target)
-            .map(|commit| commit.oid == against.oid)
-            .unwrap_or(false)
-    };
+    let (against_oid, base) = range;
+    let target_matches = backend
+        .inspect(&plan.meta.target, &plan.meta.base)
+        .is_ok_and(|snapshot| snapshot.target == against_oid);
     if !target_matches {
         drift.push(format!(
             "plan target {} does not resolve to against commit {}",
-            plan.meta.target, against.oid
+            plan.meta.target, against_oid
         ));
     }
-    let base_matches = if plan.meta.base == "auto" {
-        against
-            .parents
-            .first()
-            .is_some_and(|parent| parent == &base.oid)
-    } else {
-        backend
-            .read_commit(&plan.meta.base)
-            .map(|commit| commit.oid == base.oid)
-            .unwrap_or(false)
-    };
+    let base_matches = backend
+        .inspect(&plan.meta.target, &plan.meta.base)
+        .is_ok_and(|snapshot| snapshot.base == base.oid);
     if !base_matches {
         drift.push(format!(
             "plan base {} does not resolve to range base {}",
@@ -1288,7 +2365,7 @@ fn compare_hunk_edit<B: VcsBackend>(
                 ));
                 return;
             }
-            match backend.read_blob(&after.oid) {
+            match backend.read_blob_bounded(&after.oid, expected.len()) {
                 Ok(actual_bytes) if actual_bytes == *expected => {}
                 Ok(_) => drift.push(format!(
                     "unit {unit} hunk path {} blob differs from cumulative hunk reconstruction in commit {}",
@@ -1336,6 +2413,23 @@ fn append_plan_drift(findings: &mut Vec<Finding>, details: Vec<String>) {
     ));
 }
 
+fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|left, right| {
+        (
+            left.code.as_str(),
+            left.path.as_deref().unwrap_or_default(),
+            left.unit.unwrap_or(usize::MAX),
+            left.message.as_str(),
+        )
+            .cmp(&(
+                right.code.as_str(),
+                right.path.as_deref().unwrap_or_default(),
+                right.unit.unwrap_or(usize::MAX),
+                right.message.as_str(),
+            ))
+    });
+}
+
 fn is_tree_mode(mode: u32) -> bool {
     mode & 0o170_000 == 0o040_000
 }
@@ -1368,10 +2462,20 @@ fn has_error_code(findings: &[Finding], prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{VerifyOptions, VerifyReport, parse_range, split_commit_message};
+    use std::collections::{BTreeMap, HashMap};
+
+    use super::{
+        MAX_COMMIT_OBJECT_BYTES, MAX_OUTPUT_COMMITS, MAX_TREE_ENTRY_VISITS,
+        MAX_TREE_EVIDENCE_BYTES, RetainedEvidenceBudget, TreeTraversalBudget, VerifyOptions,
+        VerifyReport, flatten_tree, linear_range, parse_range, split_commit_message, tree_changes,
+        validate_commit_record,
+    };
     use crate::check::{Finding, Severity, Summary};
     use gitmonger_fixtures::GitRepository;
-    use gitmonger_vcs::{RefEdit, Storage, TextEdit, VcsBackend, Writer};
+    use gitmonger_vcs::{
+        BackendError, CommitRecord, CommitSpec, RefEdit, RefValue, RepoState, Signature, Storage,
+        TextEdit, TreeEntry, VcsBackend, Writer,
+    };
 
     const BASE_TIME: i64 = 1_700_000_000;
 
@@ -1458,6 +2562,274 @@ mod tests {
             )
             .expect("plan ref");
         plan_oid
+    }
+
+    fn test_commit(oid: &str, parent: Option<&str>) -> CommitRecord {
+        CommitRecord {
+            oid: oid.to_owned(),
+            tree: "tree".to_owned(),
+            parents: parent.into_iter().map(str::to_owned).collect(),
+            author: Signature {
+                name: "author".to_owned(),
+                email: "author@example.invalid".to_owned(),
+                seconds: 0,
+                offset: 0,
+            },
+            committer: Signature {
+                name: "committer".to_owned(),
+                email: "committer@example.invalid".to_owned(),
+                seconds: 0,
+                offset: 0,
+            },
+            message: "message".to_owned(),
+            extra_headers: Vec::new(),
+        }
+    }
+
+    struct ChainBackend {
+        commits: HashMap<String, CommitRecord>,
+    }
+
+    impl ChainBackend {
+        fn unsupported<T>() -> Result<T, BackendError> {
+            Err(BackendError::new(
+                "repo.unsupported",
+                "bounded linear-range test backend does not write repository state",
+            ))
+        }
+    }
+
+    impl VcsBackend for ChainBackend {
+        fn inspect(
+            &self,
+            _target: &str,
+            _base: &str,
+        ) -> Result<gitmonger_vcs::Snapshot, BackendError> {
+            Self::unsupported()
+        }
+
+        fn state(&self) -> Result<RepoState, BackendError> {
+            Self::unsupported()
+        }
+
+        fn read_commit(&self, revision: &str) -> Result<CommitRecord, BackendError> {
+            self.commits.get(revision).cloned().ok_or_else(|| {
+                BackendError::unknown_object(revision, "test commit is not in the chain")
+            })
+        }
+
+        fn tree_of(&self, _revision: &str) -> Result<String, BackendError> {
+            Self::unsupported()
+        }
+
+        fn build_tree(
+            &mut self,
+            _base_tree: &str,
+            _target_tree: &str,
+            _paths: &[String],
+        ) -> Result<String, BackendError> {
+            Self::unsupported()
+        }
+
+        fn commit(&mut self, _spec: &CommitSpec) -> Result<String, BackendError> {
+            Self::unsupported()
+        }
+
+        fn store_plan(
+            &mut self,
+            _parent: &str,
+            _text: &str,
+            _committer: &Signature,
+        ) -> Result<String, BackendError> {
+            Self::unsupported()
+        }
+
+        fn runner(&self) -> Result<Signature, BackendError> {
+            Self::unsupported()
+        }
+
+        fn signing_default(&self) -> Result<bool, BackendError> {
+            Self::unsupported()
+        }
+
+        fn signature_state(&self, _oid: &str) -> Result<char, BackendError> {
+            Self::unsupported()
+        }
+
+        fn ref_value(&self, _name: &str) -> Result<Option<String>, BackendError> {
+            Self::unsupported()
+        }
+
+        fn refs(&self, _prefix: &str) -> Result<Vec<RefValue>, BackendError> {
+            Self::unsupported()
+        }
+
+        fn edit_refs(
+            &mut self,
+            _edits: &[RefEdit],
+            _committer: &Signature,
+        ) -> Result<(), BackendError> {
+            Self::unsupported()
+        }
+
+        fn published(
+            &self,
+            _target: &str,
+            _branch: &str,
+        ) -> Result<gitmonger_vcs::Published, BackendError> {
+            Self::unsupported()
+        }
+
+        fn read_blob(&self, _oid: &str) -> Result<Vec<u8>, BackendError> {
+            Self::unsupported()
+        }
+
+        fn read_tree(&self, _tree: &str) -> Result<Vec<(String, TreeEntry)>, BackendError> {
+            Self::unsupported()
+        }
+    }
+
+    fn linear_chain(count: usize) -> (ChainBackend, CommitRecord) {
+        let base = test_commit("base", None);
+        let base_oid = base.oid.clone();
+        let mut commits = HashMap::with_capacity(count.saturating_add(1));
+        commits.insert(base_oid.clone(), base);
+        let mut parent = base_oid;
+        let mut head = None;
+        for index in 0..count {
+            let oid = format!("commit-{index}");
+            let record = test_commit(&oid, Some(&parent));
+            parent = oid;
+            head = Some(record.clone());
+            commits.insert(record.oid.clone(), record);
+        }
+        (
+            ChainBackend { commits },
+            head.expect("linear chain has a head"),
+        )
+    }
+
+    #[test]
+    fn linear_range_enforces_the_combined_output_commit_limit() {
+        let (backend, head) = linear_chain(MAX_OUTPUT_COMMITS);
+        let bounded = linear_range(&backend, "base..head", "base", head, 0)
+            .expect("104,096 output commits are within the bound");
+        assert_eq!(bounded.records.len(), MAX_OUTPUT_COMMITS);
+
+        let (backend, head) = linear_chain(MAX_OUTPUT_COMMITS + 1);
+        let error = linear_range(&backend, "base..head", "base", head, 0)
+            .err()
+            .expect("104,097 output commits must exceed the bound");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains("104096"));
+    }
+
+    #[test]
+    fn commit_record_bounds_include_identity_and_headers() {
+        let mut identity = test_commit("identity", Some("base"));
+        identity.author.name = "x".repeat(MAX_COMMIT_OBJECT_BYTES);
+        let error =
+            validate_commit_record(&identity).expect_err("oversized identity must be rejected");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains("identities"));
+
+        let mut headers = test_commit("headers", Some("base"));
+        headers.extra_headers = vec![("x-header".to_owned(), vec![b'x'; MAX_COMMIT_OBJECT_BYTES])];
+        let error =
+            validate_commit_record(&headers).expect_err("oversized header must be rejected");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains("headers"));
+    }
+
+    #[test]
+    fn tree_evidence_budget_rejects_exhaustion_without_large_materialization() {
+        let mut visits = TreeTraversalBudget {
+            entry_visits: MAX_TREE_ENTRY_VISITS,
+            bytes: 0,
+        };
+        assert_eq!(
+            visits.visit(0).expect_err("entry budget").code(),
+            "repo.resources"
+        );
+
+        let mut bytes = RetainedEvidenceBudget {
+            bytes: MAX_TREE_EVIDENCE_BYTES,
+        };
+        assert_eq!(
+            bytes
+                .retain(1, "tree evidence")
+                .expect_err("evidence budget")
+                .code(),
+            "repo.resources"
+        );
+    }
+
+    #[test]
+    fn tree_change_evidence_rejects_exhaustion_without_large_materialization() {
+        let entry = TreeEntry {
+            oid: "blob".to_owned(),
+            mode: 0o100_644,
+        };
+        let before = BTreeMap::from([("a.txt".to_owned(), entry.clone())]);
+        let after = BTreeMap::from([(
+            "a.txt".to_owned(),
+            TreeEntry {
+                oid: "other".to_owned(),
+                ..entry
+            },
+        )]);
+        let mut budget = TreeTraversalBudget {
+            entry_visits: 0,
+            bytes: MAX_TREE_EVIDENCE_BYTES,
+        };
+        let error = tree_changes(&before, &after, &mut budget, 0)
+            .expect_err("tree change evidence must be bounded");
+        assert_eq!(error.code(), "repo.resources");
+    }
+
+    #[test]
+    fn flatten_tree_rejects_exhausted_budget_before_backend_read() {
+        let (backend, _) = linear_chain(1);
+        let mut budget = TreeTraversalBudget {
+            entry_visits: MAX_TREE_ENTRY_VISITS,
+            bytes: 0,
+        };
+        let error = flatten_tree(&backend, "tree", &mut budget, 0)
+            .expect_err("exhausted traversal must reject before tree read");
+        assert_eq!(error.code(), "repo.resources");
+    }
+
+    #[test]
+    fn flatten_tree_accepts_repeated_subtree_oids_at_distinct_paths() {
+        let repository = GitRepository::new().expect("temporary repository");
+        repository
+            .write_file("left/data.txt", b"same\n")
+            .expect("left file");
+        repository
+            .write_file("right/data.txt", b"same\n")
+            .expect("right file");
+        repository.add_all().expect("stage files");
+        let head = repository
+            .commit_at("repeated subtree", BASE_TIME)
+            .expect("commit");
+        let left_tree = repository
+            .git(&["rev-parse", &format!("{head}:left")])
+            .expect("left tree")
+            .trim()
+            .to_owned();
+        let right_tree = repository
+            .git(&["rev-parse", &format!("{head}:right")])
+            .expect("right tree")
+            .trim()
+            .to_owned();
+        assert_eq!(left_tree, right_tree);
+
+        let backend = Writer::open(repository.path(), Storage::Memory).expect("writer");
+        let record = backend.read_commit(&head).expect("head record");
+        let mut budget = TreeTraversalBudget::default();
+        let entries = flatten_tree(&backend, &record.tree, &mut budget, 0).expect("flatten tree");
+        assert!(entries.contains_key("left/data.txt"));
+        assert!(entries.contains_key("right/data.txt"));
     }
 
     #[test]

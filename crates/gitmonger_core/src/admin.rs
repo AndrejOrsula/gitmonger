@@ -18,6 +18,12 @@ use crate::{Finding, PlanFormat, Severity, check_with_catalog, model};
 
 const BACKUP_PREFIX: &str = "refs/gitmonger/backup/";
 const RUN_PREFIX: &str = "refs/gitmonger/run/";
+const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
+const DESCENDANT_LIMIT: usize = 4096;
+const DESCENDANT_MESSAGE_LIMIT: usize = 1024 * 1024;
+const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
+const PROVENANCE_BLOB_LIMIT: usize = 64 * 1024 * 1024;
+const PROVENANCE_TREE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Error returned by [`undo`] and [`backups`].
 #[derive(Debug, Error)]
@@ -81,7 +87,7 @@ impl From<BackendError> for AdminError {
 /// Counts for an administrative report.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct AdminSummary {
-    /// Number of refs returned by the two administrative prefixes.
+    /// Number of refs returned by the backup, run, and reparent prefixes.
     pub refs: usize,
     /// Number of refs with a canonical branch/slot shape.
     pub recognized: usize,
@@ -126,6 +132,8 @@ pub enum BackupKind {
     Backup,
     /// A ref naming the current result of a replay run.
     Run,
+    /// A receipt proving a reparented replay.
+    Reparent,
 }
 
 /// One recognized backup or run ref.
@@ -185,6 +193,13 @@ pub fn backups(
         Storage::Memory
     };
     let mut backend = Writer::open(repository, storage).map_err(AdminError::from)?;
+    // Persistent pruning shares the operation lock with replay and undo.  A
+    // preview only reads through memory storage and remains unlocked.
+    let _operation_lock = if write {
+        Some(backend.acquire_gate_lock().map_err(AdminError::from)?)
+    } else {
+        None
+    };
     backups_backend(&mut backend, prune, keep, write)
 }
 
@@ -207,6 +222,13 @@ pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
         Storage::Memory
     };
     let mut backend = Writer::open(repository, storage).map_err(AdminError::from)?;
+    // Hold the lock before reading state, inventory, or provenance so an undo
+    // cannot race a persistent apply or prune between its snapshots and CAS.
+    let _operation_lock = if write {
+        Some(backend.acquire_gate_lock().map_err(AdminError::from)?)
+    } else {
+        None
+    };
     undo_backend(&mut backend, write)
 }
 
@@ -420,7 +442,11 @@ fn find_completed<B: VcsBackend>(
         let Some((backup, run)) = pair(members) else {
             continue;
         };
-        match completed(backend, backup, run) {
+        let receipt = members
+            .iter()
+            .copied()
+            .find(|entry| entry.kind == BackupKind::Reparent);
+        match completed(backend, backup, run, receipt) {
             Ok(completed) => return Ok(completed),
             Err(detail) => findings.push(finding(
                 "admin.incomplete_slot",
@@ -535,17 +561,20 @@ fn completed<B: VcsBackend>(
     backend: &B,
     backup: &SlotRef,
     run: &SlotRef,
+    receipt: Option<&SlotRef>,
 ) -> Result<Completed, String> {
-    let source = backend
-        .read_commit(&backup.oid)
+    if let Some(receipt) = receipt {
+        return completed_reparent(backend, backup, run, receipt);
+    }
+    let source_tree = backend
+        .tree_of(&backup.oid)
         .map_err(|error| error.to_string())?;
-    let result = backend
-        .read_commit(&run.oid)
+    let result_tree = backend
+        .tree_of(&run.oid)
         .map_err(|error| error.to_string())?;
-    if source.tree != result.tree {
+    if source_tree != result_tree {
         return Err(format!(
-            "backup tree {} differs from run tree {}",
-            source.tree, result.tree
+            "backup tree {source_tree} differs from run tree {result_tree}"
         ));
     }
     let plan_name = format!("refs/gitmonger/plans/{}", backup.oid);
@@ -553,21 +582,17 @@ fn completed<B: VcsBackend>(
         .ref_value(&plan_name)
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("published provenance `{plan_name}` is missing"))?;
-    let plan_commit = backend
-        .read_commit(&plan_oid)
-        .map_err(|error| error.to_string())?;
-    if !reaches(
-        &backend_read_commit(backend, &plan_oid)?,
-        &backup.oid,
-        backend,
-    )? {
+    if !reaches(backend, &plan_oid, &backup.oid)? {
         return Err(format!(
             "provenance `{plan_name}` is not parented on backup {}",
             backup.oid
         ));
     }
+    let plan_tree = backend
+        .tree_of(&plan_oid)
+        .map_err(|error| error.to_string())?;
     let tree = backend
-        .read_tree(&plan_commit.tree)
+        .read_tree_bounded(&plan_tree, PROVENANCE_TREE_LIMIT)
         .map_err(|error| error.to_string())?;
     let Some((_, plan_entry)) = tree.iter().find(|(path, _)| path == "plan.toml") else {
         return Err("provenance tree has no plan.toml entry".to_owned());
@@ -576,31 +601,22 @@ fn completed<B: VcsBackend>(
         return Err("provenance tree has unexpected entries".to_owned());
     }
     let plan_text = backend
-        .read_blob(&plan_entry.oid)
+        .read_blob_bounded(&plan_entry.oid, PROVENANCE_BLOB_LIMIT)
         .map_err(|error| error.to_string())?;
     let plan_text = std::str::from_utf8(&plan_text)
         .map_err(|error| format!("plan provenance is not UTF-8: {error}"))?;
     let plan = model::parse(plan_text, PlanFormat::Toml)
         .map_err(|error| format!("plan provenance is invalid: {error}"))?;
-    if plan.meta.target != backup.oid {
-        return Err(format!(
-            "plan target {} does not name backup {}",
-            plan.meta.target, backup.oid
-        ));
-    }
-    let base = source
-        .parents
-        .first()
-        .ok_or_else(|| "backup target has no parent".to_owned())?;
-    if plan.meta.base != *base {
-        return Err(format!(
-            "plan base {} does not name target parent {}",
-            plan.meta.base, base
-        ));
-    }
     let snapshot = backend
         .inspect(&plan.meta.target, &plan.meta.base)
         .map_err(|error| error.to_string())?;
+    if snapshot.target != backup.oid {
+        return Err(format!(
+            "plan target {} does not resolve to backup {}",
+            plan.meta.target, backup.oid
+        ));
+    }
+    let base = snapshot.base.clone();
     // The source target is intentionally no longer the current branch head:
     // a completed run points HEAD at its final commit.  The branch/dirty
     // guards happen in `undo_backend`; here the snapshot is used only for
@@ -613,19 +629,290 @@ fn completed<B: VcsBackend>(
     if !checked.ok() {
         return Err("published plan no longer passes coverage checks".to_owned());
     }
-    if snapshot.target_tree != source.tree {
+    if snapshot.target_tree != source_tree {
         return Err("published plan target tree differs from backup".to_owned());
     }
-    verify_run_chain(backend, &result, &plan, &base.clone(), &catalog)?;
+    verify_run_chain(backend, &run.oid, &plan, &base, &catalog)?;
     Ok(Completed {
         backup: backup.clone(),
         run: run.clone(),
     })
 }
 
+fn completed_reparent<B: VcsBackend>(
+    backend: &B,
+    backup: &SlotRef,
+    run: &SlotRef,
+    receipt: &SlotRef,
+) -> Result<Completed, String> {
+    if receipt.kind != BackupKind::Reparent
+        || receipt.oid.is_empty()
+        || receipt.name != format!("{REPARENT_PREFIX}{}/{}", receipt.branch, receipt.slot)
+    {
+        return Err("reparent receipt ref has an invalid identity".to_owned());
+    }
+    let receipt_commit = backend
+        .read_commit(&receipt.oid)
+        .map_err(|error| error.to_string())?;
+    checked_record_bytes(&receipt_commit)?;
+    if receipt_commit.parents != vec![backup.oid.clone()] {
+        return Err(format!(
+            "reparent receipt {} must have backup {} as its only parent",
+            receipt.name, backup.oid
+        ));
+    }
+    let receipt_tree = receipt_commit.tree.clone();
+    drop(receipt_commit);
+    let plan = read_plan_from_tree(backend, &receipt_tree)?;
+    let source_tree = backend
+        .tree_of(&backup.oid)
+        .map_err(|error| error.to_string())?;
+    let result_tree = backend
+        .tree_of(&run.oid)
+        .map_err(|error| error.to_string())?;
+    let snapshot = backend
+        .inspect(&plan.meta.target, &plan.meta.base)
+        .map_err(|error| error.to_string())?;
+    let mut coverage_snapshot = snapshot.clone();
+    coverage_snapshot.head = Some(coverage_snapshot.target.clone());
+    coverage_snapshot.descendants = None;
+    let catalog =
+        crate::hunks::Catalog::read(backend, &snapshot).map_err(|error| error.to_string())?;
+    let checked = check_with_catalog(&plan, &coverage_snapshot, &catalog);
+    if !checked.ok() {
+        return Err("captured reparent plan no longer passes split-prefix checks".to_owned());
+    }
+    let source_suffix = source_suffix(backend, &snapshot.target, &backup.oid)?;
+    if source_suffix.is_empty() {
+        return Err("reparent receipt source suffix is empty".to_owned());
+    }
+    let expected_count = plan
+        .units
+        .len()
+        .checked_add(source_suffix.len())
+        .ok_or_else(|| "reparent run commit count overflow".to_owned())?;
+    let records = run_records(backend, &run.oid, &snapshot.base, expected_count)?;
+    if records.len() != expected_count {
+        return Err(format!(
+            "reparent run has {} commits but expected {expected_count}",
+            records.len()
+        ));
+    }
+    let split_oid = records
+        .get(
+            plan.units
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| "captured reparent plan contains no split units".to_owned())?,
+        )
+        .ok_or_else(|| "reparent run has no split prefix".to_owned())?;
+    let split_oid = split_oid.clone();
+    let split_record = backend
+        .read_commit(&split_oid)
+        .map_err(|error| error.to_string())?;
+    checked_record_bytes(&split_record)?;
+    if split_record.tree != snapshot.target_tree {
+        return Err(format!(
+            "split prefix tree {} differs from captured target tree {}",
+            split_record.tree, snapshot.target_tree
+        ));
+    }
+    drop(split_record);
+    verify_run_chain(backend, &split_oid, &plan, &snapshot.base, &catalog)?;
+    let rewritten = records
+        .get(plan.units.len()..)
+        .ok_or_else(|| "reparent run has no rewritten suffix".to_owned())?;
+    verify_rewritten_suffix(backend, &source_suffix, rewritten, &split_oid)?;
+    if result_tree != source_tree {
+        return Err(format!(
+            "rewritten final tree {result_tree} differs from original HEAD tree {source_tree}"
+        ));
+    }
+    Ok(Completed {
+        backup: backup.clone(),
+        run: run.clone(),
+    })
+}
+
+fn read_plan_from_tree<B: VcsBackend>(backend: &B, tree_oid: &str) -> Result<crate::Plan, String> {
+    let tree = backend
+        .read_tree_bounded(tree_oid, PROVENANCE_TREE_LIMIT)
+        .map_err(|error| error.to_string())?;
+    if tree.len() != 1 {
+        return Err("provenance tree must contain exactly one entry".to_owned());
+    }
+    let Some((path, entry)) = tree.first() else {
+        return Err("provenance tree has no plan.toml entry".to_owned());
+    };
+    if path != "plan.toml" || entry.mode != 0o100_644 {
+        return Err("provenance tree must contain exactly one regular plan.toml".to_owned());
+    }
+    let text = backend
+        .read_blob_bounded(&entry.oid, PROVENANCE_BLOB_LIMIT)
+        .map_err(|error| error.to_string())?;
+    let text = std::str::from_utf8(&text)
+        .map_err(|error| format!("plan provenance is not UTF-8: {error}"))?;
+    model::parse(text, PlanFormat::Toml)
+        .map_err(|error| format!("plan provenance is invalid: {error}"))
+}
+
+fn checked_record_bytes(record: &CommitRecord) -> Result<usize, String> {
+    crate::resource::record_bytes(record)
+}
+
+fn source_suffix<B: VcsBackend>(
+    backend: &B,
+    target: &str,
+    head: &str,
+) -> Result<Vec<String>, String> {
+    let mut current = backend
+        .read_commit(head)
+        .map_err(|error| error.to_string())?;
+    let mut reverse = Vec::new();
+    reverse
+        .try_reserve(DESCENDANT_LIMIT)
+        .map_err(|error| format!("source descendant suffix allocation failed: {error}"))?;
+    let mut total_message_bytes = 0usize;
+    let mut seen = BTreeSet::new();
+    while current.oid != target {
+        checked_record_bytes(&current)?;
+        if reverse.len() >= DESCENDANT_LIMIT {
+            return Err("source descendant suffix exceeds safety bound".to_owned());
+        }
+        if !seen.insert(current.oid.clone()) {
+            return Err("source descendant suffix repeats a commit".to_owned());
+        }
+        if current.parents.len() != 1 {
+            return Err(format!(
+                "source descendant {} is not single-parent",
+                current.oid
+            ));
+        }
+        if current.message.len() > DESCENDANT_MESSAGE_LIMIT {
+            return Err(format!(
+                "source descendant {} message exceeds {DESCENDANT_MESSAGE_LIMIT} bytes",
+                current.oid
+            ));
+        }
+        total_message_bytes = total_message_bytes
+            .checked_add(current.message.len())
+            .ok_or_else(|| "source descendant message size overflow".to_owned())?;
+        if total_message_bytes > DESCENDANT_MESSAGE_TOTAL_LIMIT {
+            return Err(format!(
+                "source descendant messages exceed {DESCENDANT_MESSAGE_TOTAL_LIMIT} bytes"
+            ));
+        }
+        let parent = current
+            .parents
+            .first()
+            .ok_or_else(|| "source descendant parent disappeared".to_owned())?
+            .clone();
+        reverse.push(current.oid.clone());
+        drop(current);
+        current = backend
+            .read_commit(&parent)
+            .map_err(|error| error.to_string())?;
+    }
+    reverse.reverse();
+    Ok(reverse)
+}
+
+fn run_records<B: VcsBackend>(
+    backend: &B,
+    head: &str,
+    base: &str,
+    expected_count: usize,
+) -> Result<Vec<String>, String> {
+    let mut current = backend
+        .read_commit(head)
+        .map_err(|error| error.to_string())?;
+    let mut reverse = Vec::new();
+    reverse
+        .try_reserve_exact(expected_count)
+        .map_err(|error| format!("reparent run allocation failed: {error}"))?;
+    loop {
+        checked_record_bytes(&current)?;
+        if current.oid == base {
+            break;
+        }
+        if reverse.len() >= expected_count {
+            return Err("reparent run exceeds safety bound".to_owned());
+        }
+        if current.parents.len() != 1 {
+            return Err("reparent run contains a merge or root commit".to_owned());
+        }
+        let parent = current
+            .parents
+            .first()
+            .ok_or_else(|| "reparent run parent disappeared".to_owned())?
+            .clone();
+        reverse.push(current.oid.clone());
+        drop(current);
+        current = backend
+            .read_commit(&parent)
+            .map_err(|error| error.to_string())?;
+    }
+    reverse.reverse();
+    Ok(reverse)
+}
+
+fn verify_rewritten_suffix<B: VcsBackend>(
+    backend: &B,
+    source: &[String],
+    rewritten: &[String],
+    split: &str,
+) -> Result<(), String> {
+    if source.len() != rewritten.len() {
+        return Err("rewritten suffix length differs from source suffix".to_owned());
+    }
+    let mut parent = split.to_owned();
+    for (source_oid, rewritten_oid) in source.iter().zip(rewritten) {
+        let source = backend
+            .read_commit(source_oid)
+            .map_err(|error| error.to_string())?;
+        let source_bytes = checked_record_bytes(&source)?;
+        let rewritten = backend
+            .read_commit(rewritten_oid)
+            .map_err(|error| error.to_string())?;
+        let rewritten_bytes = checked_record_bytes(&rewritten)?;
+        crate::resource::ensure_retained(source_bytes, rewritten_bytes)?;
+        if rewritten.parents != vec![parent.clone()] {
+            return Err(format!(
+                "rewritten descendant {} has an unexpected parent",
+                rewritten.oid
+            ));
+        }
+        if rewritten.tree != source.tree
+            || rewritten.message != source.message
+            || rewritten.author != source.author
+            || rewritten.committer != source.committer
+            || !same_non_signature_headers(&rewritten.extra_headers, &source.extra_headers)
+        {
+            return Err(format!(
+                "rewritten descendant {} does not preserve source metadata {}",
+                rewritten.oid, source.oid
+            ));
+        }
+        parent.clone_from(&rewritten.oid);
+        drop(rewritten);
+        drop(source);
+    }
+    Ok(())
+}
+
+fn same_non_signature_headers(left: &[(String, Vec<u8>)], right: &[(String, Vec<u8>)]) -> bool {
+    let left = left.iter().filter(|(name, _)| {
+        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
+    });
+    let right = right.iter().filter(|(name, _)| {
+        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
+    });
+    left.eq(right)
+}
+
 fn verify_run_chain<B: VcsBackend>(
     backend: &B,
-    result: &CommitRecord,
+    result: &str,
     plan: &crate::Plan,
     base: &str,
     catalog: &crate::hunks::Catalog,
@@ -633,10 +920,17 @@ fn verify_run_chain<B: VcsBackend>(
     if plan.units.is_empty() {
         return Err("published plan contains no units".to_owned());
     }
-    let mut current = result.clone();
-    let mut records = Vec::new();
+    let mut current_oid = result.to_owned();
+    let mut reverse = Vec::new();
+    reverse
+        .try_reserve_exact(plan.units.len())
+        .map_err(|error| format!("run chain allocation failed: {error}"))?;
     let mut count = 0usize;
     loop {
+        let current = backend
+            .read_commit(&current_oid)
+            .map_err(|error| error.to_string())?;
+        checked_record_bytes(&current)?;
         if current.parents.len() != 1 {
             return Err("run contains a merge or root commit".to_owned());
         }
@@ -644,17 +938,18 @@ fn verify_run_chain<B: VcsBackend>(
         if count > plan.units.len() {
             return Err("run has more commits than published plan units".to_owned());
         }
-        records.push(current.clone());
+        let oid = current.oid.clone();
         let parent = current
             .parents
             .first()
             .ok_or_else(|| "run parent disappeared".to_owned())?;
+        let parent = parent.clone();
+        reverse.push(oid);
         if parent == base {
             break;
         }
-        current = backend
-            .read_commit(parent)
-            .map_err(|error| error.to_string())?;
+        drop(current);
+        current_oid = parent;
     }
     if count != plan.units.len() {
         return Err(format!(
@@ -662,10 +957,14 @@ fn verify_run_chain<B: VcsBackend>(
             plan.units.len()
         ));
     }
-    records.reverse();
+    reverse.reverse();
     let mut parent = base.to_owned();
     let mut selected = BTreeMap::new();
-    for (unit, record) in plan.units.iter().zip(records.iter()) {
+    for (unit, record_oid) in plan.units.iter().zip(reverse) {
+        let record = backend
+            .read_commit(&record_oid)
+            .map_err(|error| error.to_string())?;
+        checked_record_bytes(&record)?;
         let snapshot = backend
             .inspect(&record.oid, &parent)
             .map_err(|error| error.to_string())?;
@@ -694,7 +993,7 @@ fn verify_run_chain<B: VcsBackend>(
             )
         })?;
         for edit in &edits {
-            verify_hunk_edit(backend, record, edit, &snapshot.changes)?;
+            verify_hunk_edit(backend, &record, edit, &snapshot.changes)?;
         }
         if record.message != commit_message(unit) {
             return Err(format!(
@@ -748,7 +1047,7 @@ fn verify_hunk_edit<B: VcsBackend>(
                 ));
             }
             let actual_bytes = backend
-                .read_blob(&after.oid)
+                .read_blob_bounded(&after.oid, expected.len())
                 .map_err(|error| error.to_string())?;
             if actual_bytes != *expected {
                 return Err(format!(
@@ -773,22 +1072,32 @@ fn commit_message(unit: &crate::Unit) -> String {
     message
 }
 
-fn backend_read_commit<B: VcsBackend>(backend: &B, oid: &str) -> Result<CommitRecord, String> {
-    backend.read_commit(oid).map_err(|error| error.to_string())
-}
-
-fn reaches<B: VcsBackend>(start: &CommitRecord, target: &str, backend: &B) -> Result<bool, String> {
-    let mut current = start.clone();
+fn reaches<B: VcsBackend>(backend: &B, start: &str, target: &str) -> Result<bool, String> {
+    let mut current_oid = start.to_owned();
     for _ in 0..4096 {
-        if current.parents.iter().any(|parent| parent == target) {
+        let current = backend
+            .read_commit(&current_oid)
+            .map_err(|error| error.to_string())?;
+        checked_record_bytes(&current)?;
+        if current.parents.len() != 1 {
+            return Err(format!(
+                "provenance commit {} is not single-parent",
+                current.oid
+            ));
+        }
+        if current
+            .parents
+            .first()
+            .is_some_and(|parent| parent == target)
+        {
             return Ok(true);
         }
         let Some(parent) = current.parents.first() else {
             return Ok(false);
         };
-        current = backend
-            .read_commit(parent)
-            .map_err(|error| error.to_string())?;
+        let parent = parent.clone();
+        drop(current);
+        current_oid = parent;
     }
     Err("provenance parent chain exceeds safety bound".to_owned())
 }
@@ -797,6 +1106,7 @@ fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminError> {
     let mut refs = Vec::new();
     refs.extend(backend.refs(BACKUP_PREFIX).map_err(AdminError::from)?);
     refs.extend(backend.refs(RUN_PREFIX).map_err(AdminError::from)?);
+    refs.extend(backend.refs(REPARENT_PREFIX).map_err(AdminError::from)?);
     refs.sort_by(|left, right| left.name.cmp(&right.name));
 
     let mut entries = Vec::new();
@@ -807,6 +1117,8 @@ fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminError> {
             (BACKUP_PREFIX, BackupKind::Backup)
         } else if reference.name.starts_with(RUN_PREFIX) {
             (RUN_PREFIX, BackupKind::Run)
+        } else if reference.name.starts_with(REPARENT_PREFIX) {
+            (REPARENT_PREFIX, BackupKind::Reparent)
         } else {
             continue;
         };
@@ -962,7 +1274,8 @@ fn select_prune(
             // A backup-only orphan is retained for diagnosis.  A run-only
             // object is a failed build result and can be pruned once its
             // object is proven readable; malformed refs never reach here.
-            let safe = (paired || entry.kind == BackupKind::Run) && valid.contains(&entry.name);
+            let safe = (paired || matches!(entry.kind, BackupKind::Run | BackupKind::Reparent))
+                && valid.contains(&entry.name);
             if safe {
                 selected.push(entry.name.clone());
             }
@@ -1046,6 +1359,7 @@ fn kind_name(kind: BackupKind) -> &'static str {
     match kind {
         BackupKind::Backup => "backup",
         BackupKind::Run => "run",
+        BackupKind::Reparent => "reparent",
     }
 }
 
@@ -1066,12 +1380,14 @@ fn with_findings(mut error: AdminError, findings: &[Finding]) -> AdminError {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
     use std::error::Error as StdError;
 
     use gitmonger_fixtures::blob_fixture;
     use gitmonger_vcs::{
-        BackendError, CommitRecord, CommitSpec, Published, RefEdit, RefValue, RepoState, Signature,
-        Snapshot, Storage, TreeEntry, VcsBackend, Writer,
+        BackendError, CommitRecord, CommitSpec, HunkEdit, Published, RefEdit, RefValue, RepoState,
+        SignMode, Signature, Snapshot, Storage, TreeEntry, VcsBackend, Writer,
     };
 
     use super::{BackupKind, parse_slot_ref};
@@ -1082,6 +1398,10 @@ mod tests {
     struct PruneBackend {
         writer: Writer,
         edits: usize,
+        reject_unbounded: bool,
+        reject_bounded: bool,
+        bounded_limit: Cell<usize>,
+        record_overrides: BTreeMap<String, CommitRecord>,
     }
 
     impl VcsBackend for PruneBackend {
@@ -1094,6 +1414,9 @@ mod tests {
         }
 
         fn read_commit(&self, revision: &str) -> BackendResult<CommitRecord> {
+            if let Some(record) = self.record_overrides.get(revision) {
+                return Ok(record.clone());
+            }
             self.writer.read_commit(revision)
         }
 
@@ -1159,11 +1482,48 @@ mod tests {
         }
 
         fn read_blob(&self, oid: &str) -> BackendResult<Vec<u8>> {
+            if self.reject_unbounded {
+                return Err(BackendError::new(
+                    "repo.resources",
+                    "unbounded blob read rejected by test backend",
+                ));
+            }
             self.writer.read_blob(oid)
         }
 
+        fn read_blob_bounded(&self, oid: &str, limit: usize) -> BackendResult<Vec<u8>> {
+            self.bounded_limit.set(limit);
+            if self.reject_bounded {
+                return Err(BackendError::new(
+                    "repo.resources",
+                    "bounded provenance read rejected by test backend",
+                ));
+            }
+            self.writer.read_blob_bounded(oid, limit)
+        }
+
         fn read_tree(&self, tree: &str) -> BackendResult<Vec<(String, TreeEntry)>> {
+            if self.reject_unbounded {
+                return Err(BackendError::new(
+                    "repo.resources",
+                    "unbounded tree read rejected by test backend",
+                ));
+            }
             self.writer.read_tree(tree)
+        }
+
+        fn read_tree_bounded(
+            &self,
+            tree: &str,
+            limit: usize,
+        ) -> BackendResult<Vec<(String, TreeEntry)>> {
+            if limit != 16 * 1024 * 1024 {
+                return Err(BackendError::new(
+                    "repo.resources",
+                    "unexpected provenance tree limit",
+                ));
+            }
+            self.writer.read_tree_bounded(tree, limit)
         }
     }
 
@@ -1267,7 +1627,14 @@ mod tests {
         )?;
 
         let writer = Writer::open(repository.path(), Storage::Persistent)?;
-        let mut backend = PruneBackend { writer, edits: 0 };
+        let mut backend = PruneBackend {
+            writer,
+            edits: 0,
+            reject_unbounded: false,
+            reject_bounded: false,
+            bounded_limit: Cell::new(0),
+            record_overrides: BTreeMap::new(),
+        };
         let Err(error) = super::backups_backend(&mut backend, true, 0, true) else {
             return Err("injected prune failure unexpectedly succeeded".into());
         };
@@ -1293,6 +1660,105 @@ mod tests {
             + backend.writer.refs(super::RUN_PREFIX)?.len();
         if remaining != 1 {
             return Err("partial prune did not preserve the unprocessed ref".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completed_run_uses_bounded_provenance_reads() -> Result {
+        let fixture = blob_fixture()?;
+        let repository = fixture.fixture().repository();
+        let mut plan = model::parse(fixture.reference_plan(), PlanFormat::Toml)?;
+        plan.policy.sign = Some(false);
+        let applied = apply(
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+        )?;
+        let backup_name = applied.backup_ref.clone().ok_or("missing backup ref")?;
+        let run_name = applied.run_ref.clone().ok_or("missing run ref")?;
+        let writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let backup_oid = writer
+            .ref_value(&backup_name)?
+            .ok_or("missing backup object")?;
+        let run_oid = writer.ref_value(&run_name)?.ok_or("missing run object")?;
+        let backup = super::parse_slot_ref(
+            &backup_name,
+            backup_oid,
+            super::BACKUP_PREFIX,
+            BackupKind::Backup,
+        )
+        .map_err(std::io::Error::other)?;
+        let run = super::parse_slot_ref(&run_name, run_oid, super::RUN_PREFIX, BackupKind::Run)
+            .map_err(std::io::Error::other)?;
+        let provenance_oid = writer
+            .ref_value(&format!("refs/gitmonger/plans/{}", applied.source))?
+            .ok_or("missing plan ref")?;
+        let provenance_tree = writer.tree_of(&provenance_oid)?;
+        let backend = PruneBackend {
+            writer,
+            edits: 0,
+            reject_unbounded: true,
+            reject_bounded: true,
+            bounded_limit: Cell::new(0),
+            record_overrides: BTreeMap::new(),
+        };
+        let Err(error) = super::completed(&backend, &backup, &run, None) else {
+            return Err("oversized provenance read unexpectedly succeeded".into());
+        };
+        if !error.contains("bounded provenance read rejected") {
+            return Err("bounded provenance error detail was lost".into());
+        }
+        if backend.bounded_limit.get() != super::PROVENANCE_BLOB_LIMIT {
+            return Err("bounded provenance limit was not propagated".into());
+        }
+        let Err(error) = super::read_plan_from_tree(&backend, &provenance_tree) else {
+            return Err("oversized reparent provenance unexpectedly succeeded".into());
+        };
+        if !error.contains("bounded provenance read rejected") {
+            return Err("reparent provenance bypassed the bounded tree/blob seam".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hunk_validation_uses_bounded_blob_reads() -> Result<()> {
+        let repository = gitmonger_fixtures::GitRepository::new()?;
+        repository.write_file("src/lib.rs", b"old\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.write_file("src/lib.rs", b"new\n")?;
+        repository.add_all()?;
+        let target = repository.commit_at("target", 1_700_000_001)?;
+
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let snapshot = writer.inspect(&target, &base)?;
+        let change = snapshot
+            .changes
+            .iter()
+            .find(|change| change.path == "src/lib.rs")
+            .ok_or("missing hunk path")?;
+        let after = change.after.clone().ok_or("hunk path was deleted")?;
+        let record = writer.read_commit(&target)?;
+        let edit = HunkEdit {
+            path: "src/lib.rs".to_owned(),
+            mode: after.mode,
+            bytes: Some(b"new\n".to_vec()),
+        };
+        let backend = PruneBackend {
+            writer,
+            edits: 0,
+            reject_unbounded: true,
+            reject_bounded: false,
+            bounded_limit: Cell::new(0),
+            record_overrides: BTreeMap::new(),
+        };
+        super::verify_hunk_edit(&backend, &record, &edit, &snapshot.changes)?;
+        if backend.bounded_limit.get() != b"new\n".len() {
+            return Err("bounded hunk read limit was not propagated".into());
         }
         Ok(())
     }
@@ -1475,6 +1941,84 @@ mod tests {
         }
         if repository.head_oid()? != applied.source {
             return Err("stale undo changed the moved branch".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn run_records_accepts_expected_count_above_descendant_limit() {
+        let fixture = blob_fixture().expect("fixture");
+        let repository = fixture.fixture().repository();
+        let mut backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
+        let source = backend.read_commit("HEAD").expect("source");
+        let mut head = source.oid.clone();
+        for index in 0..=4096 {
+            head = backend
+                .commit(&CommitSpec {
+                    tree: source.tree.clone(),
+                    parents: vec![head],
+                    author: source.author.clone(),
+                    committer: source.committer.clone(),
+                    message: format!("run {index}\n"),
+                    extra_headers: Vec::new(),
+                    sign: SignMode::Off,
+                })
+                .expect("commit");
+        }
+
+        let records =
+            super::run_records(&backend, &head, &source.oid, 4097).expect("4097-commit run");
+        assert_eq!(records.len(), 4097);
+        assert!(super::run_records(&backend, &head, &source.oid, 4096).is_err());
+    }
+
+    #[test]
+    fn streamed_record_walks_reject_oversized_metadata_before_retaining_records() -> Result {
+        let fixture = blob_fixture()?;
+        let repository = fixture.fixture().repository();
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let source = writer.read_commit("HEAD")?;
+        let target = source
+            .parents
+            .first()
+            .ok_or("fixture HEAD has no parent")?
+            .clone();
+        let normal = PruneBackend {
+            writer: Writer::open(repository.path(), Storage::Memory)?,
+            edits: 0,
+            reject_unbounded: false,
+            reject_bounded: false,
+            bounded_limit: Cell::new(0),
+            record_overrides: BTreeMap::new(),
+        };
+        let source_oids: Vec<String> = super::source_suffix(&normal, &target, &source.oid)?;
+        if source_oids != vec![source.oid.clone()] {
+            return Err("source suffix did not retain only commit identifiers".into());
+        }
+
+        let mut oversized = source.clone();
+        oversized.extra_headers = vec![("x-review".to_owned(), vec![b'x'; 16 * 1024 * 1024])];
+        let mut record_overrides = BTreeMap::new();
+        record_overrides.insert(source.oid.clone(), oversized);
+        let backend = PruneBackend {
+            writer,
+            edits: 0,
+            reject_unbounded: false,
+            reject_bounded: false,
+            bounded_limit: Cell::new(0),
+            record_overrides,
+        };
+        let Err(source_error) = super::source_suffix(&backend, &target, &source.oid) else {
+            return Err("source suffix accepted oversized metadata".into());
+        };
+        if !source_error.contains("16777216") {
+            return Err("source suffix lost the shared record limit".into());
+        }
+        let Err(run_error) = super::run_records(&backend, &source.oid, &target, 1) else {
+            return Err("run records accepted oversized metadata".into());
+        };
+        if !run_error.contains("16777216") {
+            return Err("run records lost the shared record limit".into());
         }
         Ok(())
     }

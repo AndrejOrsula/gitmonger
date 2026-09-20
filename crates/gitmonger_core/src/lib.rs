@@ -9,13 +9,18 @@ pub mod gate;
 pub mod hunks;
 pub mod metadata;
 pub mod model;
+pub mod order;
+pub mod range;
+mod resource;
 pub mod signature;
 pub mod verify;
 
 pub use admin::{
     AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, UndoReport, backups, undo,
 };
-pub use apply::{AppliedCommit, ApplyError, ApplyOptions, ApplyReport, ApplyTrailer, apply};
+pub use apply::{
+    AppliedCommit, AppliedDescendant, ApplyError, ApplyOptions, ApplyReport, ApplyTrailer, apply,
+};
 pub use explain::{ExplainError, ExplainPath, ExplainReport, ExplainUnit, explain};
 pub use gate::session::{GateReport, GateRun};
 pub use gate::{CacheMode, GateOptions, GateStage};

@@ -66,15 +66,21 @@ pub enum GateStage {
         /// Position of the output commit in its plan or audited range.
         unit: usize,
     },
+    /// One-based rewritten descendant after the split prefix.
+    Descendant {
+        /// Position of the rewritten descendant in the source suffix.
+        descendant: usize,
+    },
 }
 
 impl GateStage {
-    /// Return the one-based unit position when this is not a baseline.
+    /// Return the one-based plan-unit position; baselines and descendants have
+    /// no plan-unit index.
     #[must_use]
     pub const fn unit(&self) -> Option<usize> {
         match self {
             Self::Unit { unit } => Some(*unit),
-            Self::Base | Self::Target => None,
+            Self::Base | Self::Target | Self::Descendant { .. } => None,
         }
     }
 
@@ -85,6 +91,7 @@ impl GateStage {
             Self::Base => "gate.base_failed",
             Self::Target => "gate.target_failed",
             Self::Unit { .. } => "gate.failed",
+            Self::Descendant { .. } => "gate.descendant_failed",
         }
     }
 }

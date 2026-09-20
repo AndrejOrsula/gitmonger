@@ -179,6 +179,7 @@ impl<B: VcsBackend> Coordinator<'_, B> {
     }
 
     fn run_commit(&mut self, commit: &GateCommit, cache_actor: Option<&Signature>) -> bool {
+        let findings_start = self.report.findings.len();
         if let Err(error) = check_branch(self.backend, &self.original) {
             push_backend_finding(&mut self.report, &error);
             return false;
@@ -216,7 +217,11 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             stopped = true;
         }
 
-        let unit_failed = report_has_stage_error(&self.report.findings, &commit.stage);
+        let unit_failed = self
+            .report
+            .findings
+            .get(findings_start..)
+            .is_some_and(|findings| report_has_stage_error(findings, &commit.stage));
         if self.report.resource_failure {
             stopped = true;
         }
@@ -244,7 +249,7 @@ impl<B: VcsBackend> Coordinator<'_, B> {
                     severity: Severity::Warn,
                     path: None,
                     unit: commit.stage.unit(),
-                    message: "consider moving dependencies earlier or merging this unit with a later unit, then rerun the gate".into(),
+                    message: repair_hint(&commit.stage).into(),
                 },
             );
             if !self.options.keep_going {
@@ -306,6 +311,17 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             *stopped = true;
         } else {
             self.pending_cache.push((commit.tree.clone(), entry));
+        }
+    }
+}
+
+fn repair_hint(stage: &GateStage) -> &'static str {
+    match stage {
+        GateStage::Descendant { .. } => {
+            "inspect the preserved descendant commit and rerun the gate"
+        }
+        GateStage::Base | GateStage::Target | GateStage::Unit { .. } => {
+            "consider moving dependencies earlier or merging this unit with a later unit, then rerun the gate"
         }
     }
 }
@@ -634,6 +650,15 @@ fn push_failure_finding(
     stage: &GateStage,
     result: &process::ProcessResult,
 ) {
+    let message = match stage {
+        GateStage::Descendant { descendant } => format!(
+            "descendant {descendant} gate exited with {}",
+            display_status(&result.status)
+        ),
+        GateStage::Base | GateStage::Target | GateStage::Unit { .. } => {
+            format!("gate exited with {}", display_status(&result.status))
+        }
+    };
     push_finding(
         report,
         Finding {
@@ -641,12 +666,16 @@ fn push_failure_finding(
             severity: Severity::Error,
             path: None,
             unit: stage.unit(),
-            message: format!("gate exited with {}", display_status(&result.status)),
+            message,
         },
     );
 }
 
 fn push_process_error(report: &mut GateReport, stage: &GateStage, error: &process::ProcessError) {
+    let message = match stage {
+        GateStage::Descendant { descendant } => format!("descendant {descendant}: {error}"),
+        GateStage::Base | GateStage::Target | GateStage::Unit { .. } => error.to_string(),
+    };
     push_finding(
         report,
         Finding {
@@ -654,7 +683,7 @@ fn push_process_error(report: &mut GateReport, stage: &GateStage, error: &proces
             severity: Severity::Error,
             path: None,
             unit: stage.unit(),
-            message: error.to_string(),
+            message,
         },
     );
 }
@@ -757,6 +786,7 @@ impl StageName for GateCommit {
             GateStage::Base => "base",
             GateStage::Target => "target",
             GateStage::Unit { .. } => "unit",
+            GateStage::Descendant { .. } => "descendant",
         }
     }
 }

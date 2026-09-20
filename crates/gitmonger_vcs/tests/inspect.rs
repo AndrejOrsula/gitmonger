@@ -241,7 +241,7 @@ fn inspect_errors_are_stable_and_explicit() -> Result<(), Box<dyn StdError>> {
     assert_eq!(invalid.code(), "repo.invalid_revision");
 
     let range = backend.inspect("HEAD..HEAD", "auto").expect_err("range");
-    assert_eq!(range.code(), "repo.range_unsupported");
+    assert_eq!(range.code(), "repo.invalid_range");
 
     let no_repository = GitBackend::open(repository.path().join("missing"))
         .err()

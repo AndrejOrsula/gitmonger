@@ -7,6 +7,14 @@ use gix::bstr::BString;
 use thiserror::Error as ThisError;
 
 const SUBJECT_LIMIT: usize = 100;
+const OBJECT_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
+const SUBJECT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
+const TAG_DEPTH_LIMIT: usize = 64;
+const RANGE_COMMIT_LIMIT: usize = 10_000;
+const RANGE_MESSAGE_LIMIT: usize = 1024 * 1024;
+const RANGE_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
+const RANGE_IDENTITY_LIMIT: usize = 1024 * 1024;
+const DESCENDANT_LIMIT: usize = 4096;
 
 type TreeChanges = (Vec<ChangedEntry>, Vec<(String, String)>);
 
@@ -26,6 +34,11 @@ pub struct Snapshot {
     pub target: String,
     /// The resolved base commit object id.
     pub base: String,
+    /// Source commits when the target was supplied as a range.
+    pub range: Option<RangeInput>,
+    /// Validated single-parent source suffix from target to current HEAD,
+    /// oldest first. Absent for a tip target or an unsupported suffix.
+    pub descendants: Option<Vec<String>>,
     /// The target commit's tree object id.
     pub target_tree: String,
     /// The base commit's tree object id.
@@ -42,6 +55,37 @@ pub struct Snapshot {
     pub renames: Vec<(String, String)>,
     /// The newest first-parent commit subjects, bounded to 100 entries.
     pub subjects: Vec<String>,
+}
+
+impl Snapshot {
+    /// Return the canonical plan target, retaining range input when present.
+    #[must_use]
+    pub fn plan_target(&self) -> String {
+        self.range.as_ref().map_or_else(
+            || self.target.clone(),
+            |_| format!("{}..{}", self.base, self.target),
+        )
+    }
+}
+
+/// Bounded source history for a range target.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RangeInput {
+    /// Commits after the base, ordered from oldest to newest.
+    pub commits: Vec<RangeSource>,
+    /// The base commit's author identity.
+    pub base_author: crate::Signature,
+}
+
+/// Authorship and message data from one source range commit.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct RangeSource {
+    /// Full source commit object id.
+    pub oid: String,
+    /// Source commit author identity, including its timestamp offset.
+    pub author: crate::Signature,
+    /// Exact UTF-8 source commit message.
+    pub message: String,
 }
 
 /// One path-wise change between two trees.
@@ -91,7 +135,24 @@ pub enum Error {
         /// Human-readable failure context.
         message: String,
     },
-    /// Revision ranges are reserved for a later API and are refused here.
+    /// A range expression is malformed, empty, or has an explicit base that
+    /// does not match its range base.
+    #[error("{message}")]
+    InvalidRange {
+        /// The range expression that failed validation.
+        range: String,
+        /// Human-readable failure context.
+        message: String,
+    },
+    /// A range is not a non-empty, single-parent chain.
+    #[error("{message}")]
+    NonLinearRange {
+        /// The range expression that failed validation.
+        range: String,
+        /// Human-readable failure context.
+        message: String,
+    },
+    /// Legacy range-refusal error retained for source compatibility.
     #[error("{message}")]
     RangeUnsupported {
         /// The range expression that was refused.
@@ -125,6 +186,12 @@ pub enum Error {
         /// Human-readable failure context.
         message: String,
     },
+    /// Inspection exceeded an object or retained-text safety bound.
+    #[error("{message}")]
+    Resources {
+        /// Human-readable failure context.
+        message: String,
+    },
     /// A commit subject could not be represented as UTF-8.
     #[error("{message}")]
     NonUtf8Subject {
@@ -138,9 +205,12 @@ impl Error {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            Self::Resources { .. } => "repo.resources",
             Self::NoRepository { .. } => "repo.no_repository",
             Self::InvalidRevision { .. } => "repo.invalid_revision",
             Self::RootTarget { .. } => "repo.root_target",
+            Self::InvalidRange { .. } => "repo.invalid_range",
+            Self::NonLinearRange { .. } => "repo.non_linear_range",
             Self::RangeUnsupported { .. } => "repo.range_unsupported",
             Self::NonUtf8Path { .. } => "repo.non_utf8_path",
             Self::Head { .. } => "repo.head",
@@ -154,9 +224,12 @@ impl Error {
     #[must_use]
     pub fn message(&self) -> &str {
         match self {
-            Self::NoRepository { message, .. }
+            Self::Resources { message }
+            | Self::NoRepository { message, .. }
             | Self::InvalidRevision { message, .. }
             | Self::RootTarget { message, .. }
+            | Self::InvalidRange { message, .. }
+            | Self::NonLinearRange { message, .. }
             | Self::RangeUnsupported { message, .. }
             | Self::NonUtf8Path { message, .. }
             | Self::Head { message }
@@ -189,18 +262,27 @@ impl GitBackend {
 
     /// Inspect a target commit and its base without writing repository state.
     ///
-    /// `base = "auto"` selects the target's first parent. Revision ranges are
-    /// deliberately rejected until range input has a dedicated contract.
+    /// `base = "auto"` selects the target's first parent. A target in the
+    /// strict `base..head` form selects the resolved range base and records
+    /// bounded source history in [`Snapshot::range`].
     ///
     /// # Errors
     ///
     /// Returns a typed repository error when a revision, tree, path encoding,
-    /// repository state, or unsupported range cannot be represented safely.
+    /// repository state, or range cannot be represented safely.
     pub fn inspect(&self, target: &str, base: &str) -> Result<Snapshot, Error> {
-        reject_range(target)?;
-        reject_range(base)?;
+        let parsed_range = parse_range(target)?;
+        if base.contains("..") {
+            return Err(invalid_range(
+                base,
+                "explicit base must be one revision, not a range",
+            ));
+        }
 
-        let target_commit = self.resolve_commit(target)?;
+        let target_commit = match parsed_range {
+            Some((_, head)) => self.resolve_commit(head)?,
+            None => self.resolve_commit(target)?,
+        };
         let target_id = target_commit.id().detach();
         let target_tree = target_commit
             .tree_id()
@@ -211,8 +293,31 @@ impl GitBackend {
         let target_tree_id = target_tree.detach();
         let parent_count = target_commit.parent_ids().count();
 
-        let base_id = if base == "auto" {
-            target_commit
+        let (base_id, range) = if let Some((range_base, _)) = parsed_range {
+            let range_base_id = self.resolve_commit_id(range_base)?;
+            if base != "auto" {
+                let explicit_base = self.resolve_commit_id(base).map_err(|error| {
+                    invalid_range(
+                        target,
+                        format!(
+                            "explicit base `{base}` could not be resolved: {}",
+                            error.message()
+                        ),
+                    )
+                })?;
+                if explicit_base != range_base_id {
+                    return Err(invalid_range(
+                        target,
+                        format!(
+                            "explicit base `{base}` resolves to `{explicit_base}`, but the range base resolves to `{range_base_id}`"
+                        ),
+                    ));
+                }
+            }
+            let range = self.read_range(target, range_base_id, target_id)?;
+            (range_base_id, Some(range))
+        } else if base == "auto" {
+            let base_id = target_commit
                 .parent_ids()
                 .next()
                 .map(gix::Id::detach)
@@ -221,11 +326,13 @@ impl GitBackend {
                         "target revision `{target}` is a root commit and has no auto base"
                     ),
                     target: target_id.to_string(),
-                })?
+                })?;
+            (base_id, None)
         } else {
-            self.resolve_commit_id(base)?
+            (self.resolve_commit_id(base)?, None)
         };
 
+        self.check_object_header(base_id)?;
         let base_commit =
             self.repository
                 .find_commit(base_id)
@@ -244,6 +351,7 @@ impl GitBackend {
         let changes = self.tree_changes(base_tree_id, target_tree_id)?;
         let subjects = self.subjects(target_id)?;
         let (head, branch) = self.head_state()?;
+        let descendants = self.descendant_chain(target_id, head.as_deref())?;
         let dirty = self.is_dirty()?;
 
         Ok(Snapshot {
@@ -251,6 +359,8 @@ impl GitBackend {
             branch,
             target: target_id.to_string(),
             base: base_id.to_string(),
+            range,
+            descendants,
             target_tree: target_tree_id.to_string(),
             base_tree: base_tree_id.to_string(),
             parent_count,
@@ -263,6 +373,218 @@ impl GitBackend {
             renames: changes.1,
             subjects,
         })
+    }
+
+    fn descendant_chain(
+        &self,
+        target: gix::ObjectId,
+        head: Option<&str>,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let Some(head) = head else { return Ok(None) };
+        let mut current = self.resolve_commit_id(head)?;
+        if current == target {
+            return Ok(None);
+        }
+        let mut descendants = Vec::new();
+        let mut object_bytes = 0_u64;
+        while current != target {
+            if descendants.len() == DESCENDANT_LIMIT {
+                return Ok(None);
+            }
+            let header =
+                self.repository
+                    .find_header(current)
+                    .map_err(|source| Error::InvalidRevision {
+                        message: format!("cannot inspect descendant header `{current}`: {source}"),
+                        revision: current.to_string(),
+                    })?;
+            object_bytes = object_bytes.saturating_add(header.size());
+            if header.size() > 16 * 1024 * 1024 || object_bytes > 64 * 1024 * 1024 {
+                return Ok(None);
+            }
+            let commit =
+                self.repository
+                    .find_commit(current)
+                    .map_err(|source| Error::InvalidRevision {
+                        message: format!("cannot inspect descendant `{current}`: {source}"),
+                        revision: current.to_string(),
+                    })?;
+            let mut parents = commit.parent_ids();
+            let Some(parent) = parents.next() else {
+                return Ok(None);
+            };
+            if parents.next().is_some() {
+                return Ok(None);
+            }
+            descendants
+                .try_reserve(1)
+                .map_err(|error| Error::InvalidRevision {
+                    message: format!("cannot allocate descendant evidence: {error}"),
+                    revision: current.to_string(),
+                })?;
+            descendants.push(current.to_string());
+            current = parent.detach();
+        }
+        descendants.reverse();
+        Ok(Some(descendants))
+    }
+
+    fn read_range(
+        &self,
+        range: &str,
+        base_id: gix::ObjectId,
+        head_id: gix::ObjectId,
+    ) -> Result<RangeInput, Error> {
+        if base_id == head_id {
+            return Err(invalid_range(
+                range,
+                "range must contain at least one commit",
+            ));
+        }
+
+        let mut current = head_id;
+        let mut seen = std::collections::HashSet::new();
+        let mut commits = Vec::new();
+        let mut message_bytes = 0_usize;
+
+        loop {
+            if current == base_id {
+                break;
+            }
+            seen.try_reserve(1)
+                .map_err(|_| invalid_range(range, "cannot allocate range traversal"))?;
+            if !seen.insert(current) {
+                return Err(nonlinear_range(
+                    range,
+                    format!("first-parent traversal repeated commit `{current}`"),
+                ));
+            }
+            if commits.len() >= RANGE_COMMIT_LIMIT {
+                return Err(invalid_range(
+                    range,
+                    format!("range exceeds the {RANGE_COMMIT_LIMIT}-commit limit"),
+                ));
+            }
+
+            let (source, parent) = self.read_range_source(range, current, &mut message_bytes)?;
+            commits
+                .try_reserve(1)
+                .map_err(|_| invalid_range(range, "cannot allocate range sources"))?;
+            commits.push(source);
+            current = parent;
+        }
+
+        if commits.is_empty() {
+            return Err(invalid_range(
+                range,
+                "range must contain at least one commit",
+            ));
+        }
+        let base_author = self.commit_author(base_id)?;
+        account_range_identity(range, &mut message_bytes, &base_author)?;
+        commits.reverse();
+        Ok(RangeInput {
+            commits,
+            base_author,
+        })
+    }
+
+    fn read_range_source(
+        &self,
+        range: &str,
+        current: gix::ObjectId,
+        message_bytes: &mut usize,
+    ) -> Result<(RangeSource, gix::ObjectId), Error> {
+        self.check_object_header(current)?;
+        let commit =
+            self.repository
+                .find_commit(current)
+                .map_err(|source| Error::InvalidRevision {
+                    message: format!("could not read range commit `{current}`: {source}"),
+                    revision: current.to_string(),
+                })?;
+        let mut parents = commit.parent_ids();
+        let parent = parents.next().map(gix::Id::detach);
+        if parents.next().is_some() {
+            return Err(nonlinear_range(
+                range,
+                format!("range commit `{current}` has more than one parent"),
+            ));
+        }
+        let Some(parent) = parent else {
+            return Err(nonlinear_range(
+                range,
+                format!("range commit `{current}` has no parent in the requested chain"),
+            ));
+        };
+        let decoded = commit.decode().map_err(|source| Error::InvalidRevision {
+            message: format!("could not decode range commit `{current}`: {source}"),
+            revision: current.to_string(),
+        })?;
+        let source_message: &[u8] = decoded.message.as_ref();
+        if source_message.len() > RANGE_MESSAGE_LIMIT {
+            return Err(invalid_range(
+                range,
+                format!(
+                    "range commit `{current}` message exceeds the {RANGE_MESSAGE_LIMIT}-byte limit"
+                ),
+            ));
+        }
+        *message_bytes = message_bytes
+            .checked_add(source_message.len())
+            .ok_or_else(|| invalid_range(range, "range message size overflow"))?;
+        if *message_bytes > RANGE_MESSAGE_TOTAL_LIMIT {
+            return Err(invalid_range(
+                range,
+                format!(
+                    "range messages exceed the {RANGE_MESSAGE_TOTAL_LIMIT}-byte aggregate limit"
+                ),
+            ));
+        }
+        let author = signature_from_actor(
+            decoded.author().map_err(|source| Error::InvalidRevision {
+                message: format!("could not decode author in range commit `{current}`: {source}"),
+                revision: current.to_string(),
+            })?,
+            current,
+        )?;
+        account_range_identity(range, message_bytes, &author)?;
+        let message = std::str::from_utf8(source_message)
+            .map_err(|source| Error::InvalidRevision {
+                message: format!("range commit `{current}` message is not UTF-8: {source}"),
+                revision: current.to_string(),
+            })?
+            .to_owned();
+        Ok((
+            RangeSource {
+                oid: current.to_string(),
+                author,
+                message,
+            },
+            parent,
+        ))
+    }
+
+    fn commit_author(&self, id: gix::ObjectId) -> Result<crate::Signature, Error> {
+        self.check_object_header(id)?;
+        let commit = self
+            .repository
+            .find_commit(id)
+            .map_err(|source| Error::InvalidRevision {
+                message: format!("could not read range base `{id}`: {source}"),
+                revision: id.to_string(),
+            })?;
+        let decoded = commit.decode().map_err(|source| Error::InvalidRevision {
+            message: format!("could not decode range base `{id}`: {source}"),
+            revision: id.to_string(),
+        })?;
+        signature_from_actor(
+            decoded.author().map_err(|source| Error::InvalidRevision {
+                message: format!("could not decode author in range base `{id}`: {source}"),
+                revision: id.to_string(),
+            })?,
+            id,
+        )
     }
 
     fn resolve_commit(&self, revision: &str) -> Result<gix::Commit<'_>, Error> {
@@ -289,20 +611,55 @@ impl GitBackend {
                 message: format!("revision `{revision}` could not be resolved: {source}"),
                 revision: revision.to_owned(),
             })?;
-        let object =
-            self.repository
-                .find_object(id.detach())
-                .map_err(|source| Error::InvalidRevision {
-                    message: format!("revision `{revision}` could not be read: {source}"),
-                    revision: revision.to_owned(),
-                })?;
-        let commit = object
-            .peel_to_commit()
+        let mut id = id.detach();
+        for depth in 0..=TAG_DEPTH_LIMIT {
+            let kind = self.check_object_header(id)?;
+            match kind {
+                gix::objs::Kind::Commit => return Ok(id),
+                gix::objs::Kind::Tag if depth < TAG_DEPTH_LIMIT => {
+                    let tag =
+                        self.repository
+                            .find_tag(id)
+                            .map_err(|source| Error::InvalidRevision {
+                                revision: revision.into(),
+                                message: format!("cannot read tag `{id}`: {source}"),
+                            })?;
+                    id = tag
+                        .target_id()
+                        .map_err(|source| Error::InvalidRevision {
+                            revision: revision.into(),
+                            message: format!("cannot read tag `{id}` target: {source}"),
+                        })?
+                        .detach();
+                }
+                gix::objs::Kind::Tag => break,
+                _ => {
+                    return Err(Error::InvalidRevision {
+                        revision: revision.into(),
+                        message: format!("revision `{revision}` does not identify a commit"),
+                    });
+                }
+            }
+        }
+        Err(Error::Resources {
+            message: "tag chain exceeds 64 objects".into(),
+        })
+    }
+
+    fn check_object_header(&self, id: gix::ObjectId) -> Result<gix::objs::Kind, Error> {
+        let header = self
+            .repository
+            .find_header(id)
             .map_err(|source| Error::InvalidRevision {
-                message: format!("revision `{revision}` does not identify a commit: {source}"),
-                revision: revision.to_owned(),
+                revision: id.to_string(),
+                message: format!("cannot inspect object `{id}` header: {source}"),
             })?;
-        Ok(commit.id().detach())
+        if header.size() > OBJECT_BYTES_LIMIT {
+            return Err(Error::Resources {
+                message: format!("object `{id}` exceeds {OBJECT_BYTES_LIMIT} bytes"),
+            });
+        }
+        Ok(header.kind())
     }
 
     fn tree_changes(
@@ -346,8 +703,10 @@ impl GitBackend {
     fn subjects(&self, target_id: gix::ObjectId) -> Result<Vec<String>, Error> {
         let mut subjects = Vec::with_capacity(SUBJECT_LIMIT);
         let mut next = Some(target_id);
+        let mut retained_bytes = 0usize;
         while subjects.len() < SUBJECT_LIMIT {
             let Some(id) = next.take() else { break };
+            self.check_object_header(id)?;
             let commit =
                 self.repository
                     .find_commit(id)
@@ -367,6 +726,12 @@ impl GitBackend {
             let subject = std::str::from_utf8(subject).map_err(|source| Error::NonUtf8Subject {
                 message: format!("commit `{id}` subject is not UTF-8: {source}"),
             })?;
+            retained_bytes = retained_bytes
+                .checked_add(subject.len())
+                .filter(|bytes| *bytes <= SUBJECT_BYTES_LIMIT)
+                .ok_or_else(|| Error::Resources {
+                    message: "sampled subject text exceeds 64 MiB".into(),
+                })?;
             subjects.push(subject.to_owned());
             next = commit.parent_ids().next().map(gix::Id::detach);
         }
@@ -509,14 +874,91 @@ fn append_tree_change(
     Ok(())
 }
 
-fn reject_range(revision: &str) -> Result<(), Error> {
-    if revision.contains("..") {
-        return Err(Error::RangeUnsupported {
-            message: format!("revision range `{revision}` is unsupported by repository inspection"),
-            revision: revision.to_owned(),
+fn parse_range(range: &str) -> Result<Option<(&str, &str)>, Error> {
+    if !range.contains("..") {
+        return Ok(None);
+    }
+    let mut parts = range.split("..");
+    let base = parts.next().unwrap_or_default();
+    let head = parts.next().unwrap_or_default();
+    if parts.next().is_some() || base.is_empty() || head.is_empty() || range.contains("...") {
+        return Err(invalid_range(
+            range,
+            "expected non-empty base and head with exactly one `..` separator",
+        ));
+    }
+    Ok(Some((base, head)))
+}
+
+fn invalid_range(range: impl Into<String>, message: impl Into<String>) -> Error {
+    Error::InvalidRange {
+        range: range.into(),
+        message: message.into(),
+    }
+}
+
+fn nonlinear_range(range: impl Into<String>, message: impl Into<String>) -> Error {
+    Error::NonLinearRange {
+        range: range.into(),
+        message: message.into(),
+    }
+}
+
+fn account_range_identity(
+    range: &str,
+    retained_bytes: &mut usize,
+    author: &crate::Signature,
+) -> Result<(), Error> {
+    *retained_bytes = retained_bytes
+        .checked_add(author.name.len())
+        .and_then(|bytes| bytes.checked_add(author.email.len()))
+        .filter(|bytes| *bytes <= RANGE_MESSAGE_TOTAL_LIMIT)
+        .ok_or_else(|| invalid_range(range, "range messages and identities exceed 64 MiB"))?;
+    Ok(())
+}
+
+fn signature_from_actor(
+    signature: gix::actor::SignatureRef<'_>,
+    id: gix::ObjectId,
+) -> Result<crate::Signature, Error> {
+    let identity_bytes = signature
+        .name
+        .len()
+        .checked_add(signature.email.len())
+        .ok_or_else(|| Error::InvalidRevision {
+            message: format!("author identity in `{id}` is too large"),
+            revision: id.to_string(),
+        })?;
+    if identity_bytes > RANGE_IDENTITY_LIMIT {
+        return Err(Error::InvalidRevision {
+            message: format!(
+                "author identity in `{id}` exceeds the {RANGE_IDENTITY_LIMIT}-byte limit"
+            ),
+            revision: id.to_string(),
         });
     }
-    Ok(())
+    let owned = signature
+        .to_owned()
+        .map_err(|source| Error::InvalidRevision {
+            message: format!("could not parse author in `{id}`: {source}"),
+            revision: id.to_string(),
+        })?;
+    let name =
+        std::str::from_utf8(owned.name.as_ref()).map_err(|source| Error::InvalidRevision {
+            message: format!("author name in `{id}` is not UTF-8: {source}"),
+            revision: id.to_string(),
+        })?;
+    let email =
+        std::str::from_utf8(owned.email.as_ref()).map_err(|source| Error::InvalidRevision {
+            message: format!("author email in `{id}` is not UTF-8: {source}"),
+            revision: id.to_string(),
+        })?;
+    Ok(crate::Signature {
+        name: name.to_owned(),
+        email: email.to_owned(),
+        seconds: owned.time.seconds,
+        offset: owned.time.offset,
+    })
 }
 
 fn path_string(path: &[u8]) -> Result<String, Error> {
@@ -555,5 +997,31 @@ fn tree_entry(id: gix::ObjectId, mode: gix::objs::tree::EntryMode) -> TreeEntry 
     TreeEntry {
         oid: id.to_string(),
         mode: u32::from(mode.value()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RANGE_MESSAGE_TOTAL_LIMIT, account_range_identity};
+
+    #[test]
+    fn range_identity_counts_against_retained_message_budget() {
+        let author = crate::Signature {
+            name: "name".into(),
+            email: "email".into(),
+            seconds: 0,
+            offset: 0,
+        };
+        let mut retained = RANGE_MESSAGE_TOTAL_LIMIT - 9;
+        account_range_identity("base..head", &mut retained, &author).expect("exact limit");
+        assert_eq!(retained, RANGE_MESSAGE_TOTAL_LIMIT);
+        assert_eq!(
+            account_range_identity("base..head", &mut retained, &author)
+                .expect_err("identity exceeds aggregate limit")
+                .code(),
+            "repo.invalid_range"
+        );
+        let mut overflow = usize::MAX;
+        assert!(account_range_identity("base..head", &mut overflow, &author).is_err());
     }
 }

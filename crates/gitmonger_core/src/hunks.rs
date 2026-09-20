@@ -15,6 +15,10 @@ use thiserror::Error;
 use crate::check::Finding;
 use crate::model::Hunk;
 
+const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
+const MAX_CATALOG_PATHS: usize = 100_000;
+
 /// A read-only hunk catalogue for one base/target endpoint pair.
 #[derive(Debug)]
 pub struct Catalog {
@@ -76,7 +80,7 @@ pub struct HunkInfo {
 pub struct HunksReport {
     /// Findings accumulated while producing the report.
     pub findings: Vec<Finding>,
-    /// Resolved target commit id.
+    /// Resolved target commit id or canonical `base..head` range.
     pub target: String,
     /// Resolved base commit id.
     pub base: String,
@@ -129,12 +133,32 @@ impl Catalog {
     /// read.  A binary or otherwise unrepresentable eligible blob is retained
     /// as an unavailable path instead of being silently treated as text.
     pub fn read<B: VcsBackend>(backend: &B, snapshot: &Snapshot) -> Result<Self, BackendError> {
+        Self::read_with_budget(backend, snapshot, MAX_CATALOG_BYTES)
+    }
+
+    fn read_with_budget<B: VcsBackend>(
+        backend: &B,
+        snapshot: &Snapshot,
+        mut remaining_bytes: usize,
+    ) -> Result<Self, BackendError> {
+        if snapshot.changes.len() > MAX_CATALOG_PATHS {
+            return Err(BackendError::new(
+                "hunk.resources",
+                "hunk catalogue exceeds 100,000 paths",
+            ));
+        }
         let mut paths = BTreeMap::new();
         for change in &snapshot.changes {
             let path = change.path.clone();
             let before = change.before.clone();
             let after = change.after.clone();
-            let (info, text) = read_path(backend, &path, before.as_ref(), after.as_ref())?;
+            let (info, text) = read_path(
+                backend,
+                &path,
+                before.as_ref(),
+                after.as_ref(),
+                &mut remaining_bytes,
+            )?;
             paths.insert(
                 path.clone(),
                 CatalogFile {
@@ -255,7 +279,7 @@ pub fn hunks(repository: &Path, target: &str) -> Result<HunksReport, BackendErro
         .collect();
     Ok(HunksReport {
         findings: Vec::new(),
-        target: snapshot.target,
+        target: snapshot.plan_target(),
         base: snapshot.base,
         paths,
     })
@@ -266,6 +290,7 @@ fn read_path<B: VcsBackend>(
     path: &str,
     before: Option<&TreeEntry>,
     after: Option<&TreeEntry>,
+    remaining_bytes: &mut usize,
 ) -> Result<(Vec<HunkInfo>, Result<TextHunks, String>), BackendError> {
     let unavailable = |message: &str| Ok((Vec::new(), Err(message.to_owned())));
     let basename = path.rsplit('/').next().unwrap_or(path);
@@ -282,8 +307,10 @@ fn read_path<B: VcsBackend>(
         return unavailable("path is not a regular file");
     }
 
-    let before_bytes = backend.read_blob(&before.oid)?;
-    let after_bytes = backend.read_blob(&after.oid)?;
+    let before_bytes = read_endpoint(backend, &before.oid, remaining_bytes)?;
+    let after_bytes = read_endpoint(backend, &after.oid, remaining_bytes)?;
+    let before_symbols = symbols(path, &before_bytes);
+    let after_symbols = symbols(path, &after_bytes);
     let text = match text_hunks(before_bytes, after_bytes) {
         Ok(text) => text,
         Err(error) => return unavailable(&error.to_string()),
@@ -300,10 +327,52 @@ fn read_path<B: VcsBackend>(
             before_end: record.before_end,
             after_start: record.after_start,
             after_end: record.after_end,
-            symbol: None,
+            symbol: if record.after_start < record.after_end {
+                enclosing(&after_symbols, record.after_start, record.after_end)
+            } else {
+                enclosing(&before_symbols, record.before_start, record.before_end)
+            },
         });
     }
     Ok((info, Ok(text)))
+}
+
+fn read_endpoint<B: VcsBackend>(
+    backend: &B,
+    oid: &str,
+    remaining: &mut usize,
+) -> Result<Vec<u8>, BackendError> {
+    let bytes = backend.read_blob_bounded(oid, MAX_BLOB_BYTES.min(*remaining))?;
+    *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+        BackendError::new(
+            "hunk.resources",
+            "hunk catalogue endpoint bytes exceed budget",
+        )
+    })?;
+    Ok(bytes)
+}
+
+fn symbols(path: &str, bytes: &[u8]) -> Vec<gitmonger_lang::Symbol> {
+    gitmonger_lang::extract_deps(path, bytes)
+        .ok()
+        .filter(|extraction| extraction.diagnostics.is_empty())
+        .map_or_else(Vec::new, |extraction| extraction.symbols)
+}
+
+fn enclosing(symbols: &[gitmonger_lang::Symbol], start: usize, end: usize) -> Option<String> {
+    let mut candidates = symbols
+        .iter()
+        .filter(|symbol| symbol.start_line <= start && end <= symbol.end_line);
+    let selected = candidates
+        .clone()
+        .min_by_key(|symbol| symbol.end_line.saturating_sub(symbol.start_line))?;
+    let span = selected.end_line.saturating_sub(selected.start_line);
+    if candidates.any(|symbol| {
+        symbol.end_line.saturating_sub(symbol.start_line) == span && symbol.name != selected.name
+    }) {
+        return None;
+    }
+    Some(selected.name.clone())
 }
 
 fn is_spine_basename(value: &str) -> bool {
@@ -377,12 +446,40 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_charges_both_endpoints_against_shared_budget() {
+        let fixture = rust_crate_fixture().expect("fixture");
+        let backend = Writer::open(fixture.fixture().path(), Storage::Memory).expect("backend");
+        let snapshot = backend
+            .inspect(fixture.fixture().target_oid(), "auto")
+            .expect("snapshot");
+        let mut bytes = 0;
+        for change in &snapshot.changes {
+            if change.path != "src/lib.rs" {
+                continue;
+            }
+            for entry in [&change.before, &change.after].into_iter().flatten() {
+                bytes += backend.read_blob(&entry.oid).expect("endpoint").len();
+            }
+        }
+        assert!(bytes > 0);
+        Catalog::read_with_budget(&backend, &snapshot, bytes).expect("exact budget");
+        let error = Catalog::read_with_budget(&backend, &snapshot, bytes - 1).expect_err("budget");
+        assert_eq!(error.code(), "repo.resources");
+    }
+
+    #[test]
     fn rust_fixture_reports_four_lib_hunks_and_explicit_unavailable_paths() {
         let (_fixture, catalog) = read_rust_catalog();
         let lib = catalog.paths.get("src/lib.rs").expect("lib path");
         assert_eq!(lib.info.hunks.len(), 4);
         assert!(lib.info.unavailable.is_none());
-        assert!(lib.info.hunks.iter().all(|hunk| hunk.symbol.is_none()));
+        assert_eq!(
+            lib.info
+                .hunks
+                .last()
+                .and_then(|hunk| hunk.symbol.as_deref()),
+            Some("value")
+        );
         assert!(
             catalog
                 .paths
@@ -505,7 +602,7 @@ mod tests {
             .find(|path| path["path"] == "src/lib.rs")
             .expect("lib report path");
         assert!(lib["unavailable"].is_null());
-        assert!(lib["hunks"][0]["symbol"].is_null());
+        assert_eq!(lib["hunks"][0]["symbol"], "alpha");
 
         let _ = fs::metadata(fixture.fixture().path()).expect("fixture remains");
     }

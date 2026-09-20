@@ -10,6 +10,9 @@ use thiserror::Error as ThisError;
 use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeEntry};
 use crate::{CheckoutState, Dirty, GateLock};
 
+const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_TAG_DEPTH: usize = 64;
+
 /// Selects whether object writes are persisted to the repository.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Storage {
@@ -261,6 +264,52 @@ pub struct Writer {
     inspector: GitBackend,
 }
 
+fn serialized_tree_entry_bytes(
+    tree: &str,
+    name: &str,
+    entry: &TreeEntry,
+) -> Result<usize, BackendError> {
+    let oid_bytes = match entry.oid.len() {
+        40 if entry.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) => 20,
+        64 if entry.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) => 32,
+        length
+            if length > 0
+                && length % 2 == 0
+                && entry.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            length / 2
+        }
+        _ => {
+            return Err(BackendError::new(
+                "repo.invalid_object",
+                format!(
+                    "tree `{tree}` entry `{name}` has an invalid object id `{}`",
+                    entry.oid
+                ),
+            ));
+        }
+    };
+    let mut mode = entry.mode;
+    let mut mode_bytes = 1usize;
+    while mode >= 8 {
+        mode /= 8;
+        mode_bytes = mode_bytes
+            .checked_add(1)
+            .ok_or_else(|| BackendError::new("repo.resources", "tree mode size overflowed"))?;
+    }
+    mode_bytes
+        .checked_add(1)
+        .and_then(|bytes| bytes.checked_add(name.len()))
+        .and_then(|bytes| bytes.checked_add(1))
+        .and_then(|bytes| bytes.checked_add(oid_bytes))
+        .ok_or_else(|| {
+            BackendError::new(
+                "repo.resources",
+                format!("tree `{tree}` entry accounting overflowed"),
+            )
+        })
+}
+
 /// The object and reference operations consumed by replay.
 pub trait VcsBackend {
     /// Inspect a target and base revision.
@@ -391,12 +440,72 @@ pub trait VcsBackend {
     ///
     /// Returns [`BackendError`] when the object is not a readable blob.
     fn read_blob(&self, oid: &str) -> Result<Vec<u8>, BackendError>;
+    /// Read a blob subject to a caller-provided decoded byte limit.
+    ///
+    /// The default checks bytes returned by a custom backend. Production
+    /// [`Writer`] overrides this method to check the object header before
+    /// materializing blob contents.
+    ///
+    /// # Errors
+    /// Returns `repo.resources` when the blob exceeds `limit`, or the underlying
+    /// object-read error.
+    fn read_blob_bounded(&self, oid: &str, limit: usize) -> Result<Vec<u8>, BackendError> {
+        let bytes = self.read_blob(oid)?;
+        if bytes.len() > limit {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "blob `{oid}` has {} bytes; limit is {limit} bytes",
+                    bytes.len()
+                ),
+            ));
+        }
+        Ok(bytes)
+    }
     /// Read immediate entries from a tree.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] when the object is not a readable tree.
     fn read_tree(&self, tree: &str) -> Result<Vec<(String, TreeEntry)>, BackendError>;
+    /// Read immediate tree entries subject to an object-size limit.
+    ///
+    /// The default checks the materialized entries returned by a custom
+    /// backend using Git's serialized entry size: octal mode, space, name,
+    /// NUL, and binary object id. SHA-1, SHA-256, and other even-length hex
+    /// object ids are supported. Production [`Writer`] overrides this method
+    /// to inspect the tree object header before decoding it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.resources` when the tree exceeds `limit`, or the
+    /// underlying object-read error.
+    fn read_tree_bounded(
+        &self,
+        tree: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, TreeEntry)>, BackendError> {
+        let entries = self.read_tree(tree)?;
+        let mut bytes = 0usize;
+        for (name, entry) in &entries {
+            let entry_bytes = serialized_tree_entry_bytes(tree, name, entry)?;
+            bytes = bytes.checked_add(entry_bytes).ok_or_else(|| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("tree `{tree}` entry accounting overflowed"),
+                )
+            })?;
+            if bytes > limit {
+                return Err(BackendError::new(
+                    "repo.resources",
+                    format!(
+                        "tree `{tree}` materialized entries use {bytes} bytes; limit is {limit} bytes"
+                    ),
+                ));
+            }
+        }
+        Ok(entries)
+    }
     /// Return the repository work-tree path.
     ///
     /// Backends without an in-place work-tree operation return a typed
@@ -538,7 +647,14 @@ impl Writer {
     /// Returns a typed backend error when the path cannot be opened as a Git
     /// repository or its read-only inspector cannot be initialized.
     pub fn open(path: &Path, storage: Storage) -> Result<Self, BackendError> {
-        let options = gix::open::Options::default();
+        // Keep user signing/identity configuration, but bind repository state
+        // to the discovered paths instead of ambient object/index/namespace
+        // overrides. Git subprocesses use the corresponding redirect filter.
+        let mut permissions = gix::open::Permissions::default();
+        let isolated = gix::open::Permissions::isolated();
+        permissions.env.objects = isolated.env.objects;
+        permissions.env.git_prefix = isolated.env.git_prefix;
+        let options = gix::open::Options::default().permissions(permissions);
         let repository =
             gix::discover_opts(path, gix::discover::upwards::Options::default(), options).map_err(
                 |source| BackendError::Repository {
@@ -558,16 +674,147 @@ impl Writer {
         })
     }
 
+    /// Read a blob only when its decoded size is within `limit` bytes.
+    ///
+    /// The object header is inspected before the blob is materialized, so a
+    /// caller can reject oversized source without allocating its contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed backend error when the object id is invalid, the object
+    /// is not a blob, its size exceeds `limit`, or the blob cannot be read.
+    pub fn read_blob_bounded(&self, oid: &str, limit: usize) -> Result<Vec<u8>, BackendError> {
+        let oid_value = Self::object_id(oid)?;
+        let header =
+            self.repo
+                .find_header(oid_value)
+                .map_err(|source| BackendError::InvalidObject {
+                    oid: oid.to_owned(),
+                    message: format!("could not read blob header `{oid}`: {source}"),
+                })?;
+        if header.kind() != gix::objs::Kind::Blob {
+            return Err(BackendError::InvalidObject {
+                oid: oid.to_owned(),
+                message: format!("object `{oid}` is {}, expected blob", header.kind()),
+            });
+        }
+        let size = usize::try_from(header.size()).map_err(|_| {
+            BackendError::new(
+                "repo.resources",
+                format!("blob `{oid}` exceeds addressable memory"),
+            )
+        })?;
+        if size > limit {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!("blob `{oid}` has {size} bytes; limit is {limit} bytes"),
+            ));
+        }
+        let mut blob =
+            self.repo
+                .find_blob(oid_value)
+                .map_err(|source| BackendError::InvalidObject {
+                    oid: oid.to_owned(),
+                    message: format!("could not read blob `{oid}`: {source}"),
+                })?;
+        Ok(blob.take_data())
+    }
+
+    /// Read immediate tree entries only when the tree object is within
+    /// `limit` bytes. The object header is inspected before decoding, so an
+    /// oversized or malformed tree cannot force a large decode first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed backend error when the object id is invalid, the object
+    /// is not a tree, its size exceeds `limit`, or the tree cannot be read.
+    pub fn read_tree_bounded(
+        &self,
+        tree: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, TreeEntry)>, BackendError> {
+        let tree_id = Self::object_id(tree)?;
+        let header =
+            self.repo
+                .find_header(tree_id)
+                .map_err(|source| BackendError::InvalidObject {
+                    oid: tree.to_owned(),
+                    message: format!("could not read tree header `{tree}`: {source}"),
+                })?;
+        if header.kind() != gix::objs::Kind::Tree {
+            return Err(BackendError::InvalidObject {
+                oid: tree.to_owned(),
+                message: format!("object `{tree}` is {}, expected tree", header.kind()),
+            });
+        }
+        let size = usize::try_from(header.size()).map_err(|_| {
+            BackendError::new(
+                "repo.resources",
+                format!("tree `{tree}` exceeds addressable memory"),
+            )
+        })?;
+        if size > limit {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!("tree `{tree}` has {size} bytes; limit is {limit} bytes"),
+            ));
+        }
+        let tree_name = tree.to_owned();
+        let tree = self
+            .repo
+            .find_tree(tree_id)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: tree_name.clone(),
+                message: format!("could not read tree `{tree_name}`: {source}"),
+            })?;
+        let decoded = tree
+            .decode()
+            .map_err(|source| BackendError::InvalidObject {
+                oid: tree_name.clone(),
+                message: format!("could not decode tree `{tree_name}`: {source}"),
+            })?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve(decoded.entries.len())
+            .map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("could not reserve tree `{tree_name}` entries: {error}"),
+                )
+            })?;
+        for entry in decoded.entries {
+            let name =
+                std::str::from_utf8(entry.filename).map_err(|source| BackendError::Repository {
+                    code: "repo.non_utf8_path".to_owned(),
+                    message: format!("tree `{tree_name}` contains a non-UTF-8 path: {source}"),
+                })?;
+            let mut owned_name = String::new();
+            owned_name.try_reserve(name.len()).map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("could not reserve tree `{tree_name}` path: {error}"),
+                )
+            })?;
+            owned_name.push_str(name);
+            let oid = entry.oid.to_string();
+            entries.push((
+                owned_name,
+                TreeEntry {
+                    oid,
+                    mode: u32::from(entry.mode.value()),
+                },
+            ));
+        }
+        Ok(entries)
+    }
+
     /// Return a Git command bound to this repository and protected from Git env redirects.
     pub(crate) fn git_command(&self) -> Command {
         let mut command = Command::new("git");
-        command
-            .arg("--git-dir")
-            .arg(self.repo.git_dir())
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_COMMON_DIR");
+        command.arg("--git-dir").arg(self.repo.git_dir());
+        for key in crate::checkout::REDIRECT_ENV {
+            command.env_remove(key);
+        }
         if let Some(work_tree) = self.repo.workdir() {
             command
                 .arg("--work-tree")
@@ -602,7 +849,7 @@ impl Writer {
                 message: "revision is empty".to_owned(),
             });
         }
-        let id = if let Ok(full_id) = gix::ObjectId::from_hex(revision.as_bytes()) {
+        let mut id = if let Ok(full_id) = gix::ObjectId::from_hex(revision.as_bytes()) {
             if self.repo.has_object(full_id) {
                 full_id
             } else {
@@ -623,20 +870,63 @@ impl Writer {
                 })?
                 .detach()
         };
-        let object = self
-            .repo
-            .find_object(id)
-            .map_err(|source| BackendError::InvalidObject {
-                oid: revision.to_owned(),
-                message: format!("revision `{revision}` could not be read: {source}"),
-            })?;
-        object
-            .peel_to_commit()
-            .map(|commit| commit.id().detach())
-            .map_err(|source| BackendError::InvalidObject {
-                oid: revision.to_owned(),
-                message: format!("revision `{revision}` is not a commit: {source}"),
-            })
+        // Check each object header before loading it. Generic object peeling
+        // materializes the final commit, which is too early for a size guard.
+        for depth in 0..=MAX_TAG_DEPTH {
+            let header =
+                self.repo
+                    .find_header(id)
+                    .map_err(|source| BackendError::InvalidObject {
+                        oid: revision.to_owned(),
+                        message: format!(
+                            "revision `{revision}` header could not be read: {source}"
+                        ),
+                    })?;
+            if header.size() > MAX_COMMIT_BYTES {
+                return Err(BackendError::new(
+                    "repo.resources",
+                    format!(
+                        "commit or tag `{id}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
+                        header.size()
+                    ),
+                ));
+            }
+            match header.kind() {
+                gix::objs::Kind::Commit => return Ok(id),
+                gix::objs::Kind::Tag if depth < MAX_TAG_DEPTH => {
+                    let tag =
+                        self.repo
+                            .find_tag(id)
+                            .map_err(|source| BackendError::InvalidObject {
+                                oid: revision.to_owned(),
+                                message: format!("tag `{id}` could not be read: {source}"),
+                            })?;
+                    id = tag
+                        .target_id()
+                        .map_err(|source| BackendError::InvalidObject {
+                            oid: revision.to_owned(),
+                            message: format!("tag `{id}` target could not be read: {source}"),
+                        })?
+                        .detach();
+                }
+                gix::objs::Kind::Tag => {
+                    return Err(BackendError::new(
+                        "repo.resources",
+                        "tag chain exceeds 64 objects",
+                    ));
+                }
+                kind => {
+                    return Err(BackendError::InvalidObject {
+                        oid: revision.to_owned(),
+                        message: format!("revision `{revision}` is {kind}, expected commit or tag"),
+                    });
+                }
+            }
+        }
+        Err(BackendError::new(
+            "repo.resources",
+            "tag chain exceeds 64 objects",
+        ))
     }
 
     fn tree_id(&self, tree: &str) -> Result<gix::ObjectId, BackendError> {
@@ -1693,38 +1983,20 @@ impl VcsBackend for Writer {
             })
     }
 
+    fn read_blob_bounded(&self, oid: &str, limit: usize) -> Result<Vec<u8>, BackendError> {
+        Writer::read_blob_bounded(self, oid, limit)
+    }
+
     fn read_tree(&self, tree: &str) -> Result<Vec<(String, TreeEntry)>, BackendError> {
-        let tree_id = self.tree_id(tree)?;
-        let tree_name = tree.to_owned();
-        let tree = self
-            .repo
-            .find_tree(tree_id)
-            .map_err(|source| BackendError::InvalidObject {
-                oid: tree_name.clone(),
-                message: format!("could not read tree `{tree_name}`: {source}"),
-            })?;
-        let decoded = tree
-            .decode()
-            .map_err(|source| BackendError::InvalidObject {
-                oid: tree_name.clone(),
-                message: format!("could not decode tree `{tree_name}`: {source}"),
-            })?;
-        let mut entries = Vec::new();
-        for entry in decoded.entries {
-            let name =
-                std::str::from_utf8(entry.filename).map_err(|source| BackendError::Repository {
-                    code: "repo.non_utf8_path".to_owned(),
-                    message: format!("tree `{tree_name}` contains a non-UTF-8 path: {source}"),
-                })?;
-            entries.push((
-                name.to_owned(),
-                TreeEntry {
-                    oid: entry.oid.to_string(),
-                    mode: u32::from(entry.mode.value()),
-                },
-            ));
-        }
-        Ok(entries)
+        Writer::read_tree_bounded(self, tree, usize::MAX)
+    }
+
+    fn read_tree_bounded(
+        &self,
+        tree: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, TreeEntry)>, BackendError> {
+        Writer::read_tree_bounded(self, tree, limit)
     }
 
     fn work_dir(&self) -> Result<PathBuf, BackendError> {
@@ -1824,4 +2096,47 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TreeEntry, serialized_tree_entry_bytes};
+
+    #[test]
+    fn serialized_tree_entry_size_supports_sha1_sha256_and_custom_hex() {
+        let sha1 = TreeEntry {
+            oid: "a".repeat(40),
+            mode: 0o100_644,
+        };
+        let sha256 = TreeEntry {
+            oid: "b".repeat(64),
+            mode: 0o100_644,
+        };
+        let custom = TreeEntry {
+            oid: "c".repeat(48),
+            mode: 0o100_644,
+        };
+        assert_eq!(
+            serialized_tree_entry_bytes("tree", "a", &sha1).expect("SHA-1 size"),
+            29
+        );
+        assert_eq!(
+            serialized_tree_entry_bytes("tree", "a", &sha256).expect("SHA-256 size"),
+            41
+        );
+        assert_eq!(
+            serialized_tree_entry_bytes("tree", "a", &custom).expect("custom size"),
+            33
+        );
+    }
+
+    #[test]
+    fn serialized_tree_entry_size_rejects_unknown_object_id_encoding() {
+        let entry = TreeEntry {
+            oid: "odd".to_owned(),
+            mode: 0o100_644,
+        };
+        let error = serialized_tree_entry_bytes("tree", "a", &entry).expect_err("invalid OID");
+        assert_eq!(error.code(), "repo.invalid_object");
+    }
 }

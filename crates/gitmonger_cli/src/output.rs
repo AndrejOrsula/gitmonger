@@ -47,12 +47,28 @@ pub fn write_plan(
     plan: &Plan,
     report: &CheckReport,
 ) -> io::Result<()> {
+    write_named_plan(out, format, "plan", plan, report)
+}
+
+/// Render a generated plan with a command-specific result-envelope name.
+///
+/// # Errors
+///
+/// Returns an I/O error when the writer rejects output or a plan/report value
+/// cannot be serialized.
+pub fn write_named_plan(
+    out: &mut impl Write,
+    format: Format,
+    command: &str,
+    plan: &Plan,
+    report: &CheckReport,
+) -> io::Result<()> {
     match format {
         Format::Human => {
             let rendered = gitmonger::model::to_toml(plan).map_err(invalid_data)?;
             out.write_all(rendered.as_bytes())
         }
-        Format::Json => write_json(out, "plan", report, Some(plan)),
+        Format::Json => write_json(out, command, report, Some(plan)),
     }
 }
 
@@ -308,7 +324,13 @@ fn write_human_details(out: &mut impl Write, value: &Value) -> io::Result<()> {
         match value {
             Value::Array(values) if key == "units" => write_human_units(out, values)?,
             Value::Array(values) if key == "commits" => write_human_commits(out, values)?,
+            Value::Array(values) if key == "commands" => write_human_commands(out, values)?,
             Value::Array(values) if key == "paths" => write_human_hunks(out, values)?,
+            Value::Array(values) if key == "edges" => write_human_edges(out, values)?,
+            Value::Array(values) if key == "cycles" => write_human_cycles(out, values)?,
+            Value::Array(values) if key == "suggested_order" => {
+                write_human_suggested_order(out, values)?;
+            }
             Value::Array(values) if key == "refs" => {
                 for reference in values {
                     let name = reference.get("name").and_then(Value::as_str).unwrap_or("?");
@@ -331,6 +353,15 @@ fn write_human_details(out: &mut impl Write, value: &Value) -> io::Result<()> {
             Value::String(value) => writeln!(out, "{key}={value}")?,
             Value::Array(values) => writeln!(out, "{key}_count={}", values.len())?,
             Value::Null | Value::Object(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn write_human_commands(out: &mut impl Write, commands: &[Value]) -> io::Result<()> {
+    for command in commands {
+        if let Some(shell) = command.get("shell").and_then(Value::as_str) {
+            writeln!(out, "command {shell}")?;
         }
     }
     Ok(())
@@ -561,6 +592,53 @@ fn write_human_units(out: &mut impl Write, units: &[Value]) -> io::Result<()> {
     Ok(())
 }
 
+fn write_human_edges(out: &mut impl Write, edges: &[Value]) -> io::Result<()> {
+    for edge in edges {
+        let before = edge.get("before").and_then(Value::as_u64).unwrap_or(0);
+        let after = edge.get("after").and_then(Value::as_u64).unwrap_or(0);
+        write!(out, "edge before={before} after={after}")?;
+        if let Some(prerequisite) = edge.get("prerequisite").and_then(Value::as_str) {
+            write!(out, " prerequisite={prerequisite}")?;
+        }
+        if let Some(consumer) = edge.get("consumer").and_then(Value::as_str) {
+            write!(out, " consumer={consumer}")?;
+        }
+        if let Some(deletion) = edge.get("deletion").and_then(Value::as_bool) {
+            write!(out, " deletion={deletion}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn write_human_cycles(out: &mut impl Write, cycles: &[Value]) -> io::Result<()> {
+    for cycle in cycles {
+        let members = cycle
+            .as_array()
+            .map(|members| {
+                members
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .map(|member| member.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        writeln!(out, "cycle [{members}]")?;
+    }
+    Ok(())
+}
+
+fn write_human_suggested_order(out: &mut impl Write, order: &[Value]) -> io::Result<()> {
+    let members = order
+        .iter()
+        .filter_map(Value::as_u64)
+        .map(|member| member.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    writeln!(out, "suggested_order {members}")
+}
+
 fn write_human_hunks(out: &mut impl Write, paths: &[Value]) -> io::Result<()> {
     for path in paths {
         let Some(path) = path.as_object() else {
@@ -668,7 +746,7 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
 mod tests {
     use std::io::{self, Write};
 
-    use super::{SCHEMA, Value, write_failure, write_failure_with_findings};
+    use super::{SCHEMA, Value, write_failure, write_failure_with_findings, write_report};
     use crate::cli::Format;
 
     #[test]
@@ -809,6 +887,28 @@ mod tests {
             value["details"]["gate"]["runs"][0]["result"]["stderr"],
             serde_json::json!([10])
         );
+    }
+
+    #[test]
+    fn human_apply_report_keeps_descendant_count_and_endpoint_scope() {
+        let report = serde_json::json!({
+            "findings": [],
+            "summary": {"units": 1, "paths": 1, "assigned": 1},
+            "applied": false,
+            "source": "source-oid",
+            "base": "base-oid",
+            "head": "head-oid",
+            "tree": "head-tree",
+            "commits": [],
+            "descendants": [{"source_oid": "old-descendant", "oid": "new-descendant"}],
+            "reparent_ref": null,
+        });
+        let mut output = Vec::new();
+        write_report(&mut output, Format::Human, "apply", &report, 0).expect("human apply report");
+        let text = String::from_utf8(output).expect("UTF-8 human report");
+        assert!(text.contains("descendants_count=1"), "{text}");
+        assert!(text.contains("source=source-oid"), "{text}");
+        assert!(text.contains("head=head-oid"), "{text}");
     }
 
     struct RejectWriter;

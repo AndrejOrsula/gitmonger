@@ -17,6 +17,8 @@ use crate::check;
 use crate::model::{Plan, Unit};
 use crate::{Finding, Summary};
 
+const MAX_ENDPOINT_BYTES: usize = 16 * 1024 * 1024;
+
 /// A read-only explanation of a plan and its file-level diff statistics.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExplainReport {
@@ -276,7 +278,11 @@ fn read_entry<B: VcsBackend>(
     entry: Option<&TreeEntry>,
 ) -> Result<Option<Vec<u8>>, ExplainError> {
     entry
-        .map(|entry| backend.read_blob(&entry.oid).map_err(ExplainError::backend))
+        .map(|entry| {
+            backend
+                .read_blob_bounded(&entry.oid, MAX_ENDPOINT_BYTES)
+                .map_err(ExplainError::backend)
+        })
         .transpose()
 }
 
