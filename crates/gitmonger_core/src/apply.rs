@@ -252,12 +252,27 @@ struct Prepared {
     catalog: crate::hunks::Catalog,
 }
 
+fn check_split_count(count: usize) -> Result<(), ApplyError> {
+    if count > crate::resource::MAX_SPLIT_COMMITS {
+        return Err(ApplyError::new(
+            "plan.resources",
+            2,
+            format!(
+                "plan exceeds {} split units",
+                crate::resource::MAX_SPLIT_COMMITS
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn prepare<B: VcsBackend>(
     backend: &B,
     repository: &Path,
     plan: &Plan,
     options: &ApplyOptions,
 ) -> Result<Prepared, ApplyError> {
+    check_split_count(plan.units.len())?;
     if let Some(gate) = &options.gate {
         crate::gate::process::validate_argv(&gate.argv)
             .map_err(|error| ApplyError::new("usage", 1, error.to_string()))?;
@@ -324,7 +339,7 @@ fn prepare<B: VcsBackend>(
         || backend.signing_default().map_err(ApplyError::backend),
         Ok,
     )?;
-    if options.require_good_signature && !signed {
+    if options.write && options.require_good_signature && !signed {
         return Err(ApplyError::new(
             "policy.contradiction",
             2,
@@ -1207,23 +1222,36 @@ fn ensure_plan_budget<B: VcsBackend>(
     target: &str,
 ) -> Result<(), ApplyError> {
     let retained = retained_output_bytes(prepared, series)?;
-    let mut current = backend.read_commit(plan_oid).map_err(ApplyError::backend)?;
-    for _ in 0..4096 {
+    let mut current_oid = plan_oid.to_owned();
+    for _ in 0..crate::resource::MAX_PROVENANCE_COMMITS {
+        let current = backend
+            .read_commit(&current_oid)
+            .map_err(ApplyError::backend)?;
         let bytes = crate::resource::record_bytes(&current)
             .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
         crate::resource::ensure_retained(retained, bytes)
             .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
-        let Some(parent) = current.parents.first() else {
-            break;
+        let [parent] = current.parents.as_slice() else {
+            return Err(ApplyError::new(
+                "repo.provenance",
+                5,
+                format!("provenance commit {} is not single-parent", current.oid),
+            ));
         };
-        if current.parents.len() != 1 || parent == target {
-            break;
+        if parent == target {
+            return Ok(());
         }
-        let parent = parent.clone();
-        drop(current);
-        current = backend.read_commit(&parent).map_err(ApplyError::backend)?;
+        current_oid = crate::resource::copy_text(parent)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
     }
-    Ok(())
+    Err(ApplyError::new(
+        "repo.resources",
+        5,
+        format!(
+            "provenance parent chain does not reach {target} within {} commits",
+            crate::resource::MAX_PROVENANCE_COMMITS
+        ),
+    ))
 }
 
 pub(crate) fn hunk_edits(
@@ -1345,7 +1373,7 @@ fn publish_series<B: VcsBackend>(
         prepared,
         series,
         &provenance,
-        &prepared.original.oid,
+        &prepared.snapshot.target,
     )?;
     let (reparent_name, reparent_provenance) = if prepared.descendants.is_empty() {
         (None, None)
@@ -1593,17 +1621,21 @@ fn publish<B: VcsBackend>(
     runner: &Signature,
 ) -> Result<(), ApplyError> {
     let edits = publication_edits(backend, publication)?;
-    let result = backend
-        .edit_refs(&edits, runner)
-        .map_err(ApplyError::backend)
-        .and_then(|()| {
-            assert_current(
-                backend,
-                publication.branch,
-                publication.head,
-                publication.allowed_untracked,
-            )
-        });
+    let result = match backend.edit_refs(&edits, runner) {
+        Ok(()) => assert_current(
+            backend,
+            publication.branch,
+            publication.head,
+            publication.allowed_untracked,
+        ),
+        // Only a commit-phase error can have partially written our edits.
+        // A prepare/validation failure grants no ownership of an observed
+        // proposed value: an external writer may have selected it instead.
+        Err(error) if error.code() != "repo.ref_commit" => {
+            return Err(ApplyError::backend(error));
+        }
+        Err(error) => Err(ApplyError::backend(error)),
+    };
     if let Err(mut error) = result {
         rollback_publication(backend, publication, runner, &mut error);
         return Err(error);
@@ -1746,6 +1778,9 @@ fn validate_recovery_ref<B: VcsBackend>(
 
 #[cfg(test)]
 mod publication_tests;
+
+#[cfg(test)]
+mod review_tests;
 
 #[cfg(test)]
 mod tests {

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{MessageStyle, Plan, Policy, Unit};
+use crate::model::{MessageStyle, Plan, Policy, Timestamps, Unit};
 use gitmonger_vcs::Snapshot;
 
 /// Severity of a check finding.
@@ -132,6 +132,32 @@ fn check_impl(
     snapshot: &Snapshot,
     catalog: Option<&crate::hunks::Catalog>,
 ) -> CheckReport {
+    if plan.units.len() > crate::resource::MAX_SPLIT_COMMITS {
+        let changed_paths = snapshot
+            .changes
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect::<BTreeSet<_>>();
+        return CheckReport {
+            findings: vec![finding(
+                "plan.resources",
+                Severity::Error,
+                None,
+                None,
+                format!(
+                    "plan contains {} split units; limit is {}",
+                    plan.units.len(),
+                    crate::resource::MAX_SPLIT_COMMITS
+                ),
+            )],
+            summary: Summary {
+                units: plan.units.len(),
+                paths: changed_paths.len(),
+                assigned: 0,
+            },
+        };
+    }
+
     let effective = crate::range::effective_plan(plan, snapshot);
     let changed_paths = snapshot
         .changes
@@ -152,7 +178,11 @@ fn check_impl(
             "plan contains no units",
         ));
     }
-
+    check_timestamp_policy(
+        plan.meta.timestamps,
+        plan.meta.schedule.as_deref(),
+        &mut findings,
+    );
     let assignments = collect_assignments(plan, catalog, &mut findings);
     check_coverage(&changed_paths, &assignments, &mut findings);
     if let Some(catalog) = catalog {
@@ -194,6 +224,31 @@ fn check_authorship(snapshot: &Snapshot, plan: &Plan, findings: &mut Vec<Finding
             None,
             error.message(),
         ));
+    }
+}
+
+fn check_timestamp_policy(
+    timestamps: Timestamps,
+    schedule: Option<&str>,
+    findings: &mut Vec<Finding>,
+) {
+    match (timestamps, schedule) {
+        (Timestamps::Schedule, Some(path)) if !path.trim().is_empty() => {}
+        (Timestamps::Schedule, _) => findings.push(finding(
+            "plan.schedule",
+            Severity::Error,
+            None,
+            None,
+            "timestamps = schedule requires a non-empty schedule path",
+        )),
+        (Timestamps::Preserve | Timestamps::Now, Some(_)) => findings.push(finding(
+            "plan.schedule",
+            Severity::Error,
+            None,
+            None,
+            "schedule path or contents supplied while timestamps are not set to schedule",
+        )),
+        (Timestamps::Preserve | Timestamps::Now, None) => {}
     }
 }
 

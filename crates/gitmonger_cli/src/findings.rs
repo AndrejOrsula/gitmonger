@@ -563,6 +563,11 @@ const CATALOG: &[CodeExplanation] = &[
         "Inspect the process detail and retry with the repository tools available.",
     ),
     entry(
+        "repo.provenance",
+        "Stored replay provenance is malformed or does not match its claimed source.",
+        "Inspect the provenance chain and use a complete, source-matching replay slot.",
+    ),
+    entry(
         "repo.range_multi_author",
         "A range has multiple authors without an explicit author policy.",
         "Set the range author policy to `head`, `base`, or a valid identity.",
@@ -893,6 +898,7 @@ mod tests {
             "todo.input_utf8",
             "jj.invalid_change_id",
             "repo.descendants",
+            "repo.provenance",
             "verify.reparent",
             "verify.tree_mismatch",
         ] {

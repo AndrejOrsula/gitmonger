@@ -97,7 +97,10 @@ pub fn run() -> std::process::ExitCode {
     match execute(&cli) {
         Ok(code) => std::process::ExitCode::from(code),
         Err(failure) => {
-            let output_command = if command == "plan" && failure.class == ErrorCode::Usage {
+            let output_command = if command == "plan"
+                && failure.class == ErrorCode::Usage
+                && failure.code == "usage"
+            {
                 "usage"
             } else {
                 command
@@ -641,13 +644,14 @@ fn open_repository(path: &Path) -> Result<gitmonger::GitBackend, Failure> {
 }
 
 fn repository_failure(code: &str, message: String) -> Failure {
-    Failure {
-        class: ErrorCode::Repo,
-        code: code.into(),
-        message,
-        findings: Vec::new(),
-        details: serde_json::Value::Null,
-    }
+    let status = if code == "usage" {
+        1
+    } else if code.starts_with("repo.") {
+        5
+    } else {
+        2
+    };
+    Failure::core(code, status, message)
 }
 
 fn operation_details<T: serde::Serialize>(
@@ -695,5 +699,30 @@ fn render_failure(format: Format, command: &str, failure: &Failure) -> ExitCode 
         ExitCode::Usage
     } else {
         error::exit_for(failure.class)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorCode, repository_failure};
+
+    #[test]
+    fn backend_failure_classes_follow_finding_prefixes() {
+        assert_eq!(
+            repository_failure("repo.resources", "repo".into()).class,
+            ErrorCode::Repo
+        );
+        assert_eq!(
+            repository_failure("order.resources", "plan".into()).class,
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            repository_failure("hunk.resources", "plan".into()).class,
+            ErrorCode::Invalid
+        );
+        assert_eq!(
+            repository_failure("usage", "usage".into()).class,
+            ErrorCode::Usage
+        );
     }
 }

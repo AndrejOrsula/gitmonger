@@ -484,12 +484,17 @@ fn apply_undo_write(
     );
     if let Err(error) = edit {
         let mut admin_error = with_findings(AdminError::from(error), &report.findings);
-        restore_after_ref_error(backend, &report.branch, completed, &mut admin_error);
+        preserve_after_failed_publication(backend, &report.branch, completed, &mut admin_error);
         return Err(admin_error);
     }
-    let after = backend
-        .state()
-        .map_err(|error| with_findings(AdminError::from(error), &report.findings))?;
+    let after = match backend.state() {
+        Ok(state) => state,
+        Err(error) => {
+            let mut admin_error = with_findings(AdminError::from(error), &report.findings);
+            rollback_published_undo(backend, &report.branch, completed, &mut admin_error);
+            return Err(admin_error);
+        }
+    };
     if after.branch.as_deref() != Some(report.branch.as_str())
         || after.head.as_deref() != Some(completed.backup.oid.as_str())
         || after.dirty
@@ -499,14 +504,45 @@ fn apply_undo_write(
             "branch or working copy changed after undo publication",
         );
         error.findings.clone_from(&report.findings);
-        restore_after_ref_error(backend, &report.branch, completed, &mut error);
+        rollback_published_undo(backend, &report.branch, completed, &mut error);
         return Err(error);
     }
     report.applied = true;
     Ok(())
 }
 
-fn restore_after_ref_error(
+fn preserve_after_failed_publication(
+    backend: &mut Writer,
+    branch: &str,
+    completed: &Completed,
+    error: &mut AdminError,
+) {
+    match backend.ref_value(branch) {
+        Ok(Some(current)) if current == completed.run.oid => {
+            restore_working_tree(backend, completed, error);
+        }
+        Ok(Some(current)) => {
+            let _ = write!(
+                error.message,
+                "; branch {branch} now names {current} without confirmed publication ownership; ref and working tree left untouched"
+            );
+        }
+        Ok(None) => {
+            let _ = write!(
+                error.message,
+                "; branch {branch} disappeared; ref and working tree left untouched"
+            );
+        }
+        Err(failure) => {
+            let _ = write!(
+                error.message,
+                "; cannot inspect branch {branch}: {failure}; working tree left untouched"
+            );
+        }
+    }
+}
+
+fn rollback_published_undo(
     backend: &mut Writer,
     branch: &str,
     completed: &Completed,
@@ -550,8 +586,12 @@ fn restore_after_ref_error(
         }
     }
 
+    restore_working_tree(backend, completed, error);
+}
+
+fn restore_working_tree(backend: &mut Writer, completed: &Completed, error: &mut AdminError) {
     // `read-tree` itself refuses tracked or untracked changes, so this call
-    // cannot overwrite new user dirt introduced during the failed CAS.
+    // cannot overwrite new user dirt introduced during recovery.
     if let Err(failure) = backend.checkout_tree(&completed.backup.oid, &completed.run.oid) {
         let _ = write!(error.message, "; cannot restore working tree: {failure}");
     }
@@ -1074,7 +1114,7 @@ fn commit_message(unit: &crate::Unit) -> String {
 
 fn reaches<B: VcsBackend>(backend: &B, start: &str, target: &str) -> Result<bool, String> {
     let mut current_oid = start.to_owned();
-    for _ in 0..4096 {
+    for _ in 0..crate::resource::MAX_PROVENANCE_COMMITS {
         let current = backend
             .read_commit(&current_oid)
             .map_err(|error| error.to_string())?;
@@ -1099,7 +1139,10 @@ fn reaches<B: VcsBackend>(backend: &B, start: &str, target: &str) -> Result<bool
         drop(current);
         current_oid = parent;
     }
-    Err("provenance parent chain exceeds safety bound".to_owned())
+    Err(format!(
+        "provenance parent chain exceeds {}-commit safety bound",
+        crate::resource::MAX_PROVENANCE_COMMITS
+    ))
 }
 
 fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminError> {

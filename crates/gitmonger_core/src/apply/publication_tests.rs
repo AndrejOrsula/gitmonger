@@ -4,10 +4,13 @@ use super::*;
 use gitmonger_vcs::write::{CommitRecord, Published, RefValue, RepoState};
 use std::collections::BTreeMap;
 
+#[derive(Default)]
 struct References {
     values: BTreeMap<String, String>,
     fail_after: Option<usize>,
     concurrent_plan: bool,
+    external_before_prepare: Option<(String, String)>,
+    dirty_after_publication: bool,
 }
 
 macro_rules! unused_backend_operation {
@@ -43,7 +46,7 @@ impl VcsBackend for References {
         Ok(RepoState {
             branch: Some("refs/heads/main".into()),
             head: self.values.get("refs/heads/main").cloned(),
-            dirty: false,
+            dirty: self.dirty_after_publication,
         })
     }
 
@@ -64,6 +67,9 @@ impl VcsBackend for References {
     }
 
     fn edit_refs(&mut self, edits: &[RefEdit], _: &Signature) -> Result<(), BackendError> {
+        if let Some((name, oid)) = self.external_before_prepare.take() {
+            self.values.insert(name, oid);
+        }
         for edit in edits {
             if self.values.get(&edit.name) != edit.expected.as_ref() {
                 return Err(BackendError::new(
@@ -158,6 +164,7 @@ fn publication_failure_restores_its_refs_at_each_boundary() {
                 values,
                 fail_after: Some(boundary),
                 concurrent_plan: false,
+                ..References::default()
             };
             let error = publish(&mut backend, &publication(previous), &runner())
                 .expect_err("injected failure");
@@ -187,6 +194,7 @@ fn reparent_publication_failure_restores_all_refs_at_each_boundary() {
                 values,
                 fail_after: Some(boundary),
                 concurrent_plan: false,
+                ..References::default()
             };
             let error = publish(&mut backend, &reparent_publication(previous), &runner())
                 .expect_err("injected publication failure");
@@ -209,6 +217,7 @@ fn publication_cleanup_preserves_a_concurrent_provenance_change() {
         ]),
         fail_after: Some(1),
         concurrent_plan: true,
+        ..References::default()
     };
     publish(&mut backend, &publication(None), &runner()).expect_err("injected failure");
     assert_eq!(
@@ -232,9 +241,60 @@ fn post_write_backup_reservation_failure_does_not_leak_slots() {
         values,
         fail_after: Some(1),
         concurrent_plan: false,
+        ..References::default()
     };
     let error = reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
         .expect_err("reservation failure must abort instead of retrying its own ref");
     assert_eq!(error.code(), "repo.ref_commit");
+    assert_eq!(backend.values, before);
+}
+
+#[test]
+fn publication_prepare_failure_preserves_external_new_values() {
+    for (name, external) in [
+        ("refs/heads/main", "result"),
+        ("refs/gitmonger/plans/source", "provenance"),
+        ("refs/gitmonger/reparents/main/7", "receipt"),
+    ] {
+        for previous in [None, Some("previous".to_owned())] {
+            let mut values = BTreeMap::from([
+                ("refs/heads/main".into(), "source".into()),
+                ("refs/gitmonger/backup/main/7".into(), "source".into()),
+                ("refs/gitmonger/run/main/7".into(), "result".into()),
+            ]);
+            if let Some(previous) = &previous {
+                values.insert("refs/gitmonger/plans/source".into(), previous.clone());
+            }
+            let mut expected = values.clone();
+            expected.insert(name.into(), external.into());
+            let mut backend = References {
+                values,
+                external_before_prepare: Some((name.into(), external.into())),
+                ..References::default()
+            };
+            let error = publish(&mut backend, &reparent_publication(previous), &runner())
+                .expect_err("external selection must fail reference preparation");
+            assert_eq!(error.code(), "repo.ref_prepare");
+            assert_eq!(backend.values, expected, "external selection of {name}");
+        }
+    }
+}
+
+#[test]
+fn publication_postcondition_failure_restores_completed_writes() {
+    let values = BTreeMap::from([
+        ("refs/heads/main".into(), "source".into()),
+        ("refs/gitmonger/backup/main/7".into(), "source".into()),
+        ("refs/gitmonger/run/main/7".into(), "result".into()),
+    ]);
+    let before = values.clone();
+    let mut backend = References {
+        values,
+        dirty_after_publication: true,
+        ..References::default()
+    };
+    let error = publish(&mut backend, &reparent_publication(None), &runner())
+        .expect_err("dirty postcondition must roll back completed publication");
+    assert_eq!(error.code(), "repo.dirty");
     assert_eq!(backend.values, before);
 }
