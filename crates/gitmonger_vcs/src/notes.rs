@@ -2,10 +2,12 @@
 
 use std::fmt::Display;
 
-use crate::write::{BackendError, Signature, Storage, Writer};
+use crate::write::{BackendError, MAX_COMMIT_BYTES, Signature, Storage, Writer};
 
 /// The notes namespace is intentionally fixed so cache entries are easy to inspect.
 const GATE_NOTES_REF: &str = "refs/notes/gitmonger/gate";
+/// Maximum serialized gate-cache note accepted from the repository.
+const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A snapshot of the notes ref used for compare-and-swap publication.
 struct NotesSnapshot {
@@ -33,11 +35,12 @@ impl Writer {
         else {
             return Ok(None);
         };
-        let note = self
-            .repo
-            .find_blob(note_blob)
-            .map_err(|source| notes_error("could not read gate note blob", source))?;
-        Ok(Some(note.data.clone()))
+        let note = match self.read_blob_bounded(&note_blob.to_string(), MAX_NOTE_BYTES) {
+            Ok(note) => note,
+            Err(error) if error.code() == "repo.resources" => return Err(error),
+            Err(error) => return Err(notes_error("could not read gate note blob", error)),
+        };
+        Ok(Some(note))
     }
 
     /// Replace the raw gate-cache note associated with an exact tree object.
@@ -78,17 +81,17 @@ impl Writer {
                 message: format!("invalid tree object id `{value}`: {source}"),
             }
         })?;
-        let object = self
+        let header = self
             .repo
-            .find_object(oid)
+            .find_header(oid)
             .map_err(|source| BackendError::InvalidObject {
                 oid: value.to_owned(),
                 message: format!("tree `{value}` could not be read: {source}"),
             })?;
-        if object.kind != gix::objs::Kind::Tree {
+        if header.kind() != gix::objs::Kind::Tree {
             return Err(BackendError::InvalidObject {
                 oid: value.to_owned(),
-                message: format!("object `{value}` is {}, expected tree", object.kind),
+                message: format!("object `{value}` is {}, expected tree", header.kind()),
             });
         }
         Ok(oid)
@@ -122,10 +125,29 @@ impl Writer {
                 ));
             }
         };
+        let header = self
+            .repo
+            .find_header(parent)
+            .map_err(|source| notes_error("gate notes reference does not name a commit", source))?;
+        if header.size() > MAX_COMMIT_BYTES {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "gate notes commit `{parent}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
+                    header.size()
+                ),
+            ));
+        }
+        if header.kind() != gix::objs::Kind::Commit {
+            return Err(notes_error(
+                "gate notes reference does not name a commit",
+                format!("object `{parent}` is {}, expected commit", header.kind()),
+            ));
+        }
         let root_tree = self
             .repo
             .find_commit(parent)
-            .map_err(|source| notes_error("gate notes reference does not name a commit", source))?
+            .map_err(|source| notes_error("could not read gate notes tree", source))?
             .tree_id()
             .map_err(|source| notes_error("could not read gate notes tree", source))?
             .detach();

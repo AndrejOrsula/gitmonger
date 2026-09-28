@@ -377,6 +377,44 @@ fn assert_log_reports_good(
     Ok(())
 }
 
+fn assert_runtime_status(
+    repository: &GitRepository,
+    commit: ObjectId,
+    signer: &Signer,
+    expected: &str,
+) -> Result {
+    // A child keeps GNUPGHOME local to this fixture while testing the production
+    // reader with the same trust configuration as the independent Git oracle.
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", "runtime_signature_reader_child", "--nocapture"])
+        .env("GITMONGER_SIGNATURE_REPO", repository.path())
+        .env("GITMONGER_SIGNATURE_OID", commit.to_string())
+        .env("GITMONGER_SIGNATURE_EXPECTED", expected);
+    if let Signer::OpenPgp { home, .. } = signer {
+        command.env("GNUPGHOME", home.path());
+    }
+    run(&mut command)?;
+    Ok(())
+}
+
+#[test]
+fn runtime_signature_reader_child() -> Result {
+    use gitmonger_vcs::VcsBackend as _;
+
+    let Some(path) = std::env::var_os("GITMONGER_SIGNATURE_REPO") else {
+        return Ok(());
+    };
+    let commit = std::env::var("GITMONGER_SIGNATURE_OID")?;
+    let expected = std::env::var("GITMONGER_SIGNATURE_EXPECTED")?;
+    let writer = gitmonger_vcs::Writer::open(Path::new(&path), gitmonger_vcs::Storage::Memory)?;
+    let actual = writer.signature_state(&commit)?;
+    if actual.to_string() != expected {
+        return Err(format!("production signature status {actual}, expected {expected}").into());
+    }
+    Ok(())
+}
+
 fn compare_paths(
     signer: &Signer,
     allow_ssh: bool,
@@ -412,6 +450,11 @@ fn compare_paths(
     if require_good_log {
         assert_log_reports_good(&repository, native_commit, signer)?;
         assert_log_reports_good(&repository, git_commit, signer)?;
+    }
+
+    repository.git(&["config", "log.showSignature", "true"])?;
+    for commit in [native_commit, git_commit] {
+        assert_runtime_status(&repository, commit, signer, &native_status)?;
     }
 
     let source_payload = payload(&repository, source)?;

@@ -10,7 +10,8 @@ use thiserror::Error as ThisError;
 use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeEntry};
 use crate::{CheckoutState, Dirty, GateLock};
 
-const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
+/// Shared object-header limit for commit metadata reads.
+pub(crate) const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TAG_DEPTH: usize = 64;
 
 /// Selects whether object writes are persisted to the repository.
@@ -1843,7 +1844,19 @@ impl VcsBackend for Writer {
     fn signature_state(&self, oid: &str) -> Result<char, BackendError> {
         let object = Self::object_id(oid)?;
         let mut command = self.git_command();
-        command.args(["show", "-s", "--format=%G?", &object.to_string()]);
+        // Audit this object's bytes, not a refs/replace substitute. Display
+        // diagnostics can start with "Good" even when the actual status is U.
+        command.args([
+            "--no-replace-objects",
+            "show",
+            "--no-show-signature",
+            "--no-notes",
+            "--no-color",
+            "-s",
+            "--format=%G?",
+            &object.to_string(),
+            "--",
+        ]);
         let display = format!("{command:?}");
         let output = command.output().map_err(|source| BackendError::Process {
             message: format!("could not run {display}: {source}"),
@@ -1857,16 +1870,12 @@ impl VcsBackend for Writer {
                 ),
             });
         }
-        let value = String::from_utf8(output.stdout).map_err(|source| BackendError::Process {
-            message: format!("{display} returned non-UTF-8 status: {source}"),
-        })?;
-        value
-            .trim()
-            .chars()
-            .next()
-            .ok_or_else(|| BackendError::Process {
-                message: format!("{display} returned no signature status"),
-            })
+        parse_signature_status(&output.stdout).ok_or_else(|| BackendError::Process {
+            message: format!(
+                "{display} returned malformed signature status: {:?}",
+                String::from_utf8_lossy(&output.stdout)
+            ),
+        })
     }
 
     fn ref_value(&self, name: &str) -> Result<Option<String>, BackendError> {
@@ -2049,6 +2058,20 @@ struct EntryInfo {
 
 type TreeChange = (String, Option<EntryInfo>, Option<EntryInfo>);
 
+fn parse_signature_status(output: &[u8]) -> Option<char> {
+    match output {
+        [status, b'\n'] | [status, b'\r', b'\n']
+            if matches!(
+                status,
+                b'G' | b'B' | b'U' | b'X' | b'Y' | b'R' | b'E' | b'N'
+            ) =>
+        {
+            Some(char::from(*status))
+        }
+        _ => None,
+    }
+}
+
 fn path_depth(path: &str) -> usize {
     path.bytes().filter(|byte| *byte == b'/').count()
 }
@@ -2100,7 +2123,41 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{TreeEntry, serialized_tree_entry_bytes};
+    use super::{TreeEntry, parse_signature_status, serialized_tree_entry_bytes};
+
+    #[test]
+    fn signature_status_accepts_only_one_documented_code_with_a_line_terminator() {
+        for status in b"GBUXYREN" {
+            assert_eq!(
+                parse_signature_status(&[*status, b'\n']),
+                Some(char::from(*status))
+            );
+            assert_eq!(
+                parse_signature_status(&[*status, b'\r', b'\n']),
+                Some(char::from(*status))
+            );
+        }
+    }
+
+    #[test]
+    fn signature_status_rejects_display_text_unknown_codes_and_extra_records() {
+        for output in [
+            b"".as_slice(),
+            b"G",
+            b" G\n",
+            b"G \n",
+            b"G\n\n",
+            b"G\nU\n",
+            b"?\n",
+            b"g\n",
+            b"\xff\n",
+            b"Good \"git\" signature\nNo principal matched.\nU\n",
+            b"gpg: Good signature\nG\n",
+            b"\x1b[32mG\x1b[0m\n",
+        ] {
+            assert_eq!(parse_signature_status(output), None, "{output:?}");
+        }
+    }
 
     #[test]
     fn serialized_tree_entry_size_supports_sha1_sha256_and_custom_hex() {
