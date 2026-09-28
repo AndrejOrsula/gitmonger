@@ -412,12 +412,20 @@ fn rust(path: &str, reference: &ModuleRef, paths: &BTreeSet<&str>) -> (BTreeSet<
 
 fn python(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
     let dots = module.bytes().take_while(|byte| *byte == b'.').count();
-    let mut directory = parent(path);
-    for _ in 1..dots {
-        if directory.is_empty() {
+    // Relative imports cannot climb past the repository or a known `src/` root.
+    let root = python_source_root(path, paths);
+    let mut directory = parent(path).to_owned();
+    if dots > 0 {
+        if directory == root {
             return (BTreeSet::new(), true);
         }
-        directory = parent(directory);
+        for _ in 1..dots {
+            let next = parent(&directory);
+            if next == root {
+                return (BTreeSet::new(), true);
+            }
+            directory = next.into();
+        }
     }
     let module = module.trim_start_matches('.');
     let module_path = module.replace('.', "/");
@@ -427,7 +435,7 @@ fn python(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>
         if let Some(candidate) = join("src", &module_path) {
             bases.push(candidate);
         }
-    } else if let Some(candidate) = join(directory, &module_path) {
+    } else if let Some(candidate) = join(&directory, &module_path) {
         bases.push(candidate);
     }
     let suffixes: &[&str] = if module.is_empty() {
@@ -442,6 +450,14 @@ fn python(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>
     };
     // A relative package marker can name a namespace package without a file.
     (found, dots > 0 && !module.is_empty())
+}
+
+fn python_source_root(path: &str, paths: &BTreeSet<&str>) -> String {
+    if path.starts_with("src/") && !paths.contains("src/__init__.py") {
+        "src".into()
+    } else {
+        String::new()
+    }
 }
 
 fn all_matches(bases: &[String], suffixes: &[&str], paths: &BTreeSet<&str>) -> BTreeSet<String> {
@@ -543,6 +559,9 @@ fn include(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String
         .strip_prefix('"')
         .and_then(|text| text.strip_suffix('"'))
         .unwrap_or(module);
+    if module.starts_with('/') {
+        return (BTreeSet::new(), false);
+    }
     let mut bases = Vec::new();
     if let Some(candidate) = join(parent(path), module) {
         bases.push(candidate);
