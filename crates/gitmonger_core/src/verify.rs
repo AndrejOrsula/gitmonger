@@ -14,19 +14,21 @@ use thiserror::Error;
 
 use crate::check::{Finding, Severity, Summary};
 use crate::model::{self, Plan, PlanFormat};
+use crate::resource::MAX_SPLIT_COMMITS;
 use crate::signature::{SignatureDisposition, classify_signature};
 use gitmonger_vcs::{
     BackendError, ChangedEntry, HunkEdit, Storage, TextEdit, TreeEntry, VcsBackend, Writer,
 };
 
+mod repeated_text;
+
 const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
-const MAX_SPLIT_COMMITS: usize = 100_000;
 const MAX_DESCENDANT_COMMITS: usize = 4096;
 const MAX_OUTPUT_COMMITS: usize = MAX_SPLIT_COMMITS + MAX_DESCENDANT_COMMITS;
 #[cfg(test)]
 const MAX_COMMIT_OBJECT_BYTES: usize = crate::resource::MAX_COMMIT_OBJECT_BYTES;
 const PROVENANCE_BLOB_LIMIT: usize = crate::resource::MAX_RETAINED_COMMIT_BYTES;
-const REPEATED_BLOB_LIMIT: usize = 16 * 1024 * 1024;
+const REPEATED_ENDPOINT_BLOB_LIMIT: usize = 16 * 1024 * 1024;
 /// Maximum uncompressed bytes admitted for one foreign tree object.
 const MAX_TREE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum tree entries visited while comparing one pair of foreign trees.
@@ -1780,8 +1782,26 @@ fn audit_coverage<B: VcsBackend>(
             continue;
         }
 
-        let base_bytes = read_entry_bytes(backend, source.before.as_ref(), REPEATED_BLOB_LIMIT)?;
-        let audit = audit_repeated_text(backend, &base_bytes, changes)?;
+        let base_bytes = read_entry_bytes(
+            backend,
+            source.before.as_ref(),
+            REPEATED_ENDPOINT_BLOB_LIMIT,
+        )?;
+        let target_bytes =
+            read_entry_bytes(backend, source.after.as_ref(), REPEATED_ENDPOINT_BLOB_LIMIT)?;
+        // A hunk subset can add target content before removing base content.
+        // Bound intermediate reads by both endpoints, not either one alone.
+        let intermediate_limit = base_bytes
+            .len()
+            .checked_add(target_bytes.len())
+            .ok_or_else(|| allocation_error("combined endpoint blob length overflow"))?;
+        let audit = audit_repeated_text(
+            backend,
+            &base_bytes,
+            &target_bytes,
+            changes,
+            intermediate_limit,
+        )?;
         if audit.overlap {
             findings.push(finding(
                 "coverage.duplicate",
@@ -1845,7 +1865,9 @@ struct RepeatedAudit {
 fn audit_repeated_text<B: VcsBackend>(
     backend: &B,
     base_bytes: &[u8],
+    target_bytes: &[u8],
     changes: &[CommitPathChange],
+    intermediate_limit: usize,
 ) -> Result<RepeatedAudit, VerifyError> {
     let base_line_count = gitmonger_vcs::line_count(base_bytes);
     let mut scripts = Vec::new();
@@ -1853,8 +1875,8 @@ fn audit_repeated_text<B: VcsBackend>(
         .try_reserve(changes.len())
         .map_err(|error| allocation_error(&format!("stable hunk scripts: {error}")))?;
     for change in changes {
-        let before = read_entry_bytes(backend, change.before.as_ref(), REPEATED_BLOB_LIMIT)?;
-        let after = read_entry_bytes(backend, change.after.as_ref(), REPEATED_BLOB_LIMIT)?;
+        let before = read_entry_bytes(backend, change.before.as_ref(), intermediate_limit)?;
+        let after = read_entry_bytes(backend, change.after.as_ref(), intermediate_limit)?;
         let edits = match gitmonger_vcs::line_edits(&before, &after) {
             Ok(edits) => edits,
             Err(gitmonger_vcs::DiffError::Binary) => {
@@ -1869,7 +1891,49 @@ fn audit_repeated_text<B: VcsBackend>(
         };
         scripts.push(edits);
     }
-    audit_stable_scripts(base_line_count, &scripts)
+    let mut audit = audit_stable_scripts(base_line_count, &scripts)?;
+    // Scripts omit commits that do not touch this path. Translate their local
+    // ordinal before exposing it as a unit in the complete output range.
+    audit.commit = audit
+        .commit
+        .and_then(|position| position.checked_sub(1))
+        .and_then(|index| changes.get(index))
+        .map(|change| change.commit);
+    drop(scripts);
+    if audit.overlap
+        && canonical_hunk_series(
+            backend,
+            base_bytes,
+            target_bytes,
+            changes,
+            intermediate_limit,
+        )?
+    {
+        return Ok(RepeatedAudit {
+            overlap: false,
+            commit: None,
+        });
+    }
+    Ok(audit)
+}
+
+fn canonical_hunk_series<B: VcsBackend>(
+    backend: &B,
+    base_bytes: &[u8],
+    target_bytes: &[u8],
+    changes: &[CommitPathChange],
+    intermediate_limit: usize,
+) -> Result<bool, VerifyError> {
+    let Some(mut proof) = repeated_text::CanonicalAudit::new(base_bytes, target_bytes)? else {
+        return Ok(false);
+    };
+    for change in changes {
+        let after = read_entry_bytes(backend, change.after.as_ref(), intermediate_limit)?;
+        if !proof.advance(&after)? {
+            return Ok(false);
+        }
+    }
+    Ok(proof.complete())
 }
 
 fn audit_stable_scripts(
@@ -2286,8 +2350,7 @@ fn compare_plan<B: VcsBackend>(
     }
     let mut selected = BTreeMap::new();
     for (index, (unit, record)) in plan.units.iter().zip(records).enumerate() {
-        let (subject, body) = split_commit_message(&record.message);
-        if unit.message != subject || unit.body.as_deref().unwrap_or_default() != body {
+        if !canonical_commit_message_matches(unit, &record.message) {
             drift.push(format!(
                 "unit {} message or body differs from commit {}",
                 index + 1,
@@ -2388,15 +2451,28 @@ fn unit_paths(unit: &crate::model::Unit) -> BTreeSet<String> {
         .collect()
 }
 
-fn split_commit_message(message: &str) -> (String, String) {
-    let message = message.trim_end_matches(['\r', '\n']);
-    let Some((subject, body)) = message.split_once('\n') else {
-        return (message.to_owned(), String::new());
+fn canonical_commit_message_matches(unit: &crate::model::Unit, actual: &str) -> bool {
+    let Some(rest) = actual.strip_prefix(&unit.message) else {
+        return false;
     };
-    (
-        subject.trim_end_matches('\r').to_owned(),
-        body.strip_prefix('\n').unwrap_or(body).to_owned(),
-    )
+    let Some(body) = unit.body.as_deref() else {
+        return if unit.message.ends_with('\n') {
+            rest.is_empty()
+        } else {
+            rest == "\n"
+        };
+    };
+    let Some(body_part) = rest.strip_prefix("\n\n") else {
+        return false;
+    };
+    if body.is_empty() {
+        return body_part.is_empty();
+    }
+    if body.ends_with('\n') {
+        body_part == body
+    } else {
+        body_part.strip_suffix('\n') == Some(body)
+    }
 }
 
 fn append_plan_drift(findings: &mut Vec<Finding>, details: Vec<String>) {
@@ -2467,8 +2543,8 @@ mod tests {
     use super::{
         MAX_COMMIT_OBJECT_BYTES, MAX_OUTPUT_COMMITS, MAX_TREE_ENTRY_VISITS,
         MAX_TREE_EVIDENCE_BYTES, RetainedEvidenceBudget, TreeTraversalBudget, VerifyOptions,
-        VerifyReport, flatten_tree, linear_range, parse_range, split_commit_message, tree_changes,
-        validate_commit_record,
+        VerifyReport, canonical_commit_message_matches, flatten_tree, linear_range, parse_range,
+        tree_changes, validate_commit_record,
     };
     use crate::check::{Finding, Severity, Summary};
     use gitmonger_fixtures::GitRepository;
@@ -2841,15 +2917,29 @@ mod tests {
     }
 
     #[test]
-    fn commit_message_split_matches_subject_and_optional_body() {
-        assert_eq!(
-            split_commit_message("subject\n\nbody\n"),
-            ("subject".to_owned(), "body".to_owned())
-        );
-        assert_eq!(
-            split_commit_message("subject"),
-            ("subject".to_owned(), String::new())
-        );
+    fn commit_message_match_preserves_canonical_trailing_newline() {
+        let unit = crate::model::Unit {
+            message: "subject".to_owned(),
+            body: Some("body\n".to_owned()),
+            paths: Vec::new(),
+            hunks: Vec::new(),
+        };
+        assert!(canonical_commit_message_matches(&unit, "subject\n\nbody\n"));
+        assert!(!canonical_commit_message_matches(&unit, "subject\n\nbody"));
+        let malformed_subject = crate::model::Unit {
+            message: "subject\n".to_owned(),
+            body: None,
+            paths: Vec::new(),
+            hunks: Vec::new(),
+        };
+        assert!(canonical_commit_message_matches(
+            &malformed_subject,
+            "subject\n"
+        ));
+        assert!(!canonical_commit_message_matches(
+            &malformed_subject,
+            "subject\n\n"
+        ));
     }
 
     #[test]

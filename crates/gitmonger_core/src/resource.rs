@@ -4,6 +4,8 @@ use gitmonger_vcs::{CommitRecord, Signature};
 
 pub(crate) const MAX_COMMIT_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RETAINED_COMMIT_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_SPLIT_COMMITS: usize = 100_000;
+pub(crate) const MAX_PROVENANCE_COMMITS: usize = 4096;
 
 pub(crate) fn copy_text(text: &str) -> Result<String, String> {
     let mut copied = String::new();
