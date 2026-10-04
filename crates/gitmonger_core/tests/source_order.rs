@@ -160,7 +160,10 @@ mod tests {
             .expect("target");
         let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
             .expect("analysis");
-        assert!(analysis.dependencies.is_empty());
+        assert_eq!(
+            analysis.dependencies,
+            [] as [gitmonger_core::order::PathDependency; 0]
+        );
         assert!(
             analysis
                 .findings
@@ -233,7 +236,10 @@ mod tests {
 
         let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
             .expect("analysis");
-        assert!(analysis.dependencies.is_empty());
+        assert_eq!(
+            analysis.dependencies,
+            [] as [gitmonger_core::order::PathDependency; 0]
+        );
         assert!(analysis.findings.iter().any(|finding| {
             finding.code == "order.unresolved"
                 && finding.message.contains("multiple endpoint candidates")

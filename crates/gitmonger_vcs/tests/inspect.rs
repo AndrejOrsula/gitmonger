@@ -69,7 +69,7 @@ fn inspect_discovers_nested_repositories_and_peels_annotated_tags() -> Result<()
     assert_eq!(snapshot.parent_count, 1);
     assert!(!snapshot.dirty);
     assert_eq!(snapshot.subjects, ["target", "base"]);
-    assert!(snapshot.renames.is_empty());
+    assert_eq!(snapshot.renames, [] as [(String, String); 0]);
     assert_eq!(
         path_set(snapshot.changes.iter().map(|change| change.path.clone())),
         path_set(["node".to_owned(), "node/child".to_owned()]),
@@ -233,7 +233,7 @@ fn inspect_errors_are_stable_and_explicit() -> Result<(), Box<dyn StdError>> {
 
     let root_error = backend.inspect(&root, "auto").expect_err("root auto base");
     assert_eq!(root_error.code(), "repo.root_target");
-    assert!(!root_error.message().is_empty());
+    assert_ne!(root_error.message(), "");
 
     let invalid = backend
         .inspect("does-not-exist", "auto")

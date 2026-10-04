@@ -1159,8 +1159,14 @@ mod tests {
             parse_final_trailers("Body\n\nCo-Authored-By: A\n continuation"),
             vec!["co-authored-by"]
         );
-        assert!(parse_final_trailers("Body\nCo-Authored-By: A").is_empty());
-        assert!(parse_final_trailers("A body line: with a colon").is_empty());
+        assert_eq!(
+            parse_final_trailers("Body\nCo-Authored-By: A"),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            parse_final_trailers("A body line: with a colon"),
+            [] as [String; 0]
+        );
     }
 
     #[test]

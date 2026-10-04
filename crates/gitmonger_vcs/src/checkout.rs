@@ -1212,8 +1212,8 @@ mod tests {
 
             let writer = Writer::open(repository.path(), Storage::Persistent)?;
             let dirty = writer.dirtied_against(&base)?;
-            assert!(dirty.tracked.is_empty());
-            assert!(dirty.untracked.is_empty());
+            assert_eq!(dirty.tracked, [] as [std::path::PathBuf; 0]);
+            assert_eq!(dirty.untracked, [] as [std::path::PathBuf; 0]);
             assert_eq!(repository.head_oid()?, target);
             Ok(())
         })()

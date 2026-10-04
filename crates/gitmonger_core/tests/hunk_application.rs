@@ -113,11 +113,9 @@ mod tests {
             "{:?}",
             gate.findings
         );
-        assert!(
-            repository
-                .git(&["status", "--porcelain"])
-                .expect("status")
-                .is_empty()
+        assert_eq!(
+            repository.git(&["status", "--porcelain"]).expect("status"),
+            ""
         );
     }
 

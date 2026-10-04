@@ -589,7 +589,7 @@ mod tests {
         assert_eq!(plan.meta.timestamps, Timestamps::Preserve);
         assert_eq!(plan.policy, Policy::default());
         assert_eq!(plan.units[0].body, None);
-        assert!(plan.units[0].hunks.is_empty());
+        assert_eq!(plan.units[0].hunks, [] as [Hunk; 0]);
     }
 
     #[test]

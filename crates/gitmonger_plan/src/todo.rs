@@ -669,7 +669,10 @@ mod tests {
             .oid
             .clone();
         assert_eq!(matching_sources(&source, &second), vec![1]);
-        assert!(matching_sources(&source, "not-a-revision").is_empty());
+        assert_eq!(
+            matching_sources(&source, "not-a-revision"),
+            [] as [usize; 0]
+        );
     }
 
     #[test]

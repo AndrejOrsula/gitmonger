@@ -439,12 +439,12 @@ if Path("new.txt").exists():
                 "refs/gitmonger/run/",
                 "refs/gitmonger/reparents/",
             ] {
-                assert!(
+                assert_eq!(
                     fixture
                         .repository
                         .git(&["for-each-ref", "--format=%(refname)", prefix])?
-                        .trim()
-                        .is_empty()
+                        .trim(),
+                    ""
                 );
             }
             Ok(())
@@ -503,7 +503,7 @@ if Path("new.txt").exists():
                 },
             )?;
             assert!(verification.matches, "{:?}", verification.findings);
-            assert!(verification.findings.is_empty());
+            assert_eq!(verification.findings, [] as [gitmonger_core::Finding; 0]);
             Ok(())
         })();
         assert!(result.is_ok(), "{result:?}");

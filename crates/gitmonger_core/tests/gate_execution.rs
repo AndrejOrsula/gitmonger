@@ -619,7 +619,7 @@ if stage in fail:
             files(fixture.repository.path()).expect("after files"),
             before_files
         );
-        assert!(log.stages().is_empty());
+        assert_eq!(log.stages(), [] as [i32; 0]);
     }
 
     #[test]
@@ -648,7 +648,7 @@ if stage in fail:
             files(fixture.repository.path()).expect("after files"),
             before_files
         );
-        assert!(log.stages().is_empty());
+        assert_eq!(log.stages(), [] as [i32; 0]);
     }
 
     #[test]

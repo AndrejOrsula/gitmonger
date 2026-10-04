@@ -485,7 +485,7 @@ mod tests {
         };
         assert_eq!(first, second);
         assert_eq!(first.order, vec![0, 1, 2, 3, 4, 5]);
-        assert!(first.cycles.is_empty());
+        assert_eq!(first.cycles, [] as [Vec<usize>; 0]);
     }
 
     #[test]
@@ -494,7 +494,7 @@ mod tests {
         assert!(result.is_ok());
         let Ok(result) = result else { return };
         assert_eq!(result.order, vec![0, 1, 2]);
-        assert!(result.cycles.is_empty());
+        assert_eq!(result.cycles, [] as [Vec<usize>; 0]);
     }
 
     #[test]
@@ -523,6 +523,6 @@ mod tests {
         let Ok(result) = result else { return };
         assert_eq!(result.order.len(), nodes);
         assert_eq!(result.order, (0..nodes).collect::<Vec<_>>());
-        assert!(result.cycles.is_empty());
+        assert_eq!(result.cycles, [] as [Vec<usize>; 0]);
     }
 }

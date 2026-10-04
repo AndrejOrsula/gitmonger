@@ -28,7 +28,10 @@ fn python_relative_import_above_top_level_has_no_repository_edge() {
 
     let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
 
-    assert!(analysis.dependencies.is_empty());
+    assert_eq!(
+        analysis.dependencies,
+        [] as [gitmonger_core::order::PathDependency; 0]
+    );
     assert!(analysis.findings.iter().any(|finding| {
         finding.code == "order.unresolved"
             && finding.path.as_deref() == Some("pkg/api.py")

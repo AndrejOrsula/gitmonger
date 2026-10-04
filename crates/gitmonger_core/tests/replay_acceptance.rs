@@ -85,11 +85,9 @@ fn reference_series_publishes_only_after_tree_identity_and_keeps_provenance() {
         model::parse(&stored, PlanFormat::Toml).expect("stored plan parses"),
         plan
     );
-    assert!(
-        repository
-            .git(&["status", "--porcelain"])
-            .expect("status")
-            .is_empty()
+    assert_eq!(
+        repository.git(&["status", "--porcelain"]).expect("status"),
+        ""
     );
 }
 

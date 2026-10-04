@@ -858,7 +858,7 @@ mod tests {
 
     #[test]
     fn catalog_is_bounded_sorted_unique_and_nonempty() {
-        assert!(!catalog().is_empty());
+        assert_ne!(catalog(), []);
         assert!(
             catalog()
                 .windows(2)

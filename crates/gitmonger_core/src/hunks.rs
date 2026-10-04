@@ -555,7 +555,7 @@ mod tests {
         let catalog = Catalog::read(&backend, &snapshot).expect("catalog");
         let lib = catalog.paths.get("lib.rs").expect("lib path");
         assert!(lib.text.is_none());
-        assert!(lib.info.hunks.is_empty());
+        assert_eq!(lib.info.hunks, [] as [HunkInfo; 0]);
         assert!(
             lib.info
                 .unavailable
@@ -594,7 +594,7 @@ mod tests {
                 .expect("head after")
         );
         let value = serde_json::to_value(report).expect("report JSON");
-        assert!(value["findings"].as_array().expect("findings").is_empty());
+        assert_eq!(value["findings"], serde_json::json!([]));
         let lib = value["paths"]
             .as_array()
             .expect("paths")

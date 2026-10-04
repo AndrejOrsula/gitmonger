@@ -598,7 +598,7 @@ mod tests {
         );
         assert!(!evidence.complete);
         assert!(evidence.sources.is_empty());
-        assert!(evidence.failures.is_empty());
+        assert_eq!(evidence.failures, [] as [super::ProbeFailure; 0]);
         assert!(
             evidence
                 .reason

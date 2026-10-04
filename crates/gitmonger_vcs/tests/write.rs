@@ -361,7 +361,7 @@ fn open_reports_missing_repository_with_stable_code() {
             return Err("plain directory unexpectedly opened".into());
         };
         assert_eq!(error.code(), "repo.no_repository");
-        assert!(!error.message().is_empty());
+        assert_ne!(error.message(), "");
         assert!(matches!(error, BackendError::Repository { .. }));
         Ok(())
     })();

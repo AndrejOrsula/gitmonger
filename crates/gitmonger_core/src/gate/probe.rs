@@ -185,7 +185,10 @@ mod tests {
             complete: true,
             reason: None,
         }];
-        assert!(evaluate(&evidence, &["src/lib.rs".into()]).is_empty());
+        assert_eq!(
+            evaluate(&evidence, &["src/lib.rs".into()]),
+            [] as [Finding; 0]
+        );
         let findings = evaluate(&evidence, &["src/orphan.rs".into()]);
         assert!(
             findings

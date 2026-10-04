@@ -1984,15 +1984,15 @@ mod tests {
         .expect_err("publication must require its own backup ref");
         assert_eq!(error.code(), "repo.ref_prepare");
         assert_eq!(repository.head_oid().expect("head"), original);
-        assert!(
+        assert_eq!(
             repository
                 .git(&[
                     "for-each-ref",
                     "--format=%(refname)",
                     "refs/gitmonger/plans/"
                 ])
-                .expect("plan refs")
-                .is_empty()
+                .expect("plan refs"),
+            ""
         );
     }
 
@@ -2048,17 +2048,13 @@ mod tests {
             std::fs::read(repository.path().join(".git/index")).expect("index"),
             index
         );
-        assert!(
-            backend
-                .refs("refs/gitmonger/plans/")
-                .expect("plans")
-                .is_empty()
+        assert_eq!(
+            backend.refs("refs/gitmonger/plans/").expect("plans"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
-        assert!(
-            backend
-                .refs("refs/gitmonger/backup/")
-                .expect("backups")
-                .is_empty()
+        assert_eq!(
+            backend.refs("refs/gitmonger/backup/").expect("backups"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
         assert!(error.run_ref.is_some());
     }
@@ -2117,25 +2113,19 @@ mod tests {
             std::fs::read(repository.path().join(".git/index")).expect("index after failure"),
             index
         );
-        assert!(
-            backend
-                .refs("refs/gitmonger/backup/")
-                .expect("backups")
-                .is_empty()
+        assert_eq!(
+            backend.refs("refs/gitmonger/backup/").expect("backups"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
-        assert!(
-            backend
-                .refs("refs/gitmonger/plans/")
-                .expect("plans")
-                .is_empty()
+        assert_eq!(
+            backend.refs("refs/gitmonger/plans/").expect("plans"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
         assert_eq!(backend.refs("refs/gitmonger/run/").expect("runs").len(), 1);
         assert!(error.run_ref.is_some());
-        assert!(
-            repository
-                .git(&["status", "--porcelain"])
-                .expect("status")
-                .is_empty()
+        assert_eq!(
+            repository.git(&["status", "--porcelain"]).expect("status"),
+            ""
         );
     }
 
@@ -2214,31 +2204,25 @@ mod tests {
             std::fs::read(repository.path().join(".git/index")).expect("index after failure"),
             index
         );
-        assert!(
-            backend
-                .refs("refs/gitmonger/backup/")
-                .expect("backups")
-                .is_empty()
+        assert_eq!(
+            backend.refs("refs/gitmonger/backup/").expect("backups"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
-        assert!(
-            backend
-                .refs("refs/gitmonger/plans/")
-                .expect("plans")
-                .is_empty()
+        assert_eq!(
+            backend.refs("refs/gitmonger/plans/").expect("plans"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
-        assert!(
+        assert_eq!(
             backend
                 .refs("refs/gitmonger/reparents/")
-                .expect("reparent receipts")
-                .is_empty()
+                .expect("reparent receipts"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
         assert_eq!(backend.refs("refs/gitmonger/run/").expect("runs").len(), 1);
         assert!(error.run_ref.is_some());
-        assert!(
-            repository
-                .git(&["status", "--porcelain"])
-                .expect("status")
-                .is_empty()
+        assert_eq!(
+            repository.git(&["status", "--porcelain"]).expect("status"),
+            ""
         );
     }
 }

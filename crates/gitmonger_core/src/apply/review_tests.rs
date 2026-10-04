@@ -193,16 +193,14 @@ fn malformed_existing_provenance_prevents_branch_publication() {
         backend.ref_value(&plan_ref).expect("prior provenance"),
         Some(malformed)
     );
-    assert!(
-        backend
-            .refs("refs/gitmonger/backup/")
-            .expect("backups")
-            .is_empty()
+    assert_eq!(
+        backend.refs("refs/gitmonger/backup/").expect("backups"),
+        [] as [gitmonger_vcs::RefValue; 0]
     );
-    assert!(
+    assert_eq!(
         repository
             .git(&["status", "--porcelain"])
-            .expect("clean status")
-            .is_empty()
+            .expect("clean status"),
+        ""
     );
 }

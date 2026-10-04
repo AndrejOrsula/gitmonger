@@ -486,7 +486,7 @@ mod tests {
         assert!(output.status.code.is_some());
         assert_eq!(output.status.signal(), None);
         assert_eq!(output.stdout, b"0");
-        assert!(!output.stderr.is_empty());
+        assert_ne!(output.stderr, b"");
         assert!(!output.stdout_truncated);
         assert!(!output.stderr_truncated);
     }
