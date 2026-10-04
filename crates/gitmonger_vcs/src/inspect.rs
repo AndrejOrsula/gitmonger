@@ -1,5 +1,6 @@
 //! Read-only inspection of a Git repository.
 
+use std::cell::Cell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +16,12 @@ const RANGE_MESSAGE_LIMIT: usize = 1024 * 1024;
 const RANGE_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const RANGE_IDENTITY_LIMIT: usize = 1024 * 1024;
 const DESCENDANT_LIMIT: usize = 4096;
+const TREE_DIFF_BOUNDS: TreeDiffBounds = TreeDiffBounds {
+    object_bytes: OBJECT_BYTES_LIMIT,
+    total_bytes: 256 * 1024 * 1024,
+    visits: 1_000_000,
+    path_bytes: 64 * 1024 * 1024,
+};
 
 type TreeChanges = (Vec<ChangedEntry>, Vec<(String, String)>);
 
@@ -348,7 +355,7 @@ impl GitBackend {
             })?;
         let base_tree_id = base_tree.detach();
 
-        let changes = self.tree_changes(base_tree_id, target_tree_id)?;
+        let changes = self.tree_changes(base_tree_id, target_tree_id, TREE_DIFF_BOUNDS)?;
         let subjects = self.subjects(target_id)?;
         let (head, branch) = self.head_state()?;
         let descendants = self.descendant_chain(target_id, head.as_deref())?;
@@ -666,33 +673,106 @@ impl GitBackend {
         &self,
         base_tree_id: gix::ObjectId,
         target_tree_id: gix::ObjectId,
+        bounds: TreeDiffBounds,
     ) -> Result<TreeChanges, Error> {
-        let base_tree = self
+        let mut cache = self
             .repository
-            .find_tree(base_tree_id)
+            .diff_resource_cache_for_tree_diff()
             .map_err(|source| Error::Diff {
-                message: format!("could not read base tree `{base_tree_id}`: {source}"),
+                message: format!("could not prepare the tree comparison: {source}"),
             })?;
-        let target_tree = self
-            .repository
-            .find_tree(target_tree_id)
-            .map_err(|source| Error::Diff {
-                message: format!("could not read target tree `{target_tree_id}`: {source}"),
-            })?;
+        // Larger blobs are treated as binary, so they pair as renames only by
+        // identity and are never loaded for similarity.
+        let threshold = &mut cache.filter.options.large_file_threshold_bytes;
+        if *threshold == 0 || *threshold > bounds.object_bytes {
+            *threshold = bounds.object_bytes;
+        }
+        // Rename tracking buffers every addition and deletion with its path
+        // before any callback runs, so a first pass without it bounds the
+        // changed path text before that buffer exists.
+        let objects = BoundedObjects::new(&self.repository.objects, bounds);
+        let mut base_buffer = Vec::new();
+        let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
+        let mut target_buffer = Vec::new();
+        let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
+        let mut path_bytes = 0_usize;
+        let mut exceeded = false;
+        let outcome = gix::diff::tree_with_rewrites(
+            base_tree,
+            target_tree,
+            &mut cache,
+            &mut gix::diff::tree::State::default(),
+            &objects,
+            |change| -> Result<_, std::convert::Infallible> {
+                if let Some(bytes) = path_bytes
+                    .checked_add(change.location().len())
+                    .filter(|bytes| *bytes <= bounds.path_bytes)
+                {
+                    path_bytes = bytes;
+                    Ok(std::ops::ControlFlow::Continue(()))
+                } else {
+                    exceeded = true;
+                    Ok(std::ops::ControlFlow::Break(()))
+                }
+            },
+            gix::diff::Options::default().into(),
+        );
+        if let Some(message) = objects.exhausted.take() {
+            return Err(Error::Resources { message });
+        }
+        if exceeded {
+            return Err(path_text_exceeded("changed paths", bounds));
+        }
+        outcome.map_err(|source| Error::Diff {
+            message: format!("could not compare base and target trees: {source}"),
+        })?;
+
+        let objects = BoundedObjects::new(&self.repository.objects, bounds);
+        let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
+        let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
         let options =
             gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites::default()));
-        let changes = self
-            .repository
-            .diff_tree_to_tree(Some(&base_tree), Some(&target_tree), Some(options))
-            .map_err(|source| Error::Diff {
-                message: format!("could not compare base and target trees: {source}"),
-            })?;
 
-        let mut entries = Vec::with_capacity(changes.len());
+        let mut entries = Vec::new();
         let mut renames = Vec::new();
-        for change in changes {
-            append_tree_change(change, &mut entries, &mut renames)?;
+        let mut path_bytes = 0_usize;
+        let mut failure = None;
+        let outcome = gix::diff::tree_with_rewrites(
+            base_tree,
+            target_tree,
+            &mut cache,
+            &mut gix::diff::tree::State::default(),
+            &objects,
+            |change| -> Result<_, std::convert::Infallible> {
+                let retained = append_tree_change(change.into_owned(), &mut entries, &mut renames)
+                    .and_then(|added| {
+                        path_bytes = path_bytes
+                            .checked_add(added)
+                            .filter(|bytes| *bytes <= bounds.path_bytes)
+                            .ok_or_else(|| {
+                                path_text_exceeded("retained changes and renames", bounds)
+                            })?;
+                        Ok(())
+                    });
+                Ok(match retained {
+                    Ok(()) => std::ops::ControlFlow::Continue(()),
+                    Err(error) => {
+                        failure = Some(error);
+                        std::ops::ControlFlow::Break(())
+                    }
+                })
+            },
+            options.into(),
+        );
+        if let Some(message) = objects.exhausted.take() {
+            return Err(Error::Resources { message });
         }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        outcome.map_err(|source| Error::Diff {
+            message: format!("could not compare base and target trees: {source}"),
+        })?;
 
         entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         renames.sort_unstable();
@@ -778,11 +858,33 @@ impl GitBackend {
     }
 }
 
+fn path_text_exceeded(text: &str, bounds: TreeDiffBounds) -> Error {
+    Error::Resources {
+        message: format!("{text} exceed {} bytes of path text", bounds.path_bytes),
+    }
+}
+
+/// Retain one tree change and return the bytes of path text it added.
 fn append_tree_change(
     change: gix::object::tree::diff::ChangeDetached,
     entries: &mut Vec<ChangedEntry>,
     renames: &mut Vec<(String, String)>,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
+    entries.try_reserve(2).map_err(|source| Error::Resources {
+        message: format!("cannot allocate base-to-target changes: {source}"),
+    })?;
+    renames.try_reserve(1).map_err(|source| Error::Resources {
+        message: format!("cannot allocate base-to-target renames: {source}"),
+    })?;
+    let mut added = 0;
+    let mut retain = |path: String, before, after| {
+        added += path.len();
+        entries.push(ChangedEntry {
+            path,
+            before,
+            after,
+        });
+    };
     match change {
         gix::object::tree::diff::ChangeDetached::Addition {
             location,
@@ -791,11 +893,11 @@ fn append_tree_change(
             ..
         } => {
             if !entry_mode.is_tree() {
-                entries.push(ChangedEntry {
-                    path: path_string(location.as_ref())?,
-                    before: None,
-                    after: Some(tree_entry(id, entry_mode)),
-                });
+                retain(
+                    path_string(location.as_ref())?,
+                    None,
+                    Some(tree_entry(id, entry_mode)),
+                );
             }
         }
         gix::object::tree::diff::ChangeDetached::Deletion {
@@ -805,11 +907,11 @@ fn append_tree_change(
             ..
         } => {
             if !entry_mode.is_tree() {
-                entries.push(ChangedEntry {
-                    path: path_string(location.as_ref())?,
-                    before: Some(tree_entry(id, entry_mode)),
-                    after: None,
-                });
+                retain(
+                    path_string(location.as_ref())?,
+                    Some(tree_entry(id, entry_mode)),
+                    None,
+                );
             }
         }
         gix::object::tree::diff::ChangeDetached::Modification {
@@ -823,11 +925,7 @@ fn append_tree_change(
                 .then(|| tree_entry(previous_id, previous_entry_mode));
             let after = (!entry_mode.is_tree()).then(|| tree_entry(id, entry_mode));
             if before.is_some() || after.is_some() {
-                entries.push(ChangedEntry {
-                    path: path_string(location.as_ref())?,
-                    before,
-                    after,
-                });
+                retain(path_string(location.as_ref())?, before, after);
             }
         }
         gix::object::tree::diff::ChangeDetached::Rewrite {
@@ -844,34 +942,31 @@ fn append_tree_change(
             let destination_path = path_string(location.as_ref())?;
             if copy {
                 if !entry_mode.is_tree() {
-                    entries.push(ChangedEntry {
-                        path: destination_path,
-                        before: None,
-                        after: Some(tree_entry(id, entry_mode)),
-                    });
+                    retain(destination_path, None, Some(tree_entry(id, entry_mode)));
                 }
             } else {
                 if !source_entry_mode.is_tree() {
-                    entries.push(ChangedEntry {
-                        path: source_path.clone(),
-                        before: Some(tree_entry(source_id, source_entry_mode)),
-                        after: None,
-                    });
+                    retain(
+                        source_path.clone(),
+                        Some(tree_entry(source_id, source_entry_mode)),
+                        None,
+                    );
                 }
                 if !entry_mode.is_tree() {
-                    entries.push(ChangedEntry {
-                        path: destination_path.clone(),
-                        before: None,
-                        after: Some(tree_entry(id, entry_mode)),
-                    });
+                    retain(
+                        destination_path.clone(),
+                        None,
+                        Some(tree_entry(id, entry_mode)),
+                    );
                 }
                 if !source_entry_mode.is_tree() && !entry_mode.is_tree() {
+                    added += source_path.len() + destination_path.len();
                     renames.push((source_path, destination_path));
                 }
             }
         }
     }
-    Ok(())
+    Ok(added)
 }
 
 fn parse_range(range: &str) -> Result<Option<(&str, &str)>, Error> {
@@ -1000,9 +1095,294 @@ fn tree_entry(id: gix::ObjectId, mode: gix::objs::tree::EntryMode) -> TreeEntry 
     }
 }
 
+/// Bounds for the snapshot's base-to-target tree comparison.
+#[derive(Clone, Copy, Debug)]
+struct TreeDiffBounds {
+    /// Bytes of one tree, and the size above which a blob is not loaded for
+    /// rename similarity.
+    object_bytes: u64,
+    /// Bytes of all trees and similarity blobs read.
+    total_bytes: u64,
+    /// Tree entries decoded, which also bounds the changes gix buffers for
+    /// rename tracking.
+    visits: usize,
+    /// Bytes of retained change and rename path text.
+    path_bytes: usize,
+}
+
+/// Object source for the tree comparison: every object gix reads is checked
+/// by header before decompression and accounted against [`TreeDiffBounds`].
+struct BoundedObjects<'repo> {
+    objects: &'repo gix::OdbHandle,
+    bounds: TreeDiffBounds,
+    bytes: Cell<u64>,
+    visits: Cell<usize>,
+    exhausted: Cell<Option<String>>,
+}
+
+impl<'repo> BoundedObjects<'repo> {
+    fn new(objects: &'repo gix::OdbHandle, bounds: TreeDiffBounds) -> Self {
+        Self {
+            objects,
+            bounds,
+            bytes: Cell::new(0),
+            visits: Cell::new(0),
+            exhausted: Cell::new(None),
+        }
+    }
+
+    fn root_tree<'a>(
+        &self,
+        id: gix::ObjectId,
+        side: &str,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<gix::objs::TreeRefIter<'a>, Error> {
+        match gix::objs::Find::try_find(self, &id, buffer) {
+            Ok(Some(data)) if data.kind == gix::objs::Kind::Tree => Ok(
+                gix::objs::TreeRefIter::from_bytes(data.data, data.object_hash),
+            ),
+            Ok(_) => Err(Error::Diff {
+                message: format!("{side} tree `{id}` is not a readable tree"),
+            }),
+            Err(source) => Err(self.exhausted.take().map_or_else(
+                || Error::Diff {
+                    message: format!("could not read {side} tree `{id}`: {source}"),
+                },
+                |message| Error::Resources { message },
+            )),
+        }
+    }
+
+    fn exhaust(&self, message: String) -> gix::objs::find::Error {
+        self.exhausted.set(Some(message.clone()));
+        message.into()
+    }
+}
+
+impl gix::objs::Find for BoundedObjects<'_> {
+    fn try_find<'a>(
+        &self,
+        id: &gix::oid,
+        buffer: &'a mut Vec<u8>,
+    ) -> Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
+        let Some(header) = gix::objs::FindHeader::try_header(self.objects, id)? else {
+            return Ok(None);
+        };
+        if header.kind == gix::objs::Kind::Tree && header.size > self.bounds.object_bytes {
+            return Err(self.exhaust(format!(
+                "tree `{id}` exceeds {} bytes",
+                self.bounds.object_bytes
+            )));
+        }
+        let bytes = self
+            .bytes
+            .get()
+            .checked_add(header.size)
+            .filter(|bytes| *bytes <= self.bounds.total_bytes)
+            .ok_or_else(|| {
+                self.exhaust(format!(
+                    "base-to-target comparison exceeds {} bytes of trees and similarity blobs",
+                    self.bounds.total_bytes
+                ))
+            })?;
+        self.bytes.set(bytes);
+        let Some(data) = self.objects.try_find(id, buffer)? else {
+            return Ok(None);
+        };
+        if data.kind == gix::objs::Kind::Tree {
+            let entries = gix::objs::TreeRefIter::from_bytes(data.data, data.object_hash).count();
+            let visits = self
+                .visits
+                .get()
+                .checked_add(entries)
+                .filter(|visits| *visits <= self.bounds.visits)
+                .ok_or_else(|| {
+                    self.exhaust(format!(
+                        "base-to-target comparison exceeds {} tree entry visits",
+                        self.bounds.visits
+                    ))
+                })?;
+            self.visits.set(visits);
+        }
+        Ok(Some(data))
+    }
+}
+
+impl gix::objs::FindHeader for BoundedObjects<'_> {
+    fn try_header(
+        &self,
+        id: &gix::oid,
+    ) -> Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+        self.objects.try_header(id)
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::panic_in_result_fn)]
 mod tests {
-    use super::{RANGE_MESSAGE_TOTAL_LIMIT, account_range_identity};
+    use std::fmt::Write as _;
+
+    use gitmonger_fixtures::GitRepository;
+
+    use super::{
+        GitBackend, RANGE_MESSAGE_TOTAL_LIMIT, TREE_DIFF_BOUNDS, TreeChanges, TreeDiffBounds,
+        account_range_identity, append_tree_change,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// A flat rename with an edit, an identical rename and a modification.
+    fn renamed_trees()
+    -> Result<(GitRepository, gix::ObjectId, gix::ObjectId), Box<dyn std::error::Error>> {
+        let repository = GitRepository::new()?;
+        let mut lines = String::new();
+        for line in 0..40 {
+            writeln!(lines, "line {line}")?;
+        }
+        repository.write_file("old.txt", lines.as_bytes())?;
+        repository.write_file("same-old.txt", lines.replace("line", "same").as_bytes())?;
+        repository.write_file("kept.txt", b"before\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        repository.remove_file("same-old.txt")?;
+        repository.write_file("new.txt", lines.replace("line 7\n", "edited\n").as_bytes())?;
+        repository.write_file("same-new.txt", lines.replace("line", "same").as_bytes())?;
+        repository.write_file("kept.txt", b"after\n")?;
+        repository.add_all()?;
+        let target = repository.commit_at("target", 1_700_000_001)?;
+        let tree = |commit: &str| -> Result<gix::ObjectId, Box<dyn std::error::Error>> {
+            let id = repository.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
+            Ok(gix::ObjectId::from_hex(id.trim().as_bytes())?)
+        };
+        let (base, target) = (tree(&base)?, tree(&target)?);
+        Ok((repository, base, target))
+    }
+
+    fn changes(
+        bounds: TreeDiffBounds,
+    ) -> Result<Result<TreeChanges, super::Error>, Box<dyn std::error::Error>> {
+        let (repository, base, target) = renamed_trees()?;
+        let backend = GitBackend::open(repository.path())?;
+        Ok(backend.tree_changes(base, target, bounds))
+    }
+
+    fn resources(bounds: TreeDiffBounds, expected: &str) -> TestResult {
+        let error = changes(bounds)?.expect_err("bound is exceeded");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains(expected), "{}", error.message());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_tree_changes_match_the_unbounded_gix_comparison() -> TestResult {
+        let (repository, base, target) = renamed_trees()?;
+        let backend = GitBackend::open(repository.path())?;
+        let bounded = backend.tree_changes(base, target, TREE_DIFF_BOUNDS)?;
+
+        let gix = &backend.repository;
+        let options =
+            gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites::default()));
+        let mut entries = Vec::new();
+        let mut renames = Vec::new();
+        for change in gix.diff_tree_to_tree(
+            Some(&gix.find_tree(base)?),
+            Some(&gix.find_tree(target)?),
+            Some(options),
+        )? {
+            append_tree_change(change, &mut entries, &mut renames)?;
+        }
+        entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        renames.sort_unstable();
+
+        assert_eq!(bounded, (entries, renames));
+        assert_eq!(
+            bounded.1,
+            [
+                ("old.txt".to_owned(), "new.txt".to_owned()),
+                ("same-old.txt".to_owned(), "same-new.txt".to_owned()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blobs_over_the_object_bound_pair_as_renames_only_when_identical() -> TestResult {
+        let bounds = TreeDiffBounds {
+            object_bytes: 200,
+            ..TREE_DIFF_BOUNDS
+        };
+        let (entries, renames) = changes(bounds)??;
+        assert_eq!(
+            renames,
+            [("same-old.txt".to_owned(), "same-new.txt".to_owned())]
+        );
+        assert_eq!(entries.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn tree_comparison_rejects_an_oversized_tree_before_decoding() -> TestResult {
+        let bounds = TreeDiffBounds {
+            object_bytes: 16,
+            ..TREE_DIFF_BOUNDS
+        };
+        resources(bounds, "exceeds 16 bytes")
+    }
+
+    #[test]
+    fn tree_comparison_bounds_trees_and_similarity_blobs_read() -> TestResult {
+        let (repository, base, target) = renamed_trees()?;
+        let backend = GitBackend::open(repository.path())?;
+        let size = |id| {
+            backend
+                .repository
+                .find_header(id)
+                .map(|header| header.size())
+        };
+        let bounds = TreeDiffBounds {
+            total_bytes: size(base)? + size(target)?,
+            ..TREE_DIFF_BOUNDS
+        };
+        let error = backend
+            .tree_changes(base, target, bounds)
+            .expect_err("similarity blob exceeds the aggregate bound");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(
+            error.message().contains("similarity blobs"),
+            "{}",
+            error.message()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tree_comparison_bounds_entry_visits() -> TestResult {
+        let bounds = TreeDiffBounds {
+            visits: 5,
+            ..TREE_DIFF_BOUNDS
+        };
+        resources(bounds, "5 tree entry visits")
+    }
+
+    #[test]
+    fn tree_comparison_bounds_changed_path_text_before_rename_tracking() -> TestResult {
+        let bounds = TreeDiffBounds {
+            path_bytes: 8,
+            ..TREE_DIFF_BOUNDS
+        };
+        resources(bounds, "changed paths exceed 8 bytes of path text")
+    }
+
+    #[test]
+    fn tree_comparison_bounds_retained_rename_path_text() -> TestResult {
+        // 46 bytes of changed paths pass; the two rename pairs repeat 38.
+        let bounds = TreeDiffBounds {
+            path_bytes: 60,
+            ..TREE_DIFF_BOUNDS
+        };
+        resources(bounds, "retained changes and renames exceed 60 bytes")
+    }
 
     #[test]
     fn range_identity_counts_against_retained_message_budget() {
