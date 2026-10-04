@@ -26,7 +26,7 @@ jobs:
           "$mdformat_dir/bin/pip" install --disable-pip-version-check mdformat==1.0.0
           echo "$mdformat_dir/bin" >> "$GITHUB_PATH"
       - name: Markdown format
-        run: mdformat --number --check docs
+        run: mdformat --number --check README.md docs
       - name: Format
         run: cargo +1.92.0 fmt --all --check
       - name: Clippy
