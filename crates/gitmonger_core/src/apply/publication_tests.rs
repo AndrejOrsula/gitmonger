@@ -11,6 +11,7 @@ struct References {
     concurrent_plan: bool,
     external_before_prepare: Option<(String, String)>,
     dirty_after_publication: bool,
+    reject_branch_restore: bool,
 }
 
 macro_rules! unused_backend_operation {
@@ -67,6 +68,15 @@ impl VcsBackend for References {
     }
 
     fn edit_refs(&mut self, edits: &[RefEdit], _: &Signature) -> Result<(), BackendError> {
+        if self.reject_branch_restore
+            && matches!(edits, [edit] if edit.name == "refs/heads/main"
+                && edit.expected.as_deref() == Some("result"))
+        {
+            return Err(BackendError::new(
+                "repo.ref_commit",
+                "injected restore failure",
+            ));
+        }
         if let Some((name, oid)) = self.external_before_prepare.take() {
             self.values.insert(name, oid);
         }
@@ -297,4 +307,107 @@ fn publication_postcondition_failure_restores_completed_writes() {
         .expect_err("dirty postcondition must roll back completed publication");
     assert_eq!(error.code(), "repo.dirty");
     assert_eq!(backend.values, before);
+}
+
+#[test]
+fn failed_run_cleanup_keeps_the_backup_while_the_branch_is_not_restored() {
+    let mut backend = References {
+        values: BTreeMap::from([
+            ("refs/heads/main".into(), "result".into()),
+            ("refs/gitmonger/backup/main/7".into(), "source".into()),
+            ("refs/gitmonger/run/main/7".into(), "result".into()),
+        ]),
+        ..References::default()
+    };
+    let mut error = ApplyError::new("repo.ref_commit", 5, "rollback could not restore");
+    cleanup_failed_run(
+        &mut backend,
+        "refs/heads/main",
+        "source",
+        &runner(),
+        "refs/gitmonger/backup/main/7".into(),
+        "refs/gitmonger/run/main/7".into(),
+        &mut error,
+    );
+    assert_eq!(
+        backend
+            .values
+            .get("refs/gitmonger/backup/main/7")
+            .map(String::as_str),
+        Some("source"),
+        "undo needs the backup while the branch still names the replay"
+    );
+    assert_eq!(error.run_ref.as_deref(), Some("refs/gitmonger/run/main/7"));
+    assert!(error.message.contains("refs/gitmonger/backup/main/7"));
+}
+
+#[test]
+fn failed_run_cleanup_removes_the_backup_once_the_branch_is_at_its_source() {
+    let mut backend = References {
+        values: BTreeMap::from([
+            ("refs/heads/main".into(), "source".into()),
+            ("refs/gitmonger/backup/main/7".into(), "source".into()),
+        ]),
+        ..References::default()
+    };
+    let mut error = ApplyError::new("gate.failed", 3, "gate failed");
+    cleanup_failed_run(
+        &mut backend,
+        "refs/heads/main",
+        "source",
+        &runner(),
+        "refs/gitmonger/backup/main/7".into(),
+        "refs/gitmonger/run/main/7".into(),
+        &mut error,
+    );
+    assert_eq!(
+        backend.values,
+        BTreeMap::from([("refs/heads/main".into(), "source".into())])
+    );
+    assert_eq!(error.run_ref, None);
+}
+
+#[test]
+fn unrestorable_publication_keeps_the_backup_for_undo() {
+    let mut backend = References {
+        values: BTreeMap::from([
+            ("refs/heads/main".into(), "source".into()),
+            ("refs/gitmonger/backup/main/7".into(), "source".into()),
+            ("refs/gitmonger/run/main/7".into(), "result".into()),
+        ]),
+        dirty_after_publication: true,
+        reject_branch_restore: true,
+        ..References::default()
+    };
+    let mut error = publish(&mut backend, &publication(None), &runner())
+        .expect_err("dirty postcondition with a failed rollback");
+    assert!(error.message.contains("cannot restore refs/heads/main"));
+    assert_eq!(
+        backend
+            .values
+            .get("refs/gitmonger/plans/source")
+            .map(String::as_str),
+        Some("provenance"),
+        "undo needs the provenance of a branch left on the replay"
+    );
+    cleanup_failed_run(
+        &mut backend,
+        "refs/heads/main",
+        "source",
+        &runner(),
+        "refs/gitmonger/backup/main/7".into(),
+        "refs/gitmonger/run/main/7".into(),
+        &mut error,
+    );
+    assert_eq!(
+        backend.values.get("refs/heads/main").map(String::as_str),
+        Some("result")
+    );
+    assert_eq!(
+        backend
+            .values
+            .get("refs/gitmonger/backup/main/7")
+            .map(String::as_str),
+        Some("source")
+    );
 }

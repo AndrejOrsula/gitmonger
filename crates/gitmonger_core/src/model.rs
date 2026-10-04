@@ -252,8 +252,8 @@ pub struct Unit {
     /// Paths copied into this unit from the target tree.
     #[serde(default)]
     pub paths: Vec<String>,
-    /// Reserved hunk references.  P1 parsing accepts their shape; checking
-    /// rejects them until the P3 hunk implementation lands.
+    /// Hunk references.  Checking resolves them against the target diff;
+    /// only the spine-file hunk catalogue is currently accepted.
     #[serde(default)]
     pub hunks: Vec<Hunk>,
 }

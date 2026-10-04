@@ -242,7 +242,7 @@
         },
         "hunks": {
           "default": [],
-          "description": "Reserved hunk references.  P1 parsing accepts their shape; checking\nrejects them until the P3 hunk implementation lands.",
+          "description": "Hunk references.  Checking resolves them against the target diff;\nonly the spine-file hunk catalogue is currently accepted.",
           "items": {
             "$ref": "#/$defs/Hunk"
           },

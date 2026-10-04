@@ -739,7 +739,15 @@ fn apply_backend<B: VcsBackend>(
         }),
         Err(mut error) => {
             if let Some((backup, run)) = slots {
-                cleanup_failed_run(backend, &prepared, backup, run, &mut error);
+                cleanup_failed_run(
+                    backend,
+                    &branch,
+                    &prepared.original.oid,
+                    &prepared.runner,
+                    backup,
+                    run,
+                    &mut error,
+                );
             }
             Err(error)
         }
@@ -1431,25 +1439,51 @@ fn reparent_ref_name(run_ref: &str) -> Result<String, ApplyError> {
 
 fn cleanup_failed_run<B: VcsBackend>(
     backend: &mut B,
-    prepared: &Prepared,
+    branch: &str,
+    source: &str,
+    runner: &Signature,
     backup: String,
     run: String,
     error: &mut ApplyError,
 ) {
-    match backend.ref_value(&run) {
-        Ok(Some(_)) => error.run_ref = Some(run),
-        Ok(None) => {}
+    let run_head = match backend.ref_value(&run) {
+        Ok(Some(head)) => {
+            error.run_ref = Some(run);
+            Some(Some(head))
+        }
+        Ok(None) => Some(None),
         Err(failure) => {
             let _ = write!(error.message, "; cannot inspect run ref: {failure}");
+            None
         }
+    };
+    // The backup is the only `undo` target. A failed publication rollback can
+    // leave the branch on this run's replay; keep the backup then, or whenever
+    // that cannot be ruled out. A branch moved by another writer still has the
+    // source as an ancestor, so its backup is released as before.
+    let retained = match backend.ref_value(branch) {
+        Ok(Some(current)) if current != source => match &run_head {
+            Some(Some(head)) => (head == &current).then_some("still names this run's replay"),
+            Some(None) => None,
+            None => Some("may name this run's replay"),
+        },
+        Ok(_) => None,
+        Err(_) => Some("cannot be inspected"),
+    };
+    if let Some(reason) = retained {
+        let _ = write!(
+            error.message,
+            "; backup {backup} retained: {branch} {reason}"
+        );
+        return;
     }
     if let Err(failure) = backend.edit_refs(
         &[RefEdit {
             name: backup,
-            expected: Some(prepared.original.oid.clone()),
+            expected: Some(source.to_owned()),
             new: None,
         }],
-        &prepared.runner,
+        runner,
     ) {
         let _ = write!(error.message, "; backup cleanup failed: {failure}");
     }
@@ -1734,9 +1768,9 @@ fn rollback_publication<B: VcsBackend>(
         publication.previous.clone(),
     ));
     for (name, written, old) in written_refs {
-        match backend.ref_value(name) {
+        let restored = match backend.ref_value(name) {
             Ok(Some(current)) if current == written => {
-                if let Err(cleanup) = backend.edit_refs(
+                match backend.edit_refs(
                     &[RefEdit {
                         name: name.to_owned(),
                         expected: Some(written.to_owned()),
@@ -1744,13 +1778,24 @@ fn rollback_publication<B: VcsBackend>(
                     }],
                     runner,
                 ) {
-                    let _ = write!(error.message, "; cannot restore {name}: {cleanup}");
+                    Ok(()) => true,
+                    Err(cleanup) => {
+                        let _ = write!(error.message, "; cannot restore {name}: {cleanup}");
+                        false
+                    }
                 }
             }
-            Ok(_) => {}
+            Ok(_) => true,
             Err(inspect) => {
                 let _ = write!(error.message, "; cannot inspect {name}: {inspect}");
+                false
             }
+        };
+        // The branch comes first. While it may still name the replay, its
+        // provenance stays published so `undo` can recognize the run.
+        if !restored && name == publication.branch {
+            let _ = write!(error.message, "; provenance kept for undo");
+            return;
         }
     }
 }

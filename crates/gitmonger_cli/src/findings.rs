@@ -803,6 +803,11 @@ const CATALOG: &[CodeExplanation] = &[
         "Read the usage detail and correct the arguments.",
     ),
     entry(
+        "verify.descendant_mismatch",
+        "A rewritten descendant does not preserve its source tree, identities, message or headers.",
+        "Inspect the rewritten descendant against its source commit; the branch was not moved.",
+    ),
+    entry(
         "verify.failed",
         "Verification did not establish the requested history invariant.",
         "Read the verification findings and correct the range or target.",
@@ -899,6 +904,7 @@ mod tests {
             "jj.invalid_change_id",
             "repo.descendants",
             "repo.provenance",
+            "verify.descendant_mismatch",
             "verify.reparent",
             "verify.tree_mismatch",
         ] {
