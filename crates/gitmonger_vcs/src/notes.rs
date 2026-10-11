@@ -1,4 +1,4 @@
-//! Git-notes storage for the P3 gate cache.
+//! Git-notes storage for the gate cache.
 
 use std::fmt::Display;
 

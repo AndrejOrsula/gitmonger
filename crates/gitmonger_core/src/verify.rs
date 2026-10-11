@@ -635,7 +635,7 @@ fn append_reparent_plan_findings<B: VcsBackend>(
     findings: &mut Vec<Finding>,
 ) {
     let mut drift = Vec::new();
-    match crate::hunks::Catalog::read(backend, context.split_snapshot) {
+    match crate::hunks::Catalog::read_for_plan(backend, context.split_snapshot, context.plan) {
         Ok(catalog) => compare_plan(
             backend,
             context.plan,
@@ -2214,7 +2214,7 @@ fn audit_provenance<B: VcsBackend>(
         }
     };
     let catalog = match backend.inspect(&plan.meta.target, &plan.meta.base) {
-        Ok(snapshot) => match crate::hunks::Catalog::read(backend, &snapshot) {
+        Ok(snapshot) => match crate::hunks::Catalog::read_for_plan(backend, &snapshot, &plan) {
             Ok(catalog) => Some(catalog),
             Err(error) => {
                 drift.push(format!("plan endpoint hunk catalog is unreadable: {error}"));

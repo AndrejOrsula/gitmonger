@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::process::{MAX_CAPTURE_BYTES, ProcessResult, ProcessStatus};
 
 /// Version of the gate-note payload understood by this crate.
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = 2;
 
 /// Maximum serialized size of one gate-note payload.
 pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
@@ -45,13 +45,18 @@ pub struct SourceEvidence {
     pub language: String,
     /// Repository-relative source paths observed by the probe.
     pub sources: BTreeSet<String>,
-    /// Whether the probe completed without an evidence gap.
+    /// Repository-relative Rust paths explicitly proven absent within their
+    /// fresh, unambiguous Cargo package scope.
+    pub negative_paths: BTreeSet<String>,
+    /// Whether source collection completed without an evidence gap. This does
+    /// not mean every requested path is covered; `sources` and `negative_paths`
+    /// express the path evidence.
     pub complete: bool,
     /// Explanation for incomplete or unavailable evidence.
     pub reason: Option<String>,
 }
 
-/// Construct a version-one cache entry.
+/// Construct a version-two cache entry.
 #[must_use]
 pub fn new(
     hash: String,
@@ -72,7 +77,7 @@ pub fn new(
 ///
 /// # Errors
 ///
-/// Returns a descriptive error when the entry is not a version-one payload,
+/// Returns a descriptive error when the entry is not a version-two payload,
 /// contains an invalid gate identity, status, output capture, source path, or
 /// evidence bound, or serializes beyond [`MAX_NOTE_BYTES`].
 pub fn encode(entry: &CacheEntry) -> Result<Vec<u8>, String> {
@@ -136,6 +141,11 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
                 "one gate cache evidence entry contains more than {MAX_SOURCES_PER_EVIDENCE} sources"
             ));
         }
+        if evidence.negative_paths.len() > MAX_SOURCES_PER_EVIDENCE {
+            return Err(format!(
+                "one gate cache evidence entry contains more than {MAX_SOURCES_PER_EVIDENCE} negative paths"
+            ));
+        }
         total_sources = total_sources
             .checked_add(evidence.sources.len())
             .ok_or_else(|| "gate cache source count overflow".to_owned())?;
@@ -147,6 +157,18 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
         for source in &evidence.sources {
             validate_source_path(source)?;
             add_text_bytes(&mut total_text_bytes, source.len())?;
+        }
+        total_sources = total_sources
+            .checked_add(evidence.negative_paths.len())
+            .ok_or_else(|| "gate cache path count overflow".to_owned())?;
+        if total_sources > MAX_TOTAL_SOURCES {
+            return Err(format!(
+                "gate cache contains more than {MAX_TOTAL_SOURCES} paths"
+            ));
+        }
+        for path in &evidence.negative_paths {
+            validate_source_path(path)?;
+            add_text_bytes(&mut total_text_bytes, path.len())?;
         }
         if let Some(reason) = evidence.reason.as_deref() {
             add_text_bytes(&mut total_text_bytes, reason.len())?;
@@ -303,6 +325,7 @@ mod tests {
         SourceEvidence {
             language: "rust".to_owned(),
             sources: BTreeSet::from(["src/lib.rs".to_owned()]),
+            negative_paths: BTreeSet::from(["src/orphan.rs".to_owned()]),
             complete: true,
             reason: None,
         }
@@ -342,6 +365,28 @@ mod tests {
             object.insert("version".to_owned(), serde_json::json!(CACHE_VERSION + 1));
         }
         let bytes = serde_json::to_vec(&unknown_version);
+        assert!(bytes.is_ok());
+        assert!(
+            bytes
+                .ok()
+                .as_deref()
+                .is_some_and(|bytes| decode(bytes, HASH).is_none())
+        );
+    }
+
+    #[test]
+    fn version_one_notes_are_cache_misses() {
+        let entry = new(
+            HASH.to_owned(),
+            0,
+            result(success_status()),
+            vec![evidence()],
+        );
+        let mut value = serde_json::to_value(entry).unwrap_or_default();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("version".to_owned(), serde_json::json!(1));
+        }
+        let bytes = serde_json::to_vec(&value);
         assert!(bytes.is_ok());
         assert!(
             bytes
@@ -436,6 +481,7 @@ mod tests {
             let bad_evidence = SourceEvidence {
                 language: "rust".to_owned(),
                 sources: BTreeSet::from([path.to_owned()]),
+                negative_paths: BTreeSet::new(),
                 complete: true,
                 reason: None,
             };
@@ -448,9 +494,25 @@ mod tests {
             assert!(encode(&entry).is_err(), "path should be rejected: {path}");
         }
 
+        let bad_negative = SourceEvidence {
+            language: "rust".to_owned(),
+            sources: BTreeSet::new(),
+            negative_paths: BTreeSet::from(["../src/orphan.rs".to_owned()]),
+            complete: true,
+            reason: None,
+        };
+        let entry = new(
+            HASH.to_owned(),
+            0,
+            result(success_status()),
+            vec![bad_negative],
+        );
+        assert!(encode(&entry).is_err());
+
         let nul_evidence = SourceEvidence {
             language: "rust".to_owned(),
             sources: BTreeSet::from(["src/\0lib.rs".to_owned()]),
+            negative_paths: BTreeSet::new(),
             complete: true,
             reason: None,
         };

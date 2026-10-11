@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use gitmonger_vcs::write::{
@@ -17,6 +18,7 @@ const DESCENDANT_MESSAGE_LIMIT: usize = 1024 * 1024;
 const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const DESCENDANT_IDENTITY_LIMIT: usize = 1024 * 1024;
 const PROVENANCE_BLOB_LIMIT: usize = 64 * 1024 * 1024;
+const SCHEDULE_FILE_LIMIT: usize = crate::resource::MAX_COMMIT_OBJECT_BYTES;
 
 /// Optional provenance trailer generated during replay.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -321,7 +323,8 @@ fn prepare<B: VcsBackend>(
         }
     }
     let _ = canonical_plan_text(&effective)?;
-    let catalog = crate::hunks::Catalog::read(backend, &snapshot).map_err(ApplyError::backend)?;
+    let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, &effective)
+        .map_err(ApplyError::backend)?;
     let mut checked = check_with_catalog(&effective, &snapshot, &catalog);
     if !checked.ok() {
         return Err(ApplyError::invalid(checked));
@@ -536,13 +539,7 @@ fn prepare_dates(
             .as_deref()
             .unwrap_or(repository)
             .join(path);
-        Some(std::fs::read_to_string(&path).map_err(|error| {
-            ApplyError::new(
-                "plan.schedule",
-                2,
-                format!("cannot read schedule {}: {error}", path.display()),
-            )
-        })?)
+        Some(read_schedule(&path).map_err(|message| ApplyError::new("plan.schedule", 2, message))?)
     } else {
         None
     };
@@ -558,6 +555,40 @@ fn prepare_dates(
     )
     .map_err(|error| ApplyError::new(error.code(), 2, error.to_string()))?;
     Ok(dates)
+}
+
+fn read_schedule(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("cannot read schedule {}: {error}", path.display()))?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 8192];
+
+    loop {
+        let remaining = SCHEDULE_FILE_LIMIT + 1 - bytes.len();
+        let read_len = remaining.min(chunk.len());
+        let count = file
+            .read(&mut chunk[..read_len])
+            .map_err(|error| format!("cannot read schedule {}: {error}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        bytes.try_reserve(count).map_err(|error| {
+            format!(
+                "cannot read schedule {}: cannot allocate input: {error}",
+                path.display()
+            )
+        })?;
+        bytes.extend_from_slice(&chunk[..count]);
+        if bytes.len() > SCHEDULE_FILE_LIMIT {
+            return Err(format!(
+                "schedule {} exceeds {SCHEDULE_FILE_LIMIT}-byte limit",
+                path.display()
+            ));
+        }
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|error| format!("cannot read schedule {}: {error}", path.display()))
 }
 
 fn append_trailer(body: &mut Option<String>, name: &str, value: &str) {

@@ -63,7 +63,7 @@ mod tests {
             unavailable["unavailable"]
                 .as_str()
                 .expect("unavailable reason")
-                .contains("outside the P3 spine-file catalogue")
+                .contains("structural path transition")
         );
 
         let human = cli(repository.path(), &["hunks", target]).expect("human hunks subprocess");
@@ -73,9 +73,7 @@ mod tests {
         assert!(human.contains("hunk 1 "));
         assert!(human.contains(hunks[0]["fingerprint"].as_str().expect("fingerprint")));
         assert!(human.contains(hunks[0]["header"].as_str().expect("header")));
-        assert!(
-            human.contains("unavailable: path basename is outside the P3 spine-file catalogue")
-        );
+        assert!(human.contains("unavailable: structural path transition has no hunk catalogue"));
     }
 
     #[test]

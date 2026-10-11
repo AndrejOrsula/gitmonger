@@ -9,8 +9,10 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 
 #[cfg(test)]
 use std::cell::RefCell;
@@ -33,6 +35,10 @@ pub(crate) const REDIRECT_ENV: &[&str] = &[
     "GIT_GRAFT_FILE",
     "GIT_SHALLOW_FILE",
 ];
+
+const GIT_STDOUT_LIMIT: usize = 64 * 1024 * 1024;
+const GIT_STDERR_LIMIT: usize = 1024 * 1024;
+const GIT_PATH_RECORD_LIMIT: usize = 100_000;
 
 #[cfg(test)]
 thread_local! {
@@ -204,8 +210,10 @@ impl Writer {
         let mut tracked = BTreeSet::new();
         for cached in [false, true] {
             let args = diff_args(&commit, cached);
-            for path in split_nul(&self.git_bytes(&work_dir, args)?) {
-                tracked.insert(path_from_bytes(path)?);
+            let mut records = 0;
+            for path in nul_paths(&self.git_bytes(&work_dir, args)?) {
+                records = checked_path_record(records, GIT_PATH_RECORD_LIMIT)?;
+                insert_dirty_path(&mut tracked, path, 0)?;
             }
         }
 
@@ -221,13 +229,15 @@ impl Writer {
                 "-z",
             ],
         )?;
+        let mut records = 0;
         for (kind, path) in status_entries(&status) {
+            records = checked_path_record(records, GIT_PATH_RECORD_LIMIT)?;
             match kind {
                 StatusKind::Tracked if status_matches_head => {
-                    tracked.insert(path_from_bytes(path)?);
+                    insert_dirty_path(&mut tracked, path, untracked.len())?;
                 }
                 StatusKind::Untracked | StatusKind::Ignored => {
-                    untracked.insert(path_from_bytes(path)?);
+                    insert_dirty_path(&mut untracked, path, tracked.len())?;
                 }
                 StatusKind::Tracked => {}
             }
@@ -267,11 +277,7 @@ impl Writer {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            if target_paths.iter().any(|target| {
-                target == path.as_bytes()
-                    || (target.starts_with(path.as_bytes())
-                        && target.get(path.len()) == Some(&b'/'))
-            }) {
+            if sorted_path_present(&target_paths, path.as_bytes()) {
                 present.push(path);
             } else {
                 absent.push(path);
@@ -399,17 +405,12 @@ impl Writer {
             command.env_remove(variable);
         }
 
-        let output = command.output().map_err(|error| {
-            BackendError::new(
-                "repo.checkout",
-                format!("could not invoke Git read-tree: {error}"),
-            )
-        })?;
-        if output.status.success() {
+        let (status, stdout, stderr) = bounded_command_output(&mut command)?;
+        if status.success() {
             return Ok(());
         }
 
-        let detail = command_output(&output.stderr, &output.stdout);
+        let detail = command_output(&stderr, &stdout);
         let code = if detail.contains("local changes")
             || detail.contains("not uptodate")
             || detail.contains("not up-to-date")
@@ -498,16 +499,11 @@ impl Writer {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let output = command.output().map_err(|error| {
-            BackendError::new(
-                "repo.checkout",
-                format!("could not invoke Git checkout: {error}"),
-            )
-        })?;
-        if output.status.success() {
+        let (status, stdout, stderr) = bounded_command_output(&mut command)?;
+        if status.success() {
             return Ok(());
         }
-        let detail = command_output(&output.stderr, &output.stdout);
+        let detail = command_output(&stderr, &stdout);
         let code = if detail.contains("local changes")
             || detail.contains("not uptodate")
             || detail.contains("not up-to-date")
@@ -526,10 +522,19 @@ impl Writer {
 
     fn target_paths(&self, commit: &str, work_dir: &Path) -> Result<Vec<Vec<u8>>, BackendError> {
         let bytes = self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", commit])?;
-        Ok(split_nul(&bytes)
-            .into_iter()
-            .map(ToOwned::to_owned)
-            .collect())
+        let mut paths = Vec::new();
+        for path in nul_paths(&bytes) {
+            checked_path_record(paths.len(), GIT_PATH_RECORD_LIMIT)?;
+            paths.try_reserve(1).map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("cannot allocate target path index: {error}"),
+                )
+            })?;
+            paths.push(path.to_vec());
+        }
+        paths.sort_unstable();
+        Ok(paths)
     }
 
     fn ensure_restore_head_shape(&self, state: &CheckoutState) -> Result<(), BackendError> {
@@ -795,18 +800,29 @@ impl Writer {
                 "-z",
             ],
         )?;
-        let untracked = status_paths(&status);
-        if untracked.is_empty() {
+        let mut untracked = status_paths(&status);
+        let Some(first) = untracked.next() else {
             return Ok(());
-        }
+        };
         let target_paths =
             self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", target])?;
-        let target_paths = split_nul(&target_paths);
-        for path in untracked {
-            if target_paths
-                .iter()
-                .any(|target_path| paths_conflict(path, target_path))
-            {
+        let mut indexed_target_paths = Vec::new();
+        let mut records = 0;
+        for path in nul_paths(&target_paths) {
+            records = checked_path_record(records, GIT_PATH_RECORD_LIMIT)?;
+            indexed_target_paths.try_reserve(1).map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("cannot allocate target path index: {error}"),
+                )
+            })?;
+            indexed_target_paths.push(path);
+        }
+        indexed_target_paths.sort_unstable();
+        let mut untracked_records = 0;
+        for path in std::iter::once(first).chain(untracked) {
+            untracked_records = checked_path_record(untracked_records, GIT_PATH_RECORD_LIMIT)?;
+            if sorted_paths_conflict(&indexed_target_paths, path) {
                 let path = String::from_utf8_lossy(path);
                 return Err(BackendError::new(
                     "repo.untracked_clobber",
@@ -840,23 +856,86 @@ impl Writer {
         for arg in args {
             command.arg(arg.as_ref());
         }
-        let output = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|error| {
-                BackendError::new("repo.checkout", format!("could not invoke Git: {error}"))
-            })?;
-        if !output.status.success() {
-            let detail = command_output(&output.stderr, &output.stdout);
+        let (status, stdout, stderr) = bounded_command_output(&mut command)?;
+        if !status.success() {
+            let detail = command_output(&stderr, &stdout);
             return Err(BackendError::new(
                 "repo.checkout",
                 format!("Git command failed: {detail}"),
             ));
         }
-        Ok(output.stdout)
+        Ok(stdout)
     }
+}
+
+fn bounded_command_output(
+    command: &mut Command,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BackendError> {
+    bounded_command_output_with_limits(command, GIT_STDOUT_LIMIT, GIT_STDERR_LIMIT)
+}
+
+fn bounded_command_output_with_limits(
+    command: &mut Command,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BackendError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        BackendError::new("repo.checkout", format!("could not invoke Git: {error}"))
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| BackendError::new("repo.checkout", "Git stdout pipe was not available"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| BackendError::new("repo.checkout", "Git stderr pipe was not available"))?;
+    let stderr_reader = thread::Builder::new()
+        .name("gitmonger-git-stderr".to_owned())
+        .spawn(move || read_limited(stderr, stderr_limit))
+        .map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            BackendError::new(
+                "repo.checkout",
+                format!("could not read Git stderr: {error}"),
+            )
+        })?;
+    let stdout_result = read_limited(stdout, stdout_limit);
+    if stdout_result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|error| {
+        BackendError::new("repo.checkout", format!("could not wait for Git: {error}"))
+    })?;
+    let (stderr, stderr_exceeded) = stderr_reader
+        .join()
+        .map_err(|_| BackendError::new("repo.checkout", "Git stderr reader panicked"))?
+        .map_err(|error| {
+            BackendError::new(
+                "repo.checkout",
+                format!("could not read Git stderr: {error}"),
+            )
+        })?;
+    let (stdout, stdout_exceeded) = stdout_result.map_err(|error| {
+        BackendError::new(
+            "repo.checkout",
+            format!("could not read Git stdout: {error}"),
+        )
+    })?;
+    if stdout_exceeded || stderr_exceeded {
+        return Err(BackendError::new(
+            "repo.resources",
+            format!(
+                "Git output exceeds the {stdout_limit} byte stdout or {stderr_limit} byte stderr limit"
+            ),
+        ));
+    }
+    Ok((status, stdout, stderr))
 }
 
 fn diff_args(commit: &str, cached: bool) -> Vec<String> {
@@ -875,16 +954,14 @@ fn diff_args(commit: &str, cached: bool) -> Vec<String> {
     args
 }
 
-fn split_nul(bytes: &[u8]) -> Vec<&[u8]> {
+fn nul_paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     bytes
         .split(|byte| *byte == 0)
         .filter(|path| !path.is_empty())
-        .collect()
 }
 
-fn status_paths(bytes: &[u8]) -> Vec<&[u8]> {
+fn status_paths(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     status_entries(bytes)
-        .into_iter()
         .filter_map(|(kind, path)| match kind {
             StatusKind::Untracked | StatusKind::Ignored => {
                 Some(path.strip_suffix(b"/").unwrap_or(path))
@@ -892,13 +969,12 @@ fn status_paths(bytes: &[u8]) -> Vec<&[u8]> {
             StatusKind::Tracked => None,
         })
         .filter(|path| !path.is_empty())
-        .collect()
 }
 
-fn status_entries(bytes: &[u8]) -> Vec<(StatusKind, &[u8])> {
+fn status_entries(bytes: &[u8]) -> impl Iterator<Item = (StatusKind, &[u8])> {
     bytes
         .split(|byte| *byte == 0)
-        .filter_map(|entry| {
+        .filter_map(|entry| -> Option<(StatusKind, &[u8])> {
             if entry.len() < 3 || entry[2] != b' ' {
                 return None;
             }
@@ -913,7 +989,85 @@ fn status_entries(bytes: &[u8]) -> Vec<(StatusKind, &[u8])> {
                 .unwrap_or(entry.get(3..)?);
             (!path.is_empty()).then_some((kind, path))
         })
-        .collect()
+}
+
+fn checked_path_record(records: usize, limit: usize) -> Result<usize, BackendError> {
+    records
+        .checked_add(1)
+        .filter(|count| *count <= limit)
+        .ok_or_else(|| path_record_limit(limit))
+}
+
+fn path_record_limit(limit: usize) -> BackendError {
+    BackendError::new(
+        "repo.resources",
+        format!("Git output exceeds {limit} path records"),
+    )
+}
+
+fn insert_dirty_path(
+    paths: &mut BTreeSet<PathBuf>,
+    path: &[u8],
+    other_path_count: usize,
+) -> Result<(), BackendError> {
+    let path = path_from_bytes(path)?;
+    if !paths.contains(&path)
+        && paths.len().saturating_add(other_path_count) >= GIT_PATH_RECORD_LIMIT
+    {
+        return Err(path_record_limit(GIT_PATH_RECORD_LIMIT));
+    }
+    paths.insert(path);
+    Ok(())
+}
+
+fn sorted_path_present<T: AsRef<[u8]>>(target_paths: &[T], path: &[u8]) -> bool {
+    if target_paths
+        .binary_search_by(|candidate| candidate.as_ref().cmp(path))
+        .is_ok()
+    {
+        return true;
+    }
+    let next = target_paths.partition_point(|candidate| {
+        let candidate = candidate.as_ref();
+        match candidate.strip_prefix(path) {
+            Some(rest) => rest.first().is_none_or(|byte| *byte < b'/'),
+            None => candidate < path,
+        }
+    });
+    target_paths.get(next).is_some_and(|candidate| {
+        let candidate = candidate.as_ref();
+        candidate.starts_with(path) && candidate.get(path.len()) == Some(&b'/')
+    })
+}
+
+fn sorted_paths_conflict(target_paths: &[&[u8]], path: &[u8]) -> bool {
+    sorted_path_present(target_paths, path)
+        || path.iter().enumerate().any(|(index, byte)| {
+            *byte == b'/'
+                && target_paths
+                    .binary_search_by(|candidate| (*candidate).cmp(&path[..index]))
+                    .is_ok()
+        })
+}
+
+fn read_limited(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut bytes = Vec::new();
+    let mut exceeded = false;
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        let remaining = limit.saturating_add(1).saturating_sub(bytes.len());
+        let retained = count.min(remaining);
+        if retained > 0 {
+            bytes.try_reserve(retained).map_err(std::io::Error::other)?;
+            bytes.extend_from_slice(&chunk[..retained]);
+        }
+        exceeded |= bytes.len() > limit || retained < count;
+    }
+    Ok((bytes, exceeded))
 }
 
 fn path_from_bytes(path: &[u8]) -> Result<PathBuf, BackendError> {
@@ -954,16 +1108,6 @@ fn format_paths(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-fn paths_conflict(left: &[u8], right: &[u8]) -> bool {
-    left == right
-        || (left.len() < right.len()
-            && right.starts_with(left)
-            && right.get(left.len()) == Some(&b'/'))
-        || (right.len() < left.len()
-            && left.starts_with(right)
-            && left.get(right.len()) == Some(&b'/'))
-}
-
 fn command_output(stderr: &[u8], stdout: &[u8]) -> String {
     let bytes = if stderr.is_empty() { stdout } else { stderr };
     let text = String::from_utf8_lossy(bytes);
@@ -989,24 +1133,88 @@ mod tests {
 
     use gitmonger_fixtures::GitRepository;
 
-    use super::{CheckoutState, install_restore_checkout_hook, paths_conflict, status_paths};
+    use super::{
+        CheckoutState, bounded_command_output_with_limits, checked_path_record,
+        install_restore_checkout_hook, read_limited, sorted_paths_conflict, status_paths,
+    };
     use crate::write::{Storage, Writer};
 
     type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
 
     #[test]
     fn detects_file_and_directory_untracked_collisions() {
-        assert!(paths_conflict(b"a", b"a"));
-        assert!(paths_conflict(b"a", b"a/b"));
-        assert!(paths_conflict(b"a/b", b"a"));
-        assert!(!paths_conflict(b"a", b"ab"));
-        assert!(!paths_conflict(b"a/b", b"a/c"));
+        let paths: [&[u8]; 2] = [b"a", b"a/b"];
+        assert!(sorted_paths_conflict(&paths, b"a"));
+        assert!(sorted_paths_conflict(&paths, b"a/b"));
+        assert!(sorted_paths_conflict(&paths, b"a/b/c"));
+        assert!(!sorted_paths_conflict(&paths, b"ab"));
+        assert!(sorted_paths_conflict(&paths, b"a/c"));
     }
 
     #[test]
     fn parses_untracked_and_ignored_status_records() {
-        let paths = status_paths(b"?? one.txt\0!! ignored.txt\0 M tracked.txt\0");
+        let paths =
+            status_paths(b"?? one.txt\0!! ignored.txt\0 M tracked.txt\0").collect::<Vec<_>>();
         assert_eq!(paths, [b"one.txt".as_slice(), b"ignored.txt".as_slice()]);
+    }
+
+    #[test]
+    fn sorted_conflict_lookup_keeps_literal_boundary_rules() {
+        let paths: [&[u8]; 4] = [b"a", b"a/child", b"a.txt", b"z/child"];
+        assert!(sorted_paths_conflict(&paths, b"a"));
+        assert!(sorted_paths_conflict(&paths, b"a/child/grandchild"));
+        assert!(sorted_paths_conflict(&paths, b"z"));
+        assert!(!sorted_paths_conflict(&paths, b"ab"));
+        assert!(sorted_paths_conflict(&paths, b"a/childish"));
+        let child_only: [&[u8]; 1] = [b"a/child"];
+        assert!(!sorted_paths_conflict(&child_only, b"a/childish"));
+        assert!(sorted_paths_conflict(&paths, b"a.txt/child"));
+    }
+
+    #[test]
+    fn sorted_conflict_lookup_skips_lexical_sibling_before_descendant() {
+        let paths: [&[u8]; 2] = [b"a!", b"a/b"];
+        assert!(sorted_paths_conflict(&paths, b"a"));
+        let non_utf8: [&[u8]; 2] = [b"a!", b"a/\xff"];
+        assert!(sorted_paths_conflict(&non_utf8, b"a"));
+    }
+
+    #[test]
+    fn path_record_limit_is_checked_before_retaining_the_next_record() {
+        assert_eq!(checked_path_record(0, 2).expect("first"), 1);
+        assert_eq!(checked_path_record(1, 2).expect("second"), 2);
+        assert_eq!(
+            checked_path_record(2, 2)
+                .expect_err("third exceeds injected cap")
+                .code(),
+            "repo.resources"
+        );
+    }
+
+    #[test]
+    fn output_reader_retains_only_limit_plus_one_bytes() -> Result {
+        let (bytes, exceeded) = read_limited(&b"12345"[..], 3)?;
+        if bytes != b"1234" || !exceeded {
+            return Err("reader did not retain an overflow sentinel".into());
+        }
+        let (bytes, exceeded) = read_limited(&b"123"[..], 3)?;
+        if bytes != b"123" || exceeded {
+            return Err("reader rejected output at the exact limit".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn command_output_limit_returns_a_resource_error() -> Result {
+        let mut command = Command::new("git");
+        command.arg("--version");
+        let Err(error) = bounded_command_output_with_limits(&mut command, 1, 1) else {
+            return Err("Git version output exceeded no limit".into());
+        };
+        if error.code() != "repo.resources" || !error.message().contains("1 byte stdout") {
+            return Err(format!("unexpected output limit error: {error}").into());
+        }
+        Ok(())
     }
 
     #[test]
@@ -1263,6 +1471,25 @@ mod tests {
             );
             let status = repository.git(&["status", "--porcelain=v1", "--", "gate-output.txt"])?;
             assert_eq!(status.trim(), "?? gate-output.txt");
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_tracked_finds_descendants_after_a_lexical_sibling() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("a!", b"sibling\n")?;
+            repository.write_file("a/b", b"target\n")?;
+            repository.add_all()?;
+            let target = repository.commit_at("target", 1_700_000_000)?;
+            repository.write_file("a/b", b"user edit\n")?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            writer.restore_tracked(&target, &[PathBuf::from("a")])?;
+
+            assert_eq!(fs::read(repository.path().join("a/b"))?, b"target\n");
             Ok(())
         })()
         .expect("checkout fixture");

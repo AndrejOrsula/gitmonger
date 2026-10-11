@@ -155,6 +155,9 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
         Command::ImportTodo { todo, range } => {
             execute_import_todo(&directory, todo, range, cli.format)
         }
+        Command::ImportHc { rewrite, evidence } => {
+            execute_import_hc(&directory, rewrite, evidence, cli.format)
+        }
         Command::Forge {
             range,
             provider,
@@ -234,6 +237,7 @@ fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Plan { .. } => "plan",
         Command::ImportTodo { .. } => "import-todo",
+        Command::ImportHc { .. } => "import-hc",
         Command::Forge { .. } => "forge",
         Command::Completions { .. } => "completions",
         Command::Man => "man",
@@ -303,6 +307,33 @@ fn execute_import_todo(
         &mut io::stdout().lock(),
         format,
         "import-todo",
+        &imported.plan,
+        &imported.report,
+    )
+    .map_err(Failure::output)?;
+    if format == Format::Human && !imported.report.findings.is_empty() {
+        output::write_check(&mut io::stderr().lock(), Format::Human, &imported.report)
+            .map_err(Failure::output)?;
+    }
+    Ok(imported.report.exit_code())
+}
+
+fn execute_import_hc(
+    repository_path: &Path,
+    rewrite_path: &Path,
+    evidence_path: &Path,
+    format: Format,
+) -> Result<u8, Failure> {
+    let rewrite = interop::read_hc_input(rewrite_path, interop::HcInputKind::Rewrite)
+        .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
+    let evidence = interop::read_hc_input(evidence_path, interop::HcInputKind::Evidence)
+        .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
+    let imported = gitmonger::import_hc(repository_path, &rewrite, &evidence)
+        .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
+    output::write_named_plan(
+        &mut io::stdout().lock(),
+        format,
+        "import-hc",
         &imported.plan,
         &imported.report,
     )

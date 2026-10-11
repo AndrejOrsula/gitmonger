@@ -12,7 +12,7 @@ pub enum SignatureDisposition {
     Error,
 }
 
-/// Classify one Git signature status according to D2.
+/// Classify one Git signature status according to the repository policy.
 ///
 /// `N` and `B` are errors in every mode.  `E`, `U`, `X`, `Y`, and `R` are
 /// warnings by default and become errors in strict mode.  `G` is the only

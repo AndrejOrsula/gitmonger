@@ -104,6 +104,29 @@ impl Analysis {
         })
     }
 
+    /// Read endpoint objects and materialize hunk text only for paths with
+    /// hunk assignments in the supplied plan.
+    ///
+    /// The returned analysis is scoped to the plan's hunk paths. Call
+    /// [`Self::report`] only with plans whose hunk-referenced paths are a
+    /// subset of those paths. Use [`Self::read`] when plans may change or when
+    /// reporting arbitrary plans.
+    ///
+    /// # Errors
+    /// Returns repository read failures or bounded analysis resource errors.
+    pub fn read_for_plan(repository: &Path, plan: &Plan) -> Result<Self, OrderError> {
+        let backend = Writer::open(repository, Storage::Memory)?;
+        let snapshot = backend.inspect(&plan.meta.target, &plan.meta.base)?;
+        let catalog = Catalog::read_for_plan(&backend, &snapshot, plan)?;
+        let (dependencies, findings) = resolve::read(&backend, &snapshot)?;
+        Ok(Self {
+            snapshot,
+            catalog,
+            dependencies,
+            findings,
+        })
+    }
+
     /// Check dependencies in the supplied unit order and suggest a stable order.
     ///
     /// # Errors
@@ -350,5 +373,5 @@ fn resources(error: impl std::fmt::Display) -> OrderError {
 /// # Errors
 /// Returns endpoint read errors or resource-limit failures.
 pub fn order(repository: &Path, plan: &Plan) -> Result<OrderReport, OrderError> {
-    Analysis::read(repository, &plan.meta.target, &plan.meta.base)?.report(plan)
+    Analysis::read_for_plan(repository, plan)?.report(plan)
 }

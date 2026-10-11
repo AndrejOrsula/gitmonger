@@ -246,14 +246,17 @@ pub struct Unit {
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub message: String,
-    /// Optional commit body.
+    /// Optional commit body. Lines must satisfy the effective `body_wrap`
+    /// policy (default: 80 Unicode scalar values per line).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     /// Paths copied into this unit from the target tree.
     #[serde(default)]
     pub paths: Vec<String>,
     /// Hunk references.  Checking resolves them against the target diff;
-    /// only the spine-file hunk catalogue is currently accepted.
+    /// regular text paths with unchanged modes are accepted. Additions,
+    /// deletions, mode changes, binary files, symlinks, and gitlinks remain
+    /// whole-path changes.
     #[serde(default)]
     pub hunks: Vec<Hunk>,
 }

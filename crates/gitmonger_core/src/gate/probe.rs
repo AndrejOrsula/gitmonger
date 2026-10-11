@@ -41,19 +41,21 @@ pub fn finish(
 ) -> ProbeOutcome {
     let rust = before.rust.and_then(|snapshot| {
         snapshot
-            .after(repository)
+            .after_for_paths(repository, paths)
             .map_err(|error| error.to_string())
     });
     let mut evidence = vec![match rust {
         Ok(rust) => SourceEvidence {
             language: "rust".into(),
             sources: rust.sources,
+            negative_paths: rust.negative_paths,
             complete: rust.complete,
             reason: rust.reason,
         },
         Err(reason) => SourceEvidence {
             language: "rust".into(),
             sources: BTreeSet::new(),
+            negative_paths: BTreeSet::new(),
             complete: false,
             reason: Some(reason),
         },
@@ -116,6 +118,7 @@ fn append_language(
     evidence.push(SourceEvidence {
         language: language.into(),
         sources: result.sources,
+        negative_paths: BTreeSet::new(),
         complete: result.complete,
         reason: result.reason,
     });
@@ -131,11 +134,16 @@ pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
             .and_then(|language| evidence.iter().find(|record| record.language == language));
         let (code, severity, message) = match record {
             Some(record) if record.complete && record.sources.contains(path) => continue,
-            Some(record) if record.complete => (
-                "gate.vacuous",
-                Severity::Error,
-                format!("{path} was not reached by the {} probe", record.language),
-            ),
+            Some(record)
+                if record.complete
+                    && (record.language != "rust" || record.negative_paths.contains(path)) =>
+            {
+                (
+                    "gate.vacuous",
+                    Severity::Error,
+                    format!("{path} was not reached by the {} probe", record.language),
+                )
+            }
             Some(record) => (
                 "gate.unprobed",
                 Severity::Warn,
@@ -182,6 +190,7 @@ mod tests {
         let evidence = [SourceEvidence {
             language: "rust".into(),
             sources: BTreeSet::from(["src/lib.rs".into()]),
+            negative_paths: BTreeSet::from(["src/orphan.rs".into()]),
             complete: true,
             reason: None,
         }];
@@ -201,5 +210,19 @@ mod tests {
                 .iter()
                 .all(|finding| finding.severity == Severity::Warn)
         );
+    }
+
+    #[test]
+    fn rust_absence_requires_explicit_negative_coverage() {
+        let evidence = [SourceEvidence {
+            language: "rust".into(),
+            sources: BTreeSet::from(["crates/c/src/lib.rs".into()]),
+            negative_paths: BTreeSet::new(),
+            complete: true,
+            reason: None,
+        }];
+        let findings = evaluate(&evidence, &["crates/a/src/lib.rs".into()]);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].code, "gate.unprobed");
     }
 }

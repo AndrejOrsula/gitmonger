@@ -258,6 +258,46 @@ const CATALOG: &[CodeExplanation] = &[
         "Inspect the process environment and rerun the gate.",
     ),
     entry(
+        "hc.evidence_schema",
+        "The hc log evidence is malformed or uses an unsupported JSON shape.",
+        "Provide complete `hc log --json` evidence matching the rewrite source commit.",
+    ),
+    entry(
+        "hc.hash",
+        "A local fingerprint could not be represented during hc import.",
+        "Retry with a supported source catalog and report a reproducible importer failure.",
+    ),
+    entry(
+        "hc.input",
+        "An hc rewrite or log evidence file could not be read.",
+        "Check both input paths and permissions, then retry with the matching files.",
+    ),
+    entry(
+        "hc.input_limit",
+        "An hc JSON input exceeds its per-file byte limit.",
+        "Reduce each input file to at most 8 MiB and retry.",
+    ),
+    entry(
+        "hc.input_utf8",
+        "An hc JSON input is not valid UTF-8 text.",
+        "Save both hc JSON inputs as UTF-8 and retry.",
+    ),
+    entry(
+        "hc.resources",
+        "hc import exceeded a bounded input or mapping resource.",
+        "Reduce the repository comparison or input size within the documented bounds.",
+    ),
+    entry(
+        "hc.rewrite_schema",
+        "The hc rewrite input is malformed or uses an unsupported JSON shape.",
+        "Provide a supported `hc rewrite` JSON document with one source rewrite.",
+    ),
+    entry(
+        "hc.unsupported",
+        "The hc rewrite or evidence cannot be mapped unambiguously to local endpoint changes.",
+        "Refresh matching `hc log --json` evidence and keep assignments within supported paths and hunks.",
+    ),
+    entry(
         "hunk.resources",
         "A bounded hunk catalog allocation or count could not be completed.",
         "Reduce the endpoint source size or review the hunk input manually.",
@@ -269,8 +309,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "hunk.unsupported",
-        "The requested hunk is outside the supported spine cases or does not resolve canonically.",
-        "Use a supported hunk path or assign the whole path after reviewing the diff.",
+        "Hunks require unchanged-mode regular text paths; additions, deletions, mode changes, binary files, symlinks, and gitlinks are unsupported.",
+        "Assign unsupported changes as whole paths, or refresh the hunk evidence if its address no longer resolves.",
     ),
     entry(
         "jj.divergent_change",
@@ -413,6 +453,11 @@ const CATALOG: &[CodeExplanation] = &[
         "Assign the conflicting path consistently or resolve the file/directory transition.",
     ),
     entry(
+        "repo.ambiguous_object",
+        "A hexadecimal source commit prefix matches multiple local objects.",
+        "Use a longer full or unique commit object ID and retry the import.",
+    ),
+    entry(
         "repo.base_not_parent",
         "A single-commit plan base is not the target's first parent.",
         "Use the target's first parent as the base or use an explicit range.",
@@ -551,6 +596,11 @@ const CATALOG: &[CodeExplanation] = &[
         "repo.notes",
         "The gate-cache notes ref could not be read or written.",
         "Inspect notes-ref permissions and retry; uncached execution remains authoritative.",
+    ),
+    entry(
+        "repo.object_prefix",
+        "A hexadecimal source commit prefix is too short or does not identify a local commit.",
+        "Use a longer commit object ID that uniquely resolves in the repository.",
     ),
     entry(
         "repo.path_conflict",
@@ -901,6 +951,16 @@ mod tests {
             "churn.blame_unavailable",
             "todo.unsupported_command",
             "todo.input_utf8",
+            "hc.evidence_schema",
+            "hc.hash",
+            "hc.input",
+            "hc.input_limit",
+            "hc.input_utf8",
+            "hc.resources",
+            "hc.rewrite_schema",
+            "hc.unsupported",
+            "repo.ambiguous_object",
+            "repo.object_prefix",
             "jj.invalid_change_id",
             "repo.descendants",
             "repo.provenance",

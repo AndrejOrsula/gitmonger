@@ -26,4 +26,5 @@ pub use gitmonger_plan::{Directory, DraftPlan, PlanContext, PlannerBackend, dire
 pub use gitmonger_plan::{
     ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge,
 };
+pub use gitmonger_plan::{HcError, HcPlan, import_hc};
 pub use gitmonger_plan::{TodoError, TodoPlan, import_todo};

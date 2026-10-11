@@ -1,5 +1,7 @@
 //! Rust dependency and declaration extraction.
 
+use std::sync::Arc;
+
 use tree_sitter::Node;
 
 use crate::{
@@ -141,7 +143,7 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
     tasks
         .try_reserve(1)
         .map_err(|error| resource(format!("use traversal allocation failed: {error}")))?;
-    tasks.push((argument, String::new()));
+    tasks.push((argument, Arc::from("")));
 
     while let Some((current, prefix)) = tasks.pop() {
         match current.kind() {
@@ -154,7 +156,7 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
                 let Some(list) = current.child_by_field_name("list") else {
                     continue;
                 };
-                push_use_task(&mut tasks, list, joined)?;
+                push_use_task(&mut tasks, list, Arc::from(joined))?;
             }
             "use_list" => {
                 push_named_children_reverse(&mut tasks, current, &prefix)?;
@@ -200,9 +202,9 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
 }
 
 fn push_named_children_reverse<'tree>(
-    tasks: &mut Vec<(Node<'tree>, String)>,
+    tasks: &mut Vec<(Node<'tree>, Arc<str>)>,
     node: Node<'tree>,
-    prefix: &str,
+    prefix: &Arc<str>,
 ) -> Result<(), ExtractError> {
     let mut index = node.named_child_count();
     while index > 0 {
@@ -212,15 +214,15 @@ fn push_named_children_reverse<'tree>(
         let Some(child) = node.named_child(child_index) else {
             continue;
         };
-        push_use_task(tasks, child, clone_text(prefix)?)?;
+        push_use_task(tasks, child, Arc::clone(prefix))?;
     }
     Ok(())
 }
 
 fn push_use_task<'tree>(
-    tasks: &mut Vec<(Node<'tree>, String)>,
+    tasks: &mut Vec<(Node<'tree>, Arc<str>)>,
     node: Node<'tree>,
-    prefix: String,
+    prefix: Arc<str>,
 ) -> Result<(), ExtractError> {
     if tasks.len() >= MAX_USE_TASKS {
         return Err(resource("use traversal exceeds 100000 tasks"));
@@ -380,18 +382,6 @@ fn join_module(prefix: &str, path: &str) -> Result<String, ExtractError> {
     Ok(joined)
 }
 
-fn clone_text(text: &str) -> Result<String, ExtractError> {
-    if text.len() > crate::MAX_ITEM_TEXT_BYTES {
-        return Err(resource("use prefix exceeds 16 KiB"));
-    }
-    let mut clone = String::new();
-    clone
-        .try_reserve(text.len())
-        .map_err(|error| resource(format!("use prefix allocation failed: {error}")))?;
-    clone.push_str(text);
-    Ok(clone)
-}
-
 fn path_node<'tree>(node: Node<'tree>, _path: &str) -> Node<'tree> {
     node.child_by_field_name("path").unwrap_or(node)
 }
@@ -406,6 +396,57 @@ fn resource(message: impl Into<String>) -> ExtractError {
 mod tests {
     use super::*;
     use crate::{Language, LanguageExtractor, ReferenceKind, TreeSitter, extract_deps};
+
+    #[test]
+    fn grouped_use_fan_out_does_not_amplify_prefix_allocations() -> Result<(), ExtractError> {
+        let prefix = format!("{}tail", "segment::".repeat(1_800));
+        if prefix.len() > crate::MAX_ITEM_TEXT_BYTES {
+            return Err(resource("test prefix exceeds the Rust reference limit"));
+        }
+        let names = (0..2_000)
+            .map(|index| format!("leaf{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let source = format!("use {prefix}::{{{names}}};");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .map_err(|error| resource(format!("Rust parser setup failed: {error}")))?;
+        let tree = parser
+            .parse(source.as_bytes(), None)
+            .ok_or_else(|| resource("Rust parser did not produce a tree"))?;
+        let mut scoped_list = None;
+        let mut cursor = vec![tree.root_node()];
+        while let Some(node) = cursor.pop() {
+            if node.kind() == "scoped_use_list" {
+                scoped_list = Some(node);
+                break;
+            }
+            cursor.extend((0..node.child_count()).filter_map(|index| node.child(index)));
+        }
+        let scoped_list = scoped_list.ok_or_else(|| resource("grouped use list was not parsed"))?;
+        let list = scoped_list
+            .child_by_field_name("list")
+            .ok_or_else(|| resource("grouped use list has no list node"))?;
+        let mut tasks = Vec::new();
+        let prefix = Arc::<str>::from(prefix);
+        push_named_children_reverse(&mut tasks, list, &prefix)?;
+        if tasks.len() != 2_000 {
+            return Err(resource(format!(
+                "expected 2000 queued use children, found {}",
+                tasks.len()
+            )));
+        }
+        if !tasks
+            .iter()
+            .all(|(_, queued_prefix)| Arc::ptr_eq(&prefix, queued_prefix))
+        {
+            return Err(resource(
+                "grouped use children do not share their queued prefix allocation",
+            ));
+        }
+        Ok(())
+    }
 
     #[test]
     fn extracts_rust_declarations_grouped_uses_and_macro_paths() -> Result<(), ExtractError> {

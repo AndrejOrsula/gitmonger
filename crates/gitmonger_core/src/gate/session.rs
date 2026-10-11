@@ -566,7 +566,8 @@ fn cache_covers_paths(evidence: &[cache::SourceEvidence], paths: &[String]) -> b
         };
         match language {
             "python" => entry.sources.contains(path),
-            "rust" | "typescript" => true,
+            "rust" => entry.sources.contains(path) || entry.negative_paths.contains(path),
+            "typescript" => true,
             _ => false,
         }
     })
@@ -788,5 +789,37 @@ impl StageName for GateCommit {
             GateStage::Unit { .. } => "unit",
             GateStage::Descendant { .. } => "descendant",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::cache_covers_paths;
+    use crate::gate::cache::SourceEvidence;
+
+    #[test]
+    fn rust_cache_coverage_is_specific_to_requested_paths() {
+        let evidence = [SourceEvidence {
+            language: "rust".into(),
+            sources: BTreeSet::from(["crates/a/src/lib.rs".into()]),
+            negative_paths: BTreeSet::from(["crates/a/src/orphan.rs".into()]),
+            complete: true,
+            reason: None,
+        }];
+
+        assert!(cache_covers_paths(
+            &evidence,
+            &["crates/a/src/lib.rs".into()]
+        ));
+        assert!(cache_covers_paths(
+            &evidence,
+            &["crates/a/src/orphan.rs".into()]
+        ));
+        assert!(!cache_covers_paths(
+            &evidence,
+            &["crates/b/src/orphan.rs".into()]
+        ));
     }
 }

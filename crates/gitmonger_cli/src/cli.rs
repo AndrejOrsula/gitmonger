@@ -65,6 +65,15 @@ pub enum Command {
         #[arg(long, required = true, value_name = "RANGE")]
         range: String,
     },
+    /// Import one hc rewrite entry using matching hc log evidence.
+    ImportHc {
+        /// hc rewrite JSON file to read.
+        #[arg(value_name = "REWRITE")]
+        rewrite: PathBuf,
+        /// Matching `hc log --json` evidence file.
+        #[arg(long, required = true, value_name = "PATH")]
+        evidence: PathBuf,
+    },
     /// Print branch, push, and review-request commands for a source range.
     Forge {
         /// Explicit linear source range.
@@ -120,7 +129,7 @@ pub enum Command {
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// List bounded spine-file hunks for a commit or range.
+    /// List bounded hunks for eligible regular text files in a commit or range.
     Hunks {
         /// Commit or range whose changed paths should be catalogued.
         #[arg(value_name = "COMMIT|RANGE")]
@@ -243,6 +252,28 @@ mod tests {
                 commit: "HEAD".into(),
             })
         );
+    }
+
+    #[test]
+    fn import_hc_requires_matching_log_evidence() {
+        let cli = Cli::parse_from([
+            "gitmonger",
+            "import-hc",
+            "rewrite.json",
+            "--evidence",
+            "log.json",
+        ]);
+        assert_eq!(
+            cli.command,
+            Some(Command::ImportHc {
+                rewrite: "rewrite.json".into(),
+                evidence: "log.json".into(),
+            })
+        );
+
+        let error = Cli::try_parse_from(["gitmonger", "import-hc", "rewrite.json"])
+            .expect_err("import-hc requires --evidence");
+        assert_eq!(error.exit_code(), 2);
     }
 
     #[test]

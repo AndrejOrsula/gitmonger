@@ -663,8 +663,8 @@ fn completed<B: VcsBackend>(
     // deterministic plan coverage and policy validation.
     let mut coverage_snapshot = snapshot.clone();
     coverage_snapshot.head = Some(coverage_snapshot.target.clone());
-    let catalog =
-        crate::hunks::Catalog::read(backend, &snapshot).map_err(|error| error.to_string())?;
+    let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, &plan)
+        .map_err(|error| error.to_string())?;
     let checked = check_with_catalog(&plan, &coverage_snapshot, &catalog);
     if !checked.ok() {
         return Err("published plan no longer passes coverage checks".to_owned());
@@ -716,8 +716,8 @@ fn completed_reparent<B: VcsBackend>(
     let mut coverage_snapshot = snapshot.clone();
     coverage_snapshot.head = Some(coverage_snapshot.target.clone());
     coverage_snapshot.descendants = None;
-    let catalog =
-        crate::hunks::Catalog::read(backend, &snapshot).map_err(|error| error.to_string())?;
+    let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, &plan)
+        .map_err(|error| error.to_string())?;
     let checked = check_with_catalog(&plan, &coverage_snapshot, &catalog);
     if !checked.ok() {
         return Err("captured reparent plan no longer passes split-prefix checks".to_owned());

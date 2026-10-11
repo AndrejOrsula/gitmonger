@@ -690,6 +690,9 @@ impl GitBackend {
         // Rename tracking buffers every addition and deletion with its path
         // before any callback runs, so a first pass without it bounds the
         // changed path text before that buffer exists.
+        // Both passes use the same counters: otherwise the nominal total
+        // budget could be spent once during the preflight and again while
+        // retaining the final changes.
         let objects = BoundedObjects::new(&self.repository.objects, bounds);
         let mut base_buffer = Vec::new();
         let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
@@ -727,7 +730,6 @@ impl GitBackend {
             message: format!("could not compare base and target trees: {source}"),
         })?;
 
-        let objects = BoundedObjects::new(&self.repository.objects, bounds);
         let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
         let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
         let options =
@@ -843,18 +845,23 @@ impl GitBackend {
             })?
             .untracked_files(gix::status::UntrackedFiles::Files);
         let changes = status
-            .into_iter(Vec::<BString>::new())
+            .into_iter(std::iter::empty::<BString>())
             .map_err(|source| Error::Status {
                 message: format!("could not inspect repository status: {source}"),
             })?;
-        let mut dirty = false;
-        for item in changes {
-            item.map_err(|source| Error::Status {
+        let changes = changes.map(|change| {
+            change.map(|_| ()).map_err(|source| Error::Status {
                 message: format!("could not inspect repository status: {source}"),
-            })?;
-            dirty = true;
-        }
-        Ok(dirty)
+            })
+        });
+        has_status_change(changes)
+    }
+}
+
+fn has_status_change<E>(mut changes: impl Iterator<Item = Result<(), E>>) -> Result<bool, E> {
+    match changes.next() {
+        Some(item) => item.map(|()| true),
+        None => Ok(false),
     }
 }
 
@@ -1220,6 +1227,7 @@ impl gix::objs::FindHeader for BoundedObjects<'_> {
 #[cfg(test)]
 #[allow(clippy::panic_in_result_fn)]
 mod tests {
+    use std::cell::Cell;
     use std::fmt::Write as _;
 
     use gitmonger_fixtures::GitRepository;
@@ -1230,6 +1238,17 @@ mod tests {
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn dirty_status_stops_at_first_change() {
+        let yielded = Cell::new(0);
+        let changes = std::iter::from_fn(|| {
+            yielded.set(yielded.get() + 1);
+            Some(Ok::<(), ()>(()))
+        });
+        assert!(super::has_status_change(changes).expect("status item"));
+        assert_eq!(yielded.get(), 1);
+    }
 
     /// A flat rename with an edit, an identical rename and a modification.
     fn renamed_trees()
@@ -1363,6 +1382,33 @@ mod tests {
             ..TREE_DIFF_BOUNDS
         };
         resources(bounds, "5 tree entry visits")
+    }
+
+    #[test]
+    fn tree_comparison_entry_budget_is_aggregate_across_passes() -> TestResult {
+        let repository = GitRepository::new()?;
+        repository.write_file("old.txt", b"same bytes\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.rename("old.txt", "new.txt")?;
+        repository.add_all()?;
+        let target = repository.commit_at("target", 1_700_000_001)?;
+        let tree = |commit: &str| -> Result<gix::ObjectId, Box<dyn std::error::Error>> {
+            let id = repository.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
+            Ok(gix::ObjectId::from_hex(id.trim().as_bytes())?)
+        };
+        let backend = GitBackend::open(repository.path())?;
+        let bounds = TreeDiffBounds {
+            visits: 2,
+            ..TREE_DIFF_BOUNDS
+        };
+
+        let error = backend
+            .tree_changes(tree(&base)?, tree(&target)?, bounds)
+            .expect_err("two passes must share the entry visit budget");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains("2 tree entry visits"));
+        Ok(())
     }
 
     #[test]

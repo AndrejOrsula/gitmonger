@@ -7,9 +7,11 @@ pub mod churn;
 pub use churn::{Churn, ChurnError, ChurnPlan, churn};
 pub mod forge;
 pub use forge::{ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge};
+pub mod hc;
 pub mod jj;
 mod process;
 pub mod todo;
+pub use hc::{HcError, HcPlan, import_hc};
 pub use todo::{TodoError, TodoPlan, import_todo};
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -1,0 +1,1 @@
+{"commits":[{"sha":"aa6986b7ba60","subject":"fixture target","files":[{"path":"added.txt","hunks":[],"hunk_count":1,"is_new":true},{"path":"line-endings.txt","hunks":[],"hunk_count":1},{"path":"ordinary.txt","hunks":[],"hunk_count":2}]}],"summary":{"commits":1,"hunks":4}}

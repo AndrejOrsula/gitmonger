@@ -350,7 +350,8 @@ pub trait VcsBackend {
     ) -> Result<String, BackendError>;
     /// Build a tree from whole-path copies and explicit cumulative hunk blobs.
     ///
-    /// Backends which do not implement hunk edits retain the P2 behaviour:
+    /// Backends which do not implement hunk edits retain the existing
+    /// whole-path behavior:
     /// calls without hunk edits delegate to [`Self::build_tree`], while calls
     /// with hunk edits return a typed unsupported error.
     ///
@@ -673,6 +674,93 @@ impl Writer {
             storage,
             inspector,
         })
+    }
+
+    /// Read a commit by a hexadecimal object-id prefix that has exactly one
+    /// match in this repository's object store.
+    ///
+    /// This deliberately ignores references and revision-disambiguation
+    /// configuration. It does not peel annotated tags.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed backend error when `prefix` is malformed, does not
+    /// identify exactly one commit object, or that commit cannot be read.
+    pub fn read_commit_prefix(&self, prefix: &str) -> Result<CommitRecord, BackendError> {
+        let oid_hex_len = self.repo.object_hash().len_in_hex();
+        if !(gix::hash::Prefix::MIN_HEX_LEN..=oid_hex_len).contains(&prefix.len())
+            || !prefix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(BackendError::InvalidInput {
+                message: format!(
+                    "invalid hexadecimal object-id prefix (expected {}..={oid_hex_len} hexadecimal digits)",
+                    gix::hash::Prefix::MIN_HEX_LEN
+                ),
+            });
+        }
+        let mut full_hex = [b'0'; gix::hash::Kind::longest().len_in_hex()];
+        let prefix_end =
+            full_hex
+                .get_mut(..prefix.len())
+                .ok_or_else(|| BackendError::InvalidInput {
+                    message: format!("object-id prefix `{prefix}` is too long"),
+                })?;
+        prefix_end.copy_from_slice(prefix.as_bytes());
+        let oid_hex = full_hex
+            .get(..oid_hex_len)
+            .ok_or_else(|| BackendError::InvalidInput {
+                message: format!("repository object-id length {oid_hex_len} is unsupported"),
+            })?;
+        let oid =
+            gix::ObjectId::from_hex(oid_hex).map_err(|source| BackendError::InvalidInput {
+                message: format!("invalid hexadecimal object-id prefix `{prefix}`: {source}"),
+            })?;
+        let parsed = gix::hash::Prefix::new(&oid, prefix.len()).map_err(|source| {
+            BackendError::InvalidInput {
+                message: format!("invalid hexadecimal object-id prefix `{prefix}`: {source}"),
+            }
+        })?;
+        let id = self
+            .repo
+            .objects
+            .lookup_prefix(parsed, None)
+            .map_err(|source| BackendError::Repository {
+                code: "repo.object_prefix".to_owned(),
+                message: format!("could not look up object-id prefix `{prefix}`: {source}"),
+            })?
+            .ok_or_else(|| BackendError::InvalidObject {
+                oid: prefix.to_owned(),
+                message: format!("object-id prefix `{prefix}` did not match an object"),
+            })?
+            .map_err(|()| {
+                BackendError::new(
+                    "repo.ambiguous_object",
+                    format!("object-id prefix `{prefix}` matches multiple objects"),
+                )
+            })?;
+        let header = self
+            .repo
+            .find_header(id)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: id.to_string(),
+                message: format!("could not read object header for `{id}`: {source}"),
+            })?;
+        if header.kind() != gix::objs::Kind::Commit {
+            return Err(BackendError::InvalidObject {
+                oid: id.to_string(),
+                message: format!("object `{id}` is {}, expected commit", header.kind()),
+            });
+        }
+        if header.size() > MAX_COMMIT_BYTES {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "commit `{id}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
+                    header.size()
+                ),
+            ));
+        }
+        self.read_commit(&id.to_string())
     }
 
     /// Read a blob only when its decoded size is within `limit` bytes.

@@ -234,7 +234,7 @@
       "description": "One ordered commit in a plan.",
       "properties": {
         "body": {
-          "description": "Optional commit body.",
+          "description": "Optional commit body. Lines must satisfy the effective `body_wrap`\npolicy (default: 80 Unicode scalar values per line).",
           "type": [
             "string",
             "null"
@@ -242,7 +242,7 @@
         },
         "hunks": {
           "default": [],
-          "description": "Hunk references.  Checking resolves them against the target diff;\nonly the spine-file hunk catalogue is currently accepted.",
+          "description": "Hunk references.  Checking resolves them against the target diff;\nregular text paths with unchanged modes are accepted. Additions,\ndeletions, mode changes, binary files, symlinks, and gitlinks remain\nwhole-path changes.",
           "items": {
             "$ref": "#/$defs/Hunk"
           },

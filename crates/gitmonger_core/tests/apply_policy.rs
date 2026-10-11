@@ -220,6 +220,39 @@ mod tests {
     }
 
     #[test]
+    fn oversized_schedule_is_rejected_during_preview() {
+        const MAX_SCHEDULE_BYTES: usize = 16 * 1024 * 1024;
+
+        let (repository, base, target) = split_repository();
+        let directory = tempdir().expect("schedule directory");
+        let mut schedule = String::from(
+            "[[entry]]\nunit = 1\ndate = \"2023-11-14T22:13:20Z\"\n\n[[entry]]\nunit = 2\ndate = \"2023-11-14T22:13:21Z\"\n",
+        );
+        schedule.extend(std::iter::repeat_n(
+            ' ',
+            MAX_SCHEDULE_BYTES + 1 - schedule.len(),
+        ));
+        fs::write(directory.path().join("schedule.toml"), schedule).expect("oversized schedule");
+
+        let mut plan = split_plan(&base, &target);
+        plan.meta.timestamps = Timestamps::Schedule;
+        plan.meta.schedule = Some("schedule.toml".to_owned());
+
+        let error = apply(
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                plan_directory: Some(directory.path().to_owned()),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("preview must reject schedule input beyond its byte limit");
+
+        assert_eq!(error.code(), "plan.schedule");
+        assert!(error.to_string().contains("exceeds 16777216-byte limit"));
+    }
+
+    #[test]
     fn authored_schedule_preserves_each_offset_in_actual_commit_headers() {
         let (repository, base, target) = split_repository();
         let directory = tempdir().expect("schedule directory");

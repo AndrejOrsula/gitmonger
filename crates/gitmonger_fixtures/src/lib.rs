@@ -48,8 +48,8 @@ pub enum Error {
     /// Git returned bytes that were not UTF-8 where text was expected.
     #[error("git output was not UTF-8: {0}")]
     Utf8(#[from] FromUtf8Error),
-    /// A path supplied to the fixture helper was not repository-relative.
-    #[error("fixture path must be relative and cannot contain `..`: {0}")]
+    /// A path was not repository-relative or would traverse a symlink.
+    #[error("fixture path is not allowed: {0}")]
     InvalidPath(PathBuf),
     /// The host cannot represent a requested filesystem feature.
     #[error("fixture requires unsupported host feature: {0}")]
@@ -195,7 +195,7 @@ impl GitRepository {
     /// Returns [`Error::InvalidPath`] for an unsafe path or [`Error::Io`] if
     /// the file cannot be written.
     pub fn write_file(&self, relative: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
-        let path = self.path_for(relative.as_ref())?;
+        let path = self.path_for_mutation(relative.as_ref(), true)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -211,7 +211,7 @@ impl GitRepository {
     /// Returns [`Error::InvalidPath`] for an unsafe path or [`Error::Io`] if
     /// the file cannot be written.
     pub fn write_repeated(&self, relative: impl AsRef<Path>, byte: u8, length: u64) -> Result<()> {
-        let path = self.path_for(relative.as_ref())?;
+        let path = self.path_for_mutation(relative.as_ref(), true)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -244,7 +244,7 @@ impl GitRepository {
     /// Returns [`Error::InvalidPath`] for an unsafe path or [`Error::Io`] if
     /// removal fails for a reason other than the path being absent.
     pub fn remove_file(&self, relative: impl AsRef<Path>) -> Result<()> {
-        let path = self.path_for(relative.as_ref())?;
+        let path = self.path_for_mutation(relative.as_ref(), false)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -259,8 +259,8 @@ impl GitRepository {
     /// Returns [`Error::InvalidPath`] for an unsafe path or [`Error::Io`] if
     /// the rename fails.
     pub fn rename(&self, from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
-        let from = self.path_for(from.as_ref())?;
-        let to = self.path_for(to.as_ref())?;
+        let from = self.path_for_mutation(from.as_ref(), false)?;
+        let to = self.path_for_mutation(to.as_ref(), false)?;
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -278,7 +278,7 @@ impl GitRepository {
     pub fn symlink(&self, target: &Path, link: impl AsRef<Path>) -> Result<()> {
         use std::os::unix::fs::symlink;
 
-        let link = self.path_for(link.as_ref())?;
+        let link = self.path_for_mutation(link.as_ref(), false)?;
         if let Some(parent) = link.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -306,7 +306,7 @@ impl GitRepository {
     pub fn set_executable(&self, relative: impl AsRef<Path>) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
-        let path = self.path_for(relative.as_ref())?;
+        let path = self.path_for_mutation(relative.as_ref(), true)?;
         let mut permissions = fs::metadata(&path)?.permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(path, permissions)?;
@@ -380,6 +380,30 @@ impl GitRepository {
     fn path_for(&self, relative: &Path) -> Result<PathBuf> {
         validate_relative_path(relative)?;
         Ok(self.path().join(relative))
+    }
+
+    fn path_for_mutation(&self, relative: &Path, reject_final_symlink: bool) -> Result<PathBuf> {
+        let path = self.path_for(relative)?;
+        let mut current = self.path().to_path_buf();
+        let mut components = relative
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .peekable();
+        while let Some(Component::Normal(component)) = components.next() {
+            current.push(component);
+            let is_final = components.peek().is_none();
+            match fs::symlink_metadata(&current) {
+                Ok(metadata)
+                    if metadata.file_type().is_symlink() && (!is_final || reject_final_symlink) =>
+                {
+                    return Err(Error::InvalidPath(relative.to_owned()));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(path)
     }
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
@@ -552,7 +576,7 @@ pub enum EdgeCase {
     CaseOnlyPaths,
 }
 
-/// The complete P0.2 edge-case catalog.
+/// The complete filesystem edge-case catalog.
 pub const EDGE_CASES: &[EdgeCase] = &[
     EdgeCase::Binary,
     EdgeCase::Deletion,
@@ -567,7 +591,7 @@ pub const EDGE_CASES: &[EdgeCase] = &[
     EdgeCase::CaseOnlyPaths,
 ];
 
-/// Return the complete P0.2 edge-case catalog.
+/// Return the complete filesystem edge-case catalog.
 #[must_use]
 pub fn edge_cases() -> &'static [EdgeCase] {
     EDGE_CASES
@@ -624,7 +648,7 @@ impl Default for EdgeCasePaths {
     }
 }
 
-/// The repository containing all P0.2 filesystem edge cases.
+/// The repository containing all filesystem edge cases.
 #[derive(Debug)]
 pub struct EdgeCaseFixture {
     fixture: FixtureRepository,
@@ -905,7 +929,7 @@ impl RustCrateFixture {
     /// Return a file-level plan with the crate root last.
     ///
     /// This is complete at file granularity but deliberately vacuous under a
-    /// Rust gate until the root is introduced. P3's positive plan groups each
+    /// Rust gate until the root is introduced. The positive plan groups each
     /// module with the matching root hunk instead.
     #[must_use]
     pub fn reference_plan(&self) -> &str {
@@ -1333,6 +1357,89 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_rejects_symlink_parent_escape() -> Result<()> {
+        let repository = GitRepository::new()?;
+        let outside = tempdir()?;
+        repository.symlink(outside.path(), "link")?;
+
+        assert!(matches!(
+            repository.write_file("link/escaped", b"outside"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(!outside.path().join("escaped").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_helpers_reject_final_symlink_escape() -> Result<()> {
+        let repository = GitRepository::new()?;
+        let outside = tempdir()?;
+        let external_file = outside.path().join("file");
+        fs::write(&external_file, b"original")?;
+        repository.symlink(&external_file, "link")?;
+
+        assert!(matches!(
+            repository.write_file("link", b"changed"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(matches!(
+            repository.write_repeated("link", b'X', 3),
+            Err(Error::InvalidPath(_))
+        ));
+        assert_eq!(fs::read(external_file)?, b"original");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mutating_helpers_reject_symlink_parents_but_accept_symlink_endpoints() -> Result<()> {
+        let repository = GitRepository::new()?;
+        let outside = tempdir()?;
+        let external_file = outside.path().join("file");
+        fs::write(&external_file, b"outside")?;
+        repository.symlink(outside.path(), "link")?;
+        repository.write_file("source", b"inside")?;
+
+        assert!(matches!(
+            repository.remove_file("link/file"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(matches!(
+            repository.rename("link/file", "moved"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(matches!(
+            repository.rename("source", "link/moved"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(matches!(
+            repository.symlink(Path::new("target"), "link/new-link"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(matches!(
+            repository.set_executable("link/file"),
+            Err(Error::InvalidPath(_))
+        ));
+        assert!(fs::symlink_metadata(outside.path().join("new-link")).is_err());
+        assert_eq!(fs::read(&external_file)?, b"outside");
+        assert_eq!(fs::read(repository.path().join("source"))?, b"inside");
+
+        repository.symlink(&external_file, "endpoint")?;
+        repository.remove_file("endpoint")?;
+        repository.symlink(&external_file, "endpoint")?;
+        repository.rename("endpoint", "renamed-endpoint")?;
+        assert!(
+            fs::symlink_metadata(repository.path().join("renamed-endpoint"))?
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(external_file)?, b"outside");
         Ok(())
     }
 

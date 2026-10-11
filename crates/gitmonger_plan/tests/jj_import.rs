@@ -180,7 +180,10 @@ mod tests {
 
         let error = resolve_change(repository.path(), "jjchange", &executable)
             .expect_err("multiple records");
-        assert!(matches!(error, JjError::ResolutionOutput { .. }));
+        assert!(
+            matches!(&error, JjError::ResolutionOutput { .. }),
+            "unexpected resolve error: {error:?}"
+        );
     }
 
     #[test]

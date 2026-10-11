@@ -110,7 +110,7 @@ pub fn check_repository(
 
     let backend = Writer::open(repository, Storage::Memory)?;
     let snapshot = backend.inspect(&plan.meta.target, &plan.meta.base)?;
-    let catalog = crate::hunks::Catalog::read(&backend, &snapshot)?;
+    let catalog = crate::hunks::Catalog::read_for_plan(&backend, &snapshot, plan)?;
     Ok(check_with_catalog(plan, &snapshot, &catalog))
 }
 

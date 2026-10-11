@@ -127,7 +127,8 @@ fn explain_backend<B: VcsBackend>(backend: &B, plan: &Plan) -> Result<ExplainRep
     let snapshot = backend
         .inspect(&plan.meta.target, &plan.meta.base)
         .map_err(ExplainError::backend)?;
-    let catalog = crate::hunks::Catalog::read(backend, &snapshot).map_err(ExplainError::backend)?;
+    let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, plan)
+        .map_err(ExplainError::backend)?;
     let checked = check::check_with_catalog(plan, &snapshot, &catalog);
     let changes = snapshot
         .changes

@@ -247,7 +247,19 @@ fn decode_escaped(raw: &str) -> Option<String> {
                     }
                     u32::from_str_radix(&digits, 16).ok()?
                 } else {
-                    read_hex(&mut chars, 4)?
+                    let value = read_hex(&mut chars, 4)?;
+                    if (0xD800..=0xDBFF).contains(&value) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = read_hex(&mut chars, 4)?;
+                        if !(0xDC00..=0xDFFF).contains(&low) {
+                            return None;
+                        }
+                        0x1_0000 + ((value - 0xD800) << 10) + (low - 0xDC00)
+                    } else {
+                        value
+                    }
                 };
                 result.push(char::from_u32(value)?);
             }
@@ -332,5 +344,33 @@ type Alias = string;
                 .iter()
                 .any(|symbol| symbol.name == "View")
         );
+    }
+
+    #[test]
+    fn decodes_unicode_surrogate_pairs_in_import_paths() {
+        let source = br"
+import pair from './\uD83D\uDE00';
+import braced from './\u{1F600}';
+import unpaired from './\uD800';
+";
+        let result = extract_deps("src/main.ts", source);
+        assert!(result.is_ok());
+        let Ok(extraction) = result else { return };
+        assert!(extraction.references.iter().any(|reference| {
+            reference.module == "./😀" && reference.kind == ReferenceKind::Import
+        }));
+        assert_eq!(
+            extraction
+                .references
+                .iter()
+                .filter(|reference| reference.module == "./😀")
+                .count(),
+            2
+        );
+        assert!(extraction.diagnostics.iter().any(|diagnostic| {
+            diagnostic
+                .message
+                .contains("not a decodable string literal")
+        }));
     }
 }

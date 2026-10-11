@@ -26,6 +26,9 @@ const MAX_TOTAL_DEP_INFO_BYTES: usize = 128 * 1024 * 1024;
 const MAX_SCAN_ENTRIES: usize = 100_000;
 const MAX_DEP_INFO_FILES: usize = 16_384;
 const MAX_SOURCE_PATHS: usize = 100_000;
+const MAX_NEGATIVE_PATHS: usize = 100_000;
+const MAX_MANIFEST_DEPTH: usize = 256;
+const MAX_CARGO_TARGET_ROOTS: usize = 100_000;
 
 /// A bounded failure that prevented the probe from producing reliable
 /// evidence.
@@ -54,6 +57,7 @@ struct DepFingerprint {
     length: u64,
     digest: String,
     modified: Option<SystemTime>,
+    target_roots: Option<BTreeSet<String>>,
 }
 
 /// Snapshot used to distinguish gate-produced dep-info from ambient files.
@@ -61,7 +65,25 @@ struct DepFingerprint {
 pub struct DepSnapshot {
     repository: PathBuf,
     target_dir: Option<PathBuf>,
+    packages: Vec<PackageScope>,
+    target_roots: BTreeSet<String>,
     before: BTreeMap<PathBuf, DepFingerprint>,
+    reason: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct PackageScope {
+    root: String,
+    target_roots: BTreeSet<String>,
+    representable: bool,
+}
+
+struct FreshEvidence {
+    sources: BTreeSet<String>,
+    records: Vec<(bool, Option<BTreeSet<String>>)>,
+    fresh_files: usize,
+    parseable_files: usize,
+    unusable_files: usize,
     reason: Option<String>,
 }
 
@@ -70,6 +92,9 @@ pub struct DepSnapshot {
 pub struct RustEvidence {
     /// Repository-relative source paths mentioned by fresh dep-info files.
     pub sources: BTreeSet<String>,
+    /// Current gate input paths proven absent from every fresh target in their
+    /// uniquely owning Cargo package.
+    pub negative_paths: BTreeSet<String>,
     /// Whether at least one fresh, usable dep-info file was observed and the
     /// complete scan succeeded.
     pub complete: bool,
@@ -81,6 +106,7 @@ impl RustEvidence {
     fn unprobed(reason: impl Into<String>) -> Self {
         Self {
             sources: BTreeSet::new(),
+            negative_paths: BTreeSet::new(),
             complete: false,
             reason: Some(reason.into()),
         }
@@ -89,10 +115,9 @@ impl RustEvidence {
 
 /// Capture the dep-info state before a direct Cargo gate.
 ///
-/// Only `cargo check`, `cargo test`, and `cargo build` are eligible.  Cargo's
-/// metadata command is run directly when no explicit target directory or
-/// `CARGO_TARGET_DIR` is available, so the probe never guesses a workspace
-/// `target` directory.
+/// Only `cargo check`, `cargo test`, and `cargo build` are eligible. Cargo
+/// metadata supplies explicit package and target roots; target directory
+/// resolution still honors argv, environment, and Cargo configuration.
 ///
 /// Unsupported commands and ordinary discovery failures are represented in
 /// the returned snapshot.  They become incomplete evidence in [`DepSnapshot::after`]
@@ -107,23 +132,43 @@ pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot,
         return Ok(DepSnapshot {
             repository,
             target_dir: None,
+            packages: Vec::new(),
+            target_roots: BTreeSet::new(),
             before: BTreeMap::new(),
             reason: Some("gate is not a direct cargo check, test, or build command".to_owned()),
         });
     };
 
-    let (target_dir, resolve_reason) = resolve_target_dir(&repository, argv, &invocation);
+    let (metadata, metadata_reason) = cargo_metadata(&repository, argv, &invocation);
+    let packages = metadata
+        .as_ref()
+        .map(|metadata| package_scopes(&repository, metadata))
+        .unwrap_or_default();
+    let (target_roots, roots_reason) = match metadata.as_ref() {
+        Some(metadata) => cargo_target_roots(&repository, metadata),
+        None => (BTreeSet::new(), metadata_reason.clone()),
+    };
+    let (target_dir, resolve_reason) = resolve_target_dir(
+        &repository,
+        argv,
+        metadata
+            .as_ref()
+            .map(|metadata| metadata.target_directory.as_path()),
+        metadata_reason.as_deref(),
+    );
     let Some(target_dir) = target_dir else {
         return Ok(DepSnapshot {
             repository,
             target_dir: None,
+            packages,
+            target_roots,
             before: BTreeMap::new(),
-            reason: resolve_reason,
+            reason: roots_reason.or(resolve_reason),
         });
     };
 
-    let mut reason = resolve_reason;
-    let before = match collect_dep_info(&target_dir) {
+    let mut reason = resolve_reason.or(roots_reason);
+    let before = match collect_dep_info(&repository, &target_dir, &target_roots) {
         Ok(scan) => {
             if reason.is_none() {
                 reason = scan.reason;
@@ -139,6 +184,8 @@ pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot,
     Ok(DepSnapshot {
         repository,
         target_dir: Some(target_dir),
+        packages,
+        target_roots,
         before,
         reason,
     })
@@ -156,6 +203,20 @@ impl DepSnapshot {
     ///
     /// Returns an error when `repository` cannot be resolved to a directory.
     pub fn after(self, repository: &Path) -> Result<RustEvidence, ProbeError> {
+        self.after_for_paths(repository, &[])
+    }
+
+    /// Collect fresh dep-info and prove absence only for the current gate paths
+    /// whose Cargo target scope is unambiguous and fully fresh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `repository` cannot be resolved to a directory.
+    pub fn after_for_paths(
+        self,
+        repository: &Path,
+        paths: &[String],
+    ) -> Result<RustEvidence, ProbeError> {
         let repository = repository_root(repository)?;
         if repository != self.repository {
             return Ok(RustEvidence::unprobed(
@@ -171,67 +232,141 @@ impl DepSnapshot {
             ));
         };
 
-        let scan = match collect_dep_info(&target_dir) {
+        let scan = match collect_dep_info(&repository, &target_dir, &self.target_roots) {
             Ok(scan) => scan,
             Err(error) => return Ok(RustEvidence::unprobed(error.to_string())),
         };
 
-        let mut sources = BTreeSet::new();
-        let mut fresh_files = 0_usize;
-        let mut parseable_files = 0_usize;
-        let mut source_limit_reason = None;
-        'files: for (path, current) in scan.files {
-            let changed = is_fresh(self.before.get(&path), &current);
-            if !changed {
-                continue;
-            }
-            fresh_files = fresh_files.saturating_add(1);
-            let Ok(bytes) = read_dep_info(&path) else {
-                continue;
-            };
-            let dependencies = match parse_makefile_dependencies(&bytes) {
-                Some(dependencies) if !dependencies.is_empty() => dependencies,
-                _ => continue,
-            };
-            parseable_files = parseable_files.saturating_add(1);
-            for dependency in dependencies {
-                if let Some(source) = normalize_source(&repository, &dependency) {
-                    if sources.len() >= MAX_SOURCE_PATHS {
-                        source_limit_reason = Some(format!(
-                            "fresh dep-info source evidence exceeded {MAX_SOURCE_PATHS} paths"
-                        ));
-                        break 'files;
-                    }
-                    sources.insert(source);
+        let fresh = collect_fresh_evidence(&repository, &self.before, scan);
+        Ok(finish_fresh_evidence(
+            &repository,
+            paths,
+            &self.packages,
+            fresh,
+        ))
+    }
+}
+
+fn collect_fresh_evidence(
+    repository: &Path,
+    before: &BTreeMap<PathBuf, DepFingerprint>,
+    scan: Scan,
+) -> FreshEvidence {
+    let file_count = scan.files.len();
+    let mut fresh = FreshEvidence {
+        sources: BTreeSet::new(),
+        records: Vec::new(),
+        fresh_files: 0,
+        parseable_files: 0,
+        unusable_files: 0,
+        reason: scan.reason,
+    };
+    if fresh.records.try_reserve(file_count).is_err() {
+        fresh.reason = Some("could not reserve bounded dep-info evidence records".to_owned());
+        return fresh;
+    }
+    for (path, current) in scan.files {
+        let changed = is_fresh(before.get(&path), &current);
+        let DepFingerprint {
+            length,
+            digest,
+            target_roots,
+            ..
+        } = current;
+        let has_target_attribution = target_roots.is_some();
+        fresh.records.push((changed, target_roots));
+        if !changed {
+            continue;
+        }
+        fresh.fresh_files = fresh.fresh_files.saturating_add(1);
+        if !has_target_attribution {
+            fresh.unusable_files = fresh.unusable_files.saturating_add(1);
+            continue;
+        }
+        let Ok(bytes) = read_dep_info(&path) else {
+            fresh.unusable_files = fresh.unusable_files.saturating_add(1);
+            continue;
+        };
+        if !matches_dep_fingerprint(length, &digest, &bytes) {
+            fresh.unusable_files = fresh.unusable_files.saturating_add(1);
+            continue;
+        }
+        let Some(dependencies) =
+            parse_makefile_dependencies(&bytes).filter(|dependencies| !dependencies.is_empty())
+        else {
+            fresh.unusable_files = fresh.unusable_files.saturating_add(1);
+            continue;
+        };
+        fresh.parseable_files = fresh.parseable_files.saturating_add(1);
+        for dependency in dependencies {
+            if let Some(source) = normalize_source(repository, &dependency) {
+                if fresh.sources.len() >= MAX_SOURCE_PATHS {
+                    fresh.reason = Some(format!(
+                        "fresh dep-info source evidence exceeded {MAX_SOURCE_PATHS} paths"
+                    ));
+                    return fresh;
                 }
+                fresh.sources.insert(source);
             }
         }
+    }
+    fresh
+}
 
-        if let Some(reason) = scan.reason {
-            return Ok(RustEvidence {
-                sources,
-                complete: false,
-                reason: Some(reason),
-            });
-        }
-        if let Some(reason) = source_limit_reason {
-            return Ok(RustEvidence {
-                sources,
-                complete: false,
-                reason: Some(reason),
-            });
-        }
-        if fresh_files == 0 || parseable_files == 0 {
-            return Ok(RustEvidence::unprobed(
-                "no fresh usable Cargo dep-info files were produced by the gate",
-            ));
-        }
+fn matches_dep_fingerprint(length: u64, digest: &str, bytes: &[u8]) -> bool {
+    let Ok(actual_length) = u64::try_from(bytes.len()) else {
+        return false;
+    };
+    if actual_length != length {
+        return false;
+    }
+    gitmonger_vcs::hash::sha256([bytes]).is_ok_and(|actual_digest| actual_digest == digest)
+}
 
-        Ok(RustEvidence {
-            sources,
-            complete: true,
-            reason: None,
-        })
+fn finish_fresh_evidence(
+    repository: &Path,
+    paths: &[String],
+    packages: &[PackageScope],
+    fresh: FreshEvidence,
+) -> RustEvidence {
+    if let Some(reason) = fresh.reason {
+        return RustEvidence {
+            sources: fresh.sources,
+            negative_paths: BTreeSet::new(),
+            complete: false,
+            reason: Some(reason),
+        };
+    }
+    if fresh.fresh_files == 0 || fresh.parseable_files == 0 {
+        return RustEvidence::unprobed(
+            "no fresh usable Cargo dep-info files were produced by the gate",
+        );
+    }
+    if fresh.unusable_files != 0 {
+        return RustEvidence {
+            sources: fresh.sources,
+            negative_paths: BTreeSet::new(),
+            complete: false,
+            reason: Some("one or more fresh Cargo dep-info files were unusable".to_owned()),
+        };
+    }
+    let negative_paths =
+        match negative_coverage(repository, paths, packages, &fresh.records, &fresh.sources) {
+            Ok(paths) => paths,
+            Err(reason) => {
+                return RustEvidence {
+                    sources: fresh.sources,
+                    negative_paths: BTreeSet::new(),
+                    complete: false,
+                    reason: Some(reason.to_owned()),
+                };
+            }
+        };
+    RustEvidence {
+        sources: fresh.sources,
+        negative_paths,
+        complete: true,
+        reason: None,
     }
 }
 
@@ -286,6 +421,7 @@ fn option_takes_value(argument: &str) -> bool {
             | "-j"
             | "-Z"
             | "--features"
+            | "-F"
             | "--package"
             | "-p"
             | "--exclude"
@@ -307,7 +443,8 @@ fn option_takes_value(argument: &str) -> bool {
 fn resolve_target_dir(
     repository: &Path,
     argv: &[String],
-    invocation: &CargoInvocation,
+    metadata_target_dir: Option<&Path>,
+    metadata_reason: Option<&str>,
 ) -> (Option<PathBuf>, Option<String>) {
     match explicit_target_dir(argv) {
         Ok(Some(value)) => return (Some(resolve_path(repository, value)), None),
@@ -318,18 +455,81 @@ fn resolve_target_dir(
         return (Some(resolve_path(repository, Path::new(&value))), None);
     }
 
+    let Some(target_dir) = metadata_target_dir else {
+        return (
+            None,
+            Some(
+                metadata_reason
+                    .unwrap_or("Cargo metadata did not report a target directory")
+                    .to_owned(),
+            ),
+        );
+    };
+    if target_dir.as_os_str().is_empty() {
+        return (
+            None,
+            Some("Cargo metadata did not report a target directory".to_owned()),
+        );
+    }
+    (Some(resolve_path(repository, target_dir)), None)
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMetadata {
+    target_directory: PathBuf,
+    #[serde(default)]
+    workspace_members: Vec<String>,
+    #[serde(default)]
+    packages: Vec<CargoPackage>,
+    #[cfg(test)]
+    resolve: Option<CargoResolve>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Deserialize)]
+struct CargoResolve {
+    nodes: Vec<CargoNode>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Deserialize)]
+struct CargoNode {
+    id: String,
+    #[serde(default)]
+    deps: Vec<CargoNodeDependency>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Deserialize)]
+struct CargoNodeDependency {
+    pkg: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoPackage {
+    id: String,
+    manifest_path: PathBuf,
+    #[serde(default)]
+    targets: Vec<CargoTarget>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoTarget {
+    src_path: PathBuf,
+}
+
+fn cargo_metadata(
+    repository: &Path,
+    argv: &[String],
+    invocation: &CargoInvocation,
+) -> (Option<CargoMetadata>, Option<String>) {
     let metadata_argv = match metadata_argv(argv, invocation) {
-        Ok(metadata_argv) => metadata_argv,
+        Ok(argv) => argv,
         Err(reason) => return (None, Some(reason.to_owned())),
     };
     let output = match process::run(repository, &metadata_argv) {
         Ok(output) => output,
-        Err(error) => {
-            return (
-                None,
-                Some(format!("Cargo target directory probe failed: {error}")),
-            );
-        }
+        Err(error) => return (None, Some(format!("Cargo metadata probe failed: {error}"))),
     };
     if !output.status.success {
         return (
@@ -346,30 +546,238 @@ fn resolve_target_dir(
             Some("Cargo metadata output exceeded the probe bound".to_owned()),
         );
     }
-    let metadata: CargoMetadata = match serde_json::from_slice(&output.stdout) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            return (
-                None,
-                Some(format!("Cargo metadata output was not valid JSON: {error}")),
-            );
-        }
-    };
-    if metadata.target_directory.as_os_str().is_empty() {
-        return (
+    match serde_json::from_slice(&output.stdout) {
+        Ok(metadata) => (Some(metadata), None),
+        Err(error) => (
             None,
-            Some("Cargo metadata did not report a target directory".to_owned()),
-        );
+            Some(format!("Cargo metadata output was not valid JSON: {error}")),
+        ),
     }
-    (
-        Some(resolve_path(repository, &metadata.target_directory)),
-        None,
-    )
 }
 
-#[derive(Debug, Deserialize)]
-struct CargoMetadata {
-    target_directory: PathBuf,
+fn package_scopes(repository: &Path, metadata: &CargoMetadata) -> Vec<PackageScope> {
+    let workspace_members: BTreeSet<&str> = metadata
+        .workspace_members
+        .iter()
+        .map(String::as_str)
+        .collect();
+    metadata
+        .packages
+        .iter()
+        .filter(|package| workspace_members.contains(package.id.as_str()))
+        .filter_map(|package| {
+            let manifest_root = package.manifest_path.parent()?;
+            let root = if manifest_root == repository {
+                String::new()
+            } else {
+                normalize_source(repository, &manifest_root.to_string_lossy())?
+            };
+            let mut representable = !package.targets.is_empty()
+                && reject_symlink_components(&package.manifest_path).is_ok();
+            let mut target_roots = BTreeSet::new();
+            for target in &package.targets {
+                let Some(target_root) =
+                    normalize_source(repository, &target.src_path.to_string_lossy())
+                else {
+                    representable = false;
+                    continue;
+                };
+                if reject_symlink_components(&target.src_path).is_err() {
+                    representable = false;
+                }
+                if !target_roots.insert(target_root) {
+                    representable = false;
+                }
+            }
+            Some(PackageScope {
+                root,
+                target_roots,
+                representable,
+            })
+        })
+        .collect()
+}
+
+fn cargo_target_roots(
+    repository: &Path,
+    metadata: &CargoMetadata,
+) -> (BTreeSet<String>, Option<String>) {
+    let mut roots = BTreeSet::new();
+    for package in &metadata.packages {
+        for target in &package.targets {
+            if reject_symlink_components(&target.src_path).is_err() {
+                return (
+                    BTreeSet::new(),
+                    Some(
+                        "Cargo metadata target source path crosses a symlink or is unreadable"
+                            .to_owned(),
+                    ),
+                );
+            }
+            let Some(root) = target_source_identity(repository, &target.src_path) else {
+                return (
+                    BTreeSet::new(),
+                    Some("Cargo metadata contained an invalid target source path".to_owned()),
+                );
+            };
+            if roots.len() >= MAX_CARGO_TARGET_ROOTS && !roots.contains(&root) {
+                return (
+                    BTreeSet::new(),
+                    Some(format!(
+                        "Cargo metadata target roots exceeded {MAX_CARGO_TARGET_ROOTS}"
+                    )),
+                );
+            }
+            roots.insert(root);
+        }
+    }
+    (roots, None)
+}
+
+fn negative_coverage(
+    repository: &Path,
+    paths: &[String],
+    packages: &[PackageScope],
+    records: &[(bool, Option<BTreeSet<String>>)],
+    fresh_sources: &BTreeSet<String>,
+) -> Result<BTreeSet<String>, &'static str> {
+    if paths.len() > MAX_NEGATIVE_PATHS {
+        return Err("Rust negative-coverage path count exceeded its bound");
+    }
+    if records.iter().any(|(_, roots)| roots.is_none()) {
+        return Ok(BTreeSet::new());
+    }
+    let mut scopes: BTreeMap<&str, Vec<&PackageScope>> = BTreeMap::new();
+    let mut root_owners: BTreeMap<&str, usize> = BTreeMap::new();
+    for package in packages {
+        scopes.entry(&package.root).or_default().push(package);
+        for target_root in &package.target_roots {
+            let count = root_owners.entry(target_root).or_default();
+            *count = count.saturating_add(1);
+        }
+    }
+    let root_freshness = target_root_freshness(packages, records);
+    let package_freshness = package_freshness(packages, &root_owners, &root_freshness);
+    let mut covered = BTreeSet::new();
+    for path in paths {
+        if fresh_sources.contains(path) {
+            continue;
+        }
+        let Some(package) = owning_scope(repository, path, &scopes) else {
+            continue;
+        };
+        if package_freshness
+            .get(package.root.as_str())
+            .copied()
+            .unwrap_or(false)
+        {
+            let remaining = MAX_SOURCE_PATHS.saturating_sub(fresh_sources.len());
+            if covered.len() >= remaining {
+                return Err("Rust positive and negative evidence exceeded its path bound");
+            }
+            covered.insert(path.clone());
+        }
+    }
+    Ok(covered)
+}
+
+fn target_root_freshness(
+    packages: &[PackageScope],
+    records: &[(bool, Option<BTreeSet<String>>)],
+) -> BTreeMap<String, (bool, bool)> {
+    let mut roots: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    for package in packages {
+        for target_root in &package.target_roots {
+            roots.entry(target_root.clone()).or_insert((false, true));
+        }
+    }
+    for (fresh, record_roots) in records {
+        let Some(record_roots) = record_roots else {
+            continue;
+        };
+        for target_root in record_roots {
+            if let Some((seen, proven)) = roots.get_mut(target_root) {
+                *seen = true;
+                *proven &= *fresh && record_roots.len() == 1;
+            }
+        }
+    }
+    roots
+}
+
+fn package_freshness(
+    packages: &[PackageScope],
+    root_owners: &BTreeMap<&str, usize>,
+    root_freshness: &BTreeMap<String, (bool, bool)>,
+) -> BTreeMap<String, bool> {
+    let mut freshness = BTreeMap::new();
+    for package in packages {
+        let fresh = package.representable
+            && !package.target_roots.is_empty()
+            && package.target_roots.iter().all(|target_root| {
+                if root_owners.get(target_root.as_str()) != Some(&1) {
+                    return false;
+                }
+                root_freshness
+                    .get(target_root)
+                    .is_some_and(|(seen, proven)| *seen && *proven)
+            });
+        freshness
+            .entry(package.root.clone())
+            .and_modify(|known| *known &= fresh)
+            .or_insert(fresh);
+    }
+    freshness
+}
+
+fn owning_scope<'a>(
+    repository: &Path,
+    source: &str,
+    scopes: &BTreeMap<&str, Vec<&'a PackageScope>>,
+) -> Option<&'a PackageScope> {
+    let source_path = repository.join(source);
+    reject_symlink_components(&source_path).ok()?;
+    let source_metadata = fs::symlink_metadata(&source_path).ok()?;
+    if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        return None;
+    }
+    let mut directory = source_path.parent()?.to_owned();
+    let mut depth = 0_usize;
+    loop {
+        depth = depth.saturating_add(1);
+        if depth > MAX_MANIFEST_DEPTH {
+            return None;
+        }
+        let metadata = fs::symlink_metadata(&directory).ok()?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return None;
+        }
+        let manifest = directory.join("Cargo.toml");
+        match fs::symlink_metadata(&manifest) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return None,
+            Ok(metadata) if metadata.is_file() => {
+                let root = if directory == repository {
+                    String::new()
+                } else {
+                    normalize_source(repository, &directory.to_string_lossy())?
+                };
+                let packages = scopes.get(root.as_str())?;
+                return match packages.as_slice() {
+                    [package] => Some(*package),
+                    _ => None,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) | Err(_) => return None,
+        }
+        if directory == repository {
+            return None;
+        }
+        directory = directory.parent()?.to_owned();
+        if !directory.starts_with(repository) {
+            return None;
+        }
+    }
 }
 
 fn metadata_argv(
@@ -393,7 +801,6 @@ fn metadata_argv(
     metadata.extend([
         "metadata".to_owned(),
         "--format-version=1".to_owned(),
-        "--no-deps".to_owned(),
         "--locked".to_owned(),
         "--offline".to_owned(),
     ]);
@@ -424,7 +831,26 @@ fn metadata_argv(
             metadata.push(value.clone());
             index = index.saturating_add(2);
             continue;
-        } else if argument.starts_with("--manifest-path=") || argument.starts_with("--config=") {
+        } else if argument == "--features" || argument == "-F" {
+            let Some(value) = argv.get(index.saturating_add(1)) else {
+                return Err("Cargo feature probe option is missing its value");
+            };
+            if value.starts_with('-') {
+                index = index.saturating_add(2);
+                continue;
+            }
+            metadata.push(argument.clone());
+            metadata.push(value.clone());
+            index = index.saturating_add(2);
+            continue;
+        } else if matches!(
+            argument.as_str(),
+            "--all-features" | "--no-default-features"
+        ) || argument.starts_with("--features=")
+            || (argument.starts_with("-F") && argument.len() > 2)
+            || argument.starts_with("--manifest-path=")
+            || argument.starts_with("--config=")
+        {
             metadata.push(argument.clone());
         }
         index = if option_takes_value(argument) && !argument.contains('=') {
@@ -489,7 +915,11 @@ struct Scan {
     reason: Option<String>,
 }
 
-fn collect_dep_info(target_dir: &Path) -> Result<Scan, ScanError> {
+fn collect_dep_info(
+    repository: &Path,
+    target_dir: &Path,
+    target_roots: &BTreeSet<String>,
+) -> Result<Scan, ScanError> {
     reject_symlink_components(target_dir)?;
     match fs::symlink_metadata(target_dir) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -520,6 +950,8 @@ fn collect_dep_info(target_dir: &Path) -> Result<Scan, ScanError> {
             &mut files,
             &mut entries_seen,
             &mut bytes_seen,
+            repository,
+            target_roots,
         );
         if reason.is_some() {
             break;
@@ -534,6 +966,8 @@ fn scan_directory(
     files: &mut BTreeMap<PathBuf, DepFingerprint>,
     entries_seen: &mut usize,
     bytes_seen: &mut usize,
+    repository: &Path,
+    target_roots: &BTreeSet<String>,
 ) -> Option<String> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -570,7 +1004,14 @@ fn scan_directory(
         if files.len() >= MAX_DEP_INFO_FILES {
             return Some(format!("dep-info scan exceeded {MAX_DEP_INFO_FILES} files"));
         }
-        if let Err(error) = record_dep_info(&path, metadata.modified().ok(), files, bytes_seen) {
+        if let Err(error) = record_dep_info(
+            &path,
+            metadata.modified().ok(),
+            files,
+            bytes_seen,
+            repository,
+            target_roots,
+        ) {
             return Some(error.to_string());
         }
     }
@@ -582,6 +1023,8 @@ fn record_dep_info(
     modified: Option<SystemTime>,
     files: &mut BTreeMap<PathBuf, DepFingerprint>,
     bytes_seen: &mut usize,
+    repository: &Path,
+    target_roots: &BTreeSet<String>,
 ) -> Result<(), ScanError> {
     let bytes = read_dep_info(path)?;
     let next_bytes = bytes_seen.saturating_add(bytes.len());
@@ -603,12 +1046,24 @@ fn record_dep_info(
             path.display()
         ))
     })?;
+    let dep_targets = parse_makefile_dependencies(&bytes).map(|dependencies| {
+        let mut roots = BTreeSet::new();
+        for dependency in dependencies {
+            if let Some(source) = target_source_identity(repository, Path::new(&dependency))
+                && target_roots.contains(&source)
+            {
+                roots.insert(source);
+            }
+        }
+        roots
+    });
     files.insert(
         path.to_owned(),
         DepFingerprint {
             length,
             digest,
             modified,
+            target_roots: dep_targets,
         },
     );
     Ok(())
@@ -851,6 +1306,20 @@ fn normalize_source(repository: &Path, source: &str) -> Option<String> {
     Some(relative)
 }
 
+fn target_source_identity(repository: &Path, source: &Path) -> Option<String> {
+    let path = lexical_normalize(&resolve_path(repository, source));
+    if let Ok(relative) = path.strip_prefix(repository) {
+        if relative.as_os_str().is_empty() {
+            return None;
+        }
+        #[cfg(windows)]
+        return Some(relative.to_str()?.replace('\\', "/"));
+        #[cfg(not(windows))]
+        return Some(relative.to_str()?.to_owned());
+    }
+    path.to_str().map(str::to_owned)
+}
+
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -884,10 +1353,13 @@ fn repository_root(repository: &Path) -> Result<PathBuf, ProbeError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CargoInvocation, DepFingerprint, explicit_target_dir, is_fresh, metadata_argv,
-        normalize_source, parse_makefile_dependencies,
+        CargoInvocation, CargoMetadata, CargoPackage, CargoTarget, DepFingerprint, Scan,
+        collect_fresh_evidence, explicit_target_dir, finish_fresh_evidence, is_fresh,
+        metadata_argv, normalize_source, package_scopes, parse_makefile_dependencies,
+        record_dep_info,
     };
     use crate::gate::process;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::time::{Duration, SystemTime};
 
@@ -905,6 +1377,72 @@ mod tests {
         assert!(CargoInvocation::parse(&["cargo".into(), "build".into()]).is_some());
         assert!(CargoInvocation::parse(&["cargo".into(), "run".into()]).is_none());
         assert!(CargoInvocation::parse(&["cargo-wrapper".into(), "check".into()]).is_none());
+    }
+
+    #[test]
+    fn one_unrepresentable_target_invalidates_package_scope() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let manifest = repository.path().join("Cargo.toml");
+            fs::write(&manifest, "[package]\nname=\"scope\"\nversion=\"0.1.0\"\n")?;
+            fs::create_dir_all(repository.path().join("src"))?;
+            fs::write(repository.path().join("src/lib.rs"), "")?;
+            let outside = repository.path().join("../outside.rs");
+            let metadata = CargoMetadata {
+                target_directory: repository.path().join("target"),
+                workspace_members: vec!["scope 0.1.0".to_owned()],
+                resolve: None,
+                packages: vec![CargoPackage {
+                    id: "scope 0.1.0".to_owned(),
+                    manifest_path: manifest,
+                    targets: vec![
+                        CargoTarget {
+                            src_path: repository.path().join("src/lib.rs"),
+                        },
+                        CargoTarget { src_path: outside },
+                    ],
+                }],
+            };
+            let scopes = package_scopes(repository.path(), &metadata);
+            assert_eq!(scopes.len(), 1);
+            assert!(!scopes[0].representable);
+            assert_eq!(scopes[0].target_roots.len(), 1);
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn duplicate_target_roots_in_one_package_are_unrepresentable() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let manifest = repository.path().join("Cargo.toml");
+            let target = repository.path().join("src/lib.rs");
+            fs::write(&manifest, "[package]\nname=\"scope\"\nversion=\"0.1.0\"\n")?;
+            fs::create_dir_all(repository.path().join("src"))?;
+            fs::write(&target, "")?;
+            let metadata = CargoMetadata {
+                target_directory: repository.path().join("target"),
+                workspace_members: vec!["scope 0.1.0".to_owned()],
+                resolve: None,
+                packages: vec![CargoPackage {
+                    id: "scope 0.1.0".to_owned(),
+                    manifest_path: manifest,
+                    targets: vec![
+                        CargoTarget {
+                            src_path: target.clone(),
+                        },
+                        CargoTarget { src_path: target },
+                    ],
+                }],
+            };
+            let scopes = package_scopes(repository.path(), &metadata);
+            assert_eq!(scopes.len(), 1);
+            assert!(!scopes[0].representable);
+            assert_eq!(scopes[0].target_roots.len(), 1);
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]
@@ -970,6 +1508,7 @@ second: ./src/four.rs
             length: 3,
             digest: "abc".to_owned(),
             modified: None,
+            target_roots: None,
         };
         assert!(!is_fresh(Some(&unavailable), &unavailable));
 
@@ -992,6 +1531,50 @@ second: ./src/four.rs
     }
 
     #[test]
+    fn dep_info_mutation_between_attribution_and_sources_is_incomplete() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let dep_info = repository.path().join("target/debug/deps/pkg.d");
+            fs::create_dir_all(dep_info.parent().ok_or("dep-info parent missing")?)?;
+            let target_root = repository.path().join("src/lib.rs");
+            let alternate = repository.path().join("src/alt.rs");
+            let first = format!("target: {}\n", target_root.display());
+            let second = format!("target: {}\n", alternate.display());
+            assert_eq!(first.len(), second.len());
+            fs::write(&dep_info, &first)?;
+            let metadata = fs::metadata(&dep_info)?;
+            let roots = BTreeSet::from(["src/lib.rs".to_owned(), "src/alt.rs".to_owned()]);
+            let mut files = BTreeMap::new();
+            let mut bytes_seen = 0_usize;
+            record_dep_info(
+                &dep_info,
+                metadata.modified().ok(),
+                &mut files,
+                &mut bytes_seen,
+                repository.path(),
+                &roots,
+            )?;
+            fs::write(&dep_info, &second)?;
+
+            let evidence = collect_fresh_evidence(
+                repository.path(),
+                &BTreeMap::new(),
+                Scan {
+                    files,
+                    reason: None,
+                },
+            );
+            assert_eq!(evidence.unusable_files, 1);
+            let evidence = finish_fresh_evidence(repository.path(), &[], &[], evidence);
+            assert!(!evidence.complete, "{evidence:?}");
+            assert!(evidence.sources.is_empty(), "{evidence:?}");
+            assert!(evidence.negative_paths.is_empty(), "{evidence:?}");
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
     fn cargo_probe_accepts_only_fresh_sources_from_the_fixture() {
         let result = (|| -> Result<(), Box<dyn std::error::Error>> {
             let fixture = gitmonger_fixtures::rust_crate_fixture()?;
@@ -1007,6 +1590,7 @@ second: ./src/four.rs
             let argv = vec![
                 String::from("cargo"),
                 String::from("check"),
+                String::from("--all-targets"),
                 String::from("--locked"),
                 String::from("--offline"),
                 String::from("--target-dir"),
@@ -1040,10 +1624,524 @@ second: ./src/four.rs
             )?;
             let gate = process::run(repository.path(), &argv)?;
             assert!(gate.status.success);
-            let evidence = snapshot.after(repository.path())?;
+            let evidence = snapshot.after_for_paths(repository.path(), &["src/alpha.rs".into()])?;
             assert!(evidence.complete);
             assert!(evidence.sources.contains("src/lib.rs"));
             assert!(!evidence.sources.contains("src/alpha.rs"));
+            assert!(
+                evidence.negative_paths.contains("src/alpha.rs"),
+                "{evidence:?}"
+            );
+            let findings = crate::gate::probe::evaluate(
+                &[crate::gate::cache::SourceEvidence {
+                    language: "rust".to_owned(),
+                    sources: evidence.sources,
+                    negative_paths: evidence.negative_paths,
+                    complete: evidence.complete,
+                    reason: evidence.reason,
+                }],
+                &["src/alpha.rs".to_owned()],
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code, "gate.vacuous");
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn workspace_absence_is_unknown_when_a_member_target_is_cached() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let root = repository.path();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\"]\nresolver = \"2\"\n",
+            )?;
+            for member in ["a", "b", "c"] {
+                let package = root.join("crates").join(member);
+                fs::create_dir_all(package.join("src"))?;
+                fs::write(
+                    package.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"pkg_{member}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"
+                    ),
+                )?;
+                fs::write(package.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n")?;
+            }
+            let target_dir = tempfile::tempdir()?;
+            let argv = vec![
+                "cargo".to_owned(),
+                "check".to_owned(),
+                "--workspace".to_owned(),
+                "--all-targets".to_owned(),
+                "--locked".to_owned(),
+                "--offline".to_owned(),
+                "--target-dir".to_owned(),
+                target_dir.path().to_string_lossy().into_owned(),
+            ];
+            let lock = process::run(
+                root,
+                &["cargo", "generate-lockfile", "--offline"].map(str::to_owned),
+            )?;
+            assert!(lock.status.success, "{lock:?}");
+            let baseline = process::run(root, &argv)?;
+            assert!(baseline.status.success, "{baseline:?}");
+
+            let snapshot = super::capture_before(root, &argv)?;
+            fs::write(
+                root.join("crates/c/src/lib.rs"),
+                "pub fn value() -> u8 { 2 }\n",
+            )?;
+            let gate = process::run(root, &argv)?;
+            assert!(gate.status.success, "{gate:?}");
+            let paths = [
+                "crates/a/src/lib.rs".to_owned(),
+                "crates/b/src/lib.rs".to_owned(),
+                "crates/c/src/lib.rs".to_owned(),
+            ];
+            let evidence = snapshot.after_for_paths(root, &paths)?;
+            assert!(evidence.complete, "{evidence:?}");
+            assert_eq!(evidence.sources, BTreeSet::from([paths[2].clone()]));
+            assert!(evidence.negative_paths.is_empty(), "{evidence:?}");
+
+            let findings = crate::gate::probe::evaluate(
+                &[crate::gate::cache::SourceEvidence {
+                    language: "rust".to_owned(),
+                    sources: evidence.sources,
+                    negative_paths: evidence.negative_paths,
+                    complete: evidence.complete,
+                    reason: evidence.reason,
+                }],
+                &paths,
+            );
+            assert_eq!(findings.len(), 2);
+            assert!(
+                findings
+                    .iter()
+                    .all(|finding| finding.code == "gate.unprobed")
+            );
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn cross_package_import_does_not_prove_another_target_fresh() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let root = repository.path();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/c\"]\nresolver = \"2\"\n",
+            )?;
+            for member in ["a", "b", "c"] {
+                let package = root.join("crates").join(member);
+                fs::create_dir_all(package.join("src"))?;
+                let features = if member == "a" {
+                    "\n[features]\nextra = []\n"
+                } else {
+                    ""
+                };
+                fs::write(
+                    package.join("Cargo.toml"),
+                    format!(
+                        "[package]\nname = \"pkg_{member}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{features}"
+                    ),
+                )?;
+                let source = match member {
+                    "a" => {
+                        "#[cfg(feature = \"extra\")] pub mod alternate;\npub fn value() -> u8 { 1 }\n"
+                    }
+                    "c" => {
+                        "#[path = \"../../a/src/lib.rs\"] mod imported_a;\npub fn value() -> u8 { imported_a::value() }\n"
+                    }
+                    _ => "pub fn value() -> u8 { 1 }\n",
+                };
+                fs::write(package.join("src/lib.rs"), source)?;
+            }
+            fs::write(
+                root.join("crates/a/src/alternate.rs"),
+                "pub fn alternate() -> u8 { 2 }\n",
+            )?;
+            let target_dir = tempfile::tempdir()?;
+            let argv = vec![
+                "cargo".to_owned(),
+                "check".to_owned(),
+                "--workspace".to_owned(),
+                "--all-targets".to_owned(),
+                "--features".to_owned(),
+                "pkg_a/extra".to_owned(),
+                "--locked".to_owned(),
+                "--offline".to_owned(),
+                "--target-dir".to_owned(),
+                target_dir.path().to_string_lossy().into_owned(),
+            ];
+            let lock = process::run(
+                root,
+                &["cargo", "generate-lockfile", "--offline"].map(str::to_owned),
+            )?;
+            assert!(lock.status.success, "{lock:?}");
+            let baseline = process::run(root, &argv)?;
+            assert!(baseline.status.success, "{baseline:?}");
+            let snapshot = super::capture_before(root, &argv)?;
+            fs::write(
+                root.join("crates/c/src/lib.rs"),
+                "#[path = \"../../a/src/lib.rs\"] mod imported_a;\npub fn value() -> u8 { imported_a::value() + 1 }\n",
+            )?;
+            let gate = process::run(root, &argv)?;
+            assert!(gate.status.success, "{gate:?}");
+            let orphan = "crates/a/src/alternate.rs".to_owned();
+            let paths = [orphan.clone()];
+            let evidence = snapshot.after_for_paths(root, &paths)?;
+            assert!(evidence.complete, "{evidence:?}");
+            assert!(evidence.sources.contains("crates/a/src/lib.rs"));
+            assert!(!evidence.sources.contains(&orphan));
+            assert!(!evidence.negative_paths.contains(&orphan), "{evidence:?}");
+            let findings = crate::gate::probe::evaluate(
+                &[crate::gate::cache::SourceEvidence {
+                    language: "rust".to_owned(),
+                    sources: evidence.sources,
+                    negative_paths: evidence.negative_paths,
+                    complete: evidence.complete,
+                    reason: evidence.reason,
+                }],
+                &paths,
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code, "gate.unprobed");
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn shared_target_root_does_not_prove_package_scope_fresh() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let root = repository.path();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\nmembers = [\"crates/a\", \"crates/c\"]\nresolver = \"2\"\n",
+            )?;
+            fs::create_dir_all(root.join("crates/a/src"))?;
+            fs::write(
+                root.join("crates/a/Cargo.toml"),
+                "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n",
+            )?;
+            fs::write(
+                root.join("crates/a/src/lib.rs"),
+                "#[cfg(feature = \"extra\")] pub mod alternate;\npub fn value() -> u8 { 1 }\n",
+            )?;
+            fs::write(
+                root.join("crates/a/src/alternate.rs"),
+                "pub fn alternate() -> u8 { 2 }\n",
+            )?;
+            fs::create_dir_all(root.join("crates/c"))?;
+            fs::write(
+                root.join("crates/c/Cargo.toml"),
+                "[package]\nname = \"pkg_c\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"../a/src/lib.rs\"\n",
+            )?;
+            let target_dir = tempfile::tempdir()?;
+            let argv = vec![
+                "cargo".to_owned(),
+                "check".to_owned(),
+                "-p".to_owned(),
+                "pkg_c".to_owned(),
+                "--locked".to_owned(),
+                "--offline".to_owned(),
+                "--target-dir".to_owned(),
+                target_dir.path().to_string_lossy().into_owned(),
+            ];
+            let lock = process::run(
+                root,
+                &["cargo", "generate-lockfile", "--offline"].map(str::to_owned),
+            )?;
+            assert!(lock.status.success, "{lock:?}");
+            let baseline = process::run(root, &argv)?;
+            assert!(baseline.status.success, "{baseline:?}");
+            let snapshot = super::capture_before(root, &argv)?;
+            assert_eq!(snapshot.packages.len(), 2);
+            assert!(
+                snapshot
+                    .packages
+                    .iter()
+                    .all(|package| package.target_roots.contains("crates/a/src/lib.rs"))
+            );
+            fs::write(
+                root.join("crates/a/src/lib.rs"),
+                "#[cfg(feature = \"extra\")] pub mod alternate;\npub fn value() -> u8 { 3 }\n",
+            )?;
+            let gate = process::run(root, &argv)?;
+            assert!(gate.status.success, "{gate:?}");
+            let orphan = "crates/a/src/alternate.rs".to_owned();
+            let evidence = snapshot.after_for_paths(root, std::slice::from_ref(&orphan))?;
+            assert!(evidence.complete, "{evidence:?}");
+            assert!(evidence.sources.contains("crates/a/src/lib.rs"));
+            assert!(!evidence.negative_paths.contains(&orphan), "{evidence:?}");
+            let findings = crate::gate::probe::evaluate(
+                &[crate::gate::cache::SourceEvidence {
+                    language: "rust".to_owned(),
+                    sources: evidence.sources,
+                    negative_paths: evidence.negative_paths,
+                    complete: evidence.complete,
+                    reason: evidence.reason,
+                }],
+                std::slice::from_ref(&orphan),
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code, "gate.unprobed");
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn unlisted_nested_manifest_is_not_owned_by_root_package() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let root = repository.path();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )?;
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n")?;
+            fs::create_dir_all(root.join("tools/nested/src"))?;
+            fs::write(
+                root.join("tools/nested/Cargo.toml"),
+                "[package]\nname = \"nested_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )?;
+            fs::write(
+                root.join("tools/nested/src/lib.rs"),
+                "pub fn nested() -> u8 { 1 }\n",
+            )?;
+            let target_dir = tempfile::tempdir()?;
+            let argv = vec![
+                "cargo".to_owned(),
+                "check".to_owned(),
+                "--locked".to_owned(),
+                "--offline".to_owned(),
+                "--target-dir".to_owned(),
+                target_dir.path().to_string_lossy().into_owned(),
+            ];
+            let lock = process::run(
+                root,
+                &["cargo", "generate-lockfile", "--offline"].map(str::to_owned),
+            )?;
+            assert!(lock.status.success, "{lock:?}");
+            let baseline = process::run(root, &argv)?;
+            assert!(baseline.status.success, "{baseline:?}");
+            let snapshot = super::capture_before(root, &argv)?;
+            fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 2 }\n")?;
+            let gate = process::run(root, &argv)?;
+            assert!(gate.status.success, "{gate:?}");
+            let nested = "tools/nested/src/lib.rs".to_owned();
+            let paths = [nested.clone()];
+            let evidence = snapshot.after_for_paths(root, &paths)?;
+            assert!(evidence.complete, "{evidence:?}");
+            assert!(!evidence.negative_paths.contains(&nested), "{evidence:?}");
+            let findings = crate::gate::probe::evaluate(
+                &[crate::gate::cache::SourceEvidence {
+                    language: "rust".to_owned(),
+                    sources: evidence.sources,
+                    negative_paths: evidence.negative_paths,
+                    complete: evidence.complete,
+                    reason: evidence.reason,
+                }],
+                &paths,
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code, "gate.unprobed");
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn external_path_dependency_include_does_not_prove_workspace_target_fresh() {
+        let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+            let repository = tempfile::tempdir()?;
+            let root = repository.path();
+            fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nfoo = []\n[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+            )?;
+            fs::create_dir_all(root.join("src"))?;
+            fs::write(root.join("src/lib.rs"), "pub fn root() {}\n")?;
+            fs::create_dir_all(root.join("crates/a/src"))?;
+            fs::write(
+                root.join("crates/a/Cargo.toml"),
+                "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nextra = []\n",
+            )?;
+            fs::write(
+                root.join("crates/a/src/lib.rs"),
+                "#[cfg(feature = \"extra\")] pub mod alternate;\npub fn value() -> u8 { 1 }\n",
+            )?;
+            fs::write(
+                root.join("crates/a/src/alternate.rs"),
+                "pub fn alternate() -> u8 { 2 }\n",
+            )?;
+            let external = tempfile::tempdir()?;
+            let external_root = external.path();
+            fs::create_dir_all(external_root.join("src"))?;
+            fs::write(
+                external_root.join("Cargo.toml"),
+                "[package]\nname = \"external\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )?;
+            let included_root = root.join("crates/a/src/lib.rs");
+            let external_source = format!(
+                "#[path = {:?}] mod included_a;\npub fn value() -> u8 {{ included_a::value() }}\n",
+                included_root.to_string_lossy()
+            );
+            let external_manifest_path = external_root.to_string_lossy().replace('\\', "/");
+            fs::write(external_root.join("src/lib.rs"), &external_source)?;
+            fs::create_dir_all(root.join("crates/b/src"))?;
+            fs::write(
+                root.join("crates/b/Cargo.toml"),
+                format!(
+                    "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nexternal = {{ path = {external_manifest_path:?}, optional = true }}\n[features]\nfoo = [\"dep:external\"]\n"
+                ),
+            )?;
+            fs::write(
+                root.join("crates/b/src/lib.rs"),
+                "pub fn value() -> u8 { external::value() }\n",
+            )?;
+            let target_dir = tempfile::tempdir()?;
+            let argv = vec![
+                "cargo".to_owned(),
+                "check".to_owned(),
+                "--features".to_owned(),
+                "foo".to_owned(),
+                "-p".to_owned(),
+                "pkg_b".to_owned(),
+                "--locked".to_owned(),
+                "--offline".to_owned(),
+                "--target-dir".to_owned(),
+                target_dir.path().to_string_lossy().into_owned(),
+            ];
+            let lock = process::run(
+                root,
+                &["cargo", "generate-lockfile", "--offline"].map(str::to_owned),
+            )?;
+            assert!(lock.status.success, "{lock:?}");
+            let baseline = process::run(root, &argv)?;
+            assert!(baseline.status.success, "{baseline:?}");
+            let snapshot = super::capture_before(root, &argv)?;
+            assert!(
+                snapshot
+                    .packages
+                    .iter()
+                    .any(|package| package.target_roots.contains("crates/a/src/lib.rs")),
+                "workspace target root missing from metadata scopes"
+            );
+            let invocation = CargoInvocation::parse(&argv)
+                .ok_or("could not parse the fixture's Cargo gate command")?;
+            let (metadata, reason) = super::cargo_metadata(root, &argv, &invocation);
+            let metadata = metadata.ok_or_else(|| {
+                format!(
+                    "Cargo metadata was unavailable: {}",
+                    reason.unwrap_or_default()
+                )
+            })?;
+            assert!(
+                metadata
+                    .packages
+                    .iter()
+                    .any(|package| package.manifest_path == external_root.join("Cargo.toml")),
+                "resolved dependency target was omitted from bounded Cargo metadata"
+            );
+            let selected_package = metadata
+                .packages
+                .iter()
+                .find(|package| package.manifest_path == root.join("crates/b/Cargo.toml"))
+                .ok_or("selected workspace package was absent from Cargo metadata")?;
+            let external_package = metadata
+                .packages
+                .iter()
+                .find(|package| package.manifest_path == external_root.join("Cargo.toml"))
+                .ok_or("external path dependency was absent from Cargo metadata")?;
+            let dependency_is_resolved = metadata
+                .resolve
+                .as_ref()
+                .and_then(|resolve| {
+                    resolve
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == selected_package.id)
+                })
+                .is_some_and(|node| {
+                    node.deps
+                        .iter()
+                        .any(|dependency| dependency.pkg == external_package.id)
+                });
+            assert!(
+                dependency_is_resolved,
+                "feature metadata did not resolve pkg_b/foo's external dependency"
+            );
+            let external_target =
+                super::target_source_identity(root, &external_root.join("src/lib.rs"))
+                    .ok_or("external target source path could not be represented")?;
+            assert!(
+                snapshot
+                    .packages
+                    .iter()
+                    .all(|package| !package.target_roots.contains(&external_target)),
+                "external dependency was incorrectly assigned workspace package scope"
+            );
+            assert!(snapshot.target_roots.contains(&external_target));
+            assert_eq!(snapshot.packages.len(), 3);
+            fs::write(
+                external_root.join("src/lib.rs"),
+                format!(
+                    "#[path = {:?}] mod included_a;\npub fn value() -> u8 {{ included_a::value() + 1 }}\n",
+                    included_root.to_string_lossy()
+                ),
+            )?;
+            let gate = process::run(root, &argv)?;
+            assert!(gate.status.success, "{gate:?}");
+            let known_roots = &snapshot.target_roots;
+            let Some(target_dir) = snapshot.target_dir.as_deref() else {
+                return Err("Cargo target directory was not resolved".into());
+            };
+            let scan = super::collect_dep_info(root, target_dir, known_roots)?;
+            let attributed_external_dependency = scan.files.iter().any(|(path, current)| {
+                super::is_fresh(snapshot.before.get(path), current)
+                    && current.target_roots.as_ref().is_some_and(|roots| {
+                        roots
+                            == &BTreeSet::from([
+                                "crates/a/src/lib.rs".to_owned(),
+                                external_target.clone(),
+                            ])
+                    })
+            });
+            assert!(
+                attributed_external_dependency,
+                "fresh dep-info did not isolate the workspace root imported by the external crate"
+            );
+            let orphan = "crates/a/src/alternate.rs".to_owned();
+            let paths = [orphan.clone()];
+            let evidence = snapshot.after_for_paths(root, &paths)?;
+            assert!(evidence.complete, "{evidence:?}");
+            assert!(
+                evidence.sources.contains("crates/a/src/lib.rs"),
+                "{evidence:?}"
+            );
+            assert!(!evidence.sources.contains(&orphan), "{evidence:?}");
+            assert!(!evidence.negative_paths.contains(&orphan), "{evidence:?}");
+            let findings = crate::gate::probe::evaluate(
+                &[crate::gate::cache::SourceEvidence {
+                    language: "rust".to_owned(),
+                    sources: evidence.sources,
+                    negative_paths: evidence.negative_paths,
+                    complete: evidence.complete,
+                    reason: evidence.reason,
+                }],
+                &paths,
+            );
+            assert_eq!(findings.len(), 1);
+            assert_eq!(findings[0].code, "gate.unprobed");
             Ok(())
         })();
         assert!(result.is_ok(), "{result:?}");

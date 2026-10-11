@@ -1,10 +1,10 @@
-//! Read-only catalogues of the bounded P3 spine-file hunk surface.
+//! Read-only catalogues of bounded text hunk evidence.
 //!
 //! The catalogue is deliberately separate from replay.  It keeps the endpoint
 //! tree entries and text diff object available to core while exposing only the
 //! stable address information needed by plans and command output.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gitmonger_vcs::hunks::{TextHunks, text_hunks};
@@ -18,6 +18,8 @@ use crate::model::Hunk;
 const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CATALOG_PATHS: usize = 100_000;
+const MAX_PLAN_ASSIGNMENTS: usize = 1_000_000;
+const MAX_PLAN_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 /// A read-only hunk catalogue for one base/target endpoint pair.
 #[derive(Debug)]
@@ -91,7 +93,7 @@ pub struct HunksReport {
 /// Failure to resolve a plan hunk address against a catalogue.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
 pub enum ResolutionError {
-    /// The path or address form cannot be represented by the P3 catalogue.
+    /// The path or address form cannot be represented by the hunk catalogue.
     #[error("hunk reference for `{path}` is unsupported: {message}")]
     Unsupported {
         /// Repository-relative path in the reference.
@@ -123,9 +125,9 @@ impl ResolutionError {
 impl Catalog {
     /// Read a catalogue from the changed entries in a resolved snapshot.
     ///
-    /// Only regular files with an unchanged mode and one of the five P3 spine
-    /// basenames receive text hunk content.  Every other changed path remains
-    /// visible in [`Catalog::paths`] with an explicit `unavailable` reason.
+    /// Any unchanged-mode regular text file receives hunk content. Every
+    /// other changed path remains visible in [`Catalog::paths`] with an
+    /// explicit `unavailable` reason.
     ///
     /// # Errors
     ///
@@ -136,10 +138,40 @@ impl Catalog {
         Self::read_with_budget(backend, snapshot, MAX_CATALOG_BYTES)
     }
 
+    /// Read endpoint metadata for every changed path and text hunks only for
+    /// paths referenced by hunk assignments in `plan`.
+    ///
+    /// Whole-path assignments do not require hunk text, so large unrelated
+    /// blobs do not consume the catalogue budget. Hunk addresses for paths
+    /// absent from the snapshot remain unresolved by the ordinary checker.
+    ///
+    /// # Errors
+    ///
+    /// Returns a resource error when plan assignments exceed the existing
+    /// assignment bounds, or the backend error when a selected endpoint blob
+    /// cannot be read.
+    pub fn read_for_plan<B: VcsBackend>(
+        backend: &B,
+        snapshot: &Snapshot,
+        plan: &crate::Plan,
+    ) -> Result<Self, BackendError> {
+        let selected = selected_hunk_paths(plan)?;
+        Self::read_selected_with_budget(backend, snapshot, MAX_CATALOG_BYTES, Some(&selected))
+    }
+
     fn read_with_budget<B: VcsBackend>(
         backend: &B,
         snapshot: &Snapshot,
+        remaining_bytes: usize,
+    ) -> Result<Self, BackendError> {
+        Self::read_selected_with_budget(backend, snapshot, remaining_bytes, None)
+    }
+
+    fn read_selected_with_budget<B: VcsBackend>(
+        backend: &B,
+        snapshot: &Snapshot,
         mut remaining_bytes: usize,
+        selected: Option<&BTreeSet<&str>>,
     ) -> Result<Self, BackendError> {
         if snapshot.changes.len() > MAX_CATALOG_PATHS {
             return Err(BackendError::new(
@@ -152,13 +184,21 @@ impl Catalog {
             let path = change.path.clone();
             let before = change.before.clone();
             let after = change.after.clone();
-            let (info, text) = read_path(
-                backend,
-                &path,
-                before.as_ref(),
-                after.as_ref(),
-                &mut remaining_bytes,
-            )?;
+            let (info, text): (Vec<HunkInfo>, Result<TextHunks, String>) =
+                if selected.is_some_and(|selected| !selected.contains(path.as_str())) {
+                    (
+                        Vec::new(),
+                        Err("hunk text was not requested by this plan".to_owned()),
+                    )
+                } else {
+                    read_path(
+                        backend,
+                        &path,
+                        before.as_ref(),
+                        after.as_ref(),
+                        &mut remaining_bytes,
+                    )?
+                };
             paths.insert(
                 path.clone(),
                 CatalogFile {
@@ -293,10 +333,6 @@ fn read_path<B: VcsBackend>(
     remaining_bytes: &mut usize,
 ) -> Result<(Vec<HunkInfo>, Result<TextHunks, String>), BackendError> {
     let unavailable = |message: &str| Ok((Vec::new(), Err(message.to_owned())));
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    if !is_spine_basename(basename) {
-        return unavailable("path basename is outside the P3 spine-file catalogue");
-    }
     let (Some(before), Some(after)) = (before, after) else {
         return unavailable("structural path transition has no hunk catalogue");
     };
@@ -375,11 +411,40 @@ fn enclosing(symbols: &[gitmonger_lang::Symbol], start: usize, end: usize) -> Op
     Some(selected.name.clone())
 }
 
-fn is_spine_basename(value: &str) -> bool {
-    matches!(
-        value,
-        "lib.rs" | "mod.rs" | "__init__.py" | "index.ts" | "Cargo.toml"
-    )
+fn selected_hunk_paths(plan: &crate::Plan) -> Result<BTreeSet<&str>, BackendError> {
+    let mut assignments = 0usize;
+    let mut path_bytes = 0usize;
+    let mut selected = BTreeSet::new();
+    for unit in &plan.units {
+        for path in &unit.paths {
+            account_plan_assignment(&mut assignments, &mut path_bytes, path.len())?;
+        }
+        for hunk in &unit.hunks {
+            account_plan_assignment(&mut assignments, &mut path_bytes, hunk.path.len())?;
+            selected.insert(hunk.path.as_str());
+        }
+    }
+    Ok(selected)
+}
+
+fn account_plan_assignment(
+    assignments: &mut usize,
+    path_bytes: &mut usize,
+    path_len: usize,
+) -> Result<(), BackendError> {
+    *assignments = assignments
+        .checked_add(1)
+        .ok_or_else(|| BackendError::new("plan.resources", "plan assignment count overflow"))?;
+    *path_bytes = path_bytes
+        .checked_add(path_len)
+        .ok_or_else(|| BackendError::new("plan.resources", "plan assignment path text overflow"))?;
+    if *assignments > MAX_PLAN_ASSIGNMENTS || *path_bytes > MAX_PLAN_PATH_BYTES {
+        return Err(BackendError::new(
+            "plan.resources",
+            "plan exceeds one million assignments or 64 MiB of assignment path text",
+        ));
+    }
+    Ok(())
 }
 
 fn is_regular_mode(mode: u32) -> bool {
@@ -454,7 +519,8 @@ mod tests {
             .expect("snapshot");
         let mut bytes = 0;
         for change in &snapshot.changes {
-            if change.path != "src/lib.rs" {
+            if !matches!((&change.before, &change.after), (Some(before), Some(after)) if before.mode == after.mode && is_regular_mode(before.mode))
+            {
                 continue;
             }
             for entry in [&change.before, &change.after].into_iter().flatten() {
