@@ -67,6 +67,15 @@ impl Writer {
                 message: "gate notes are unavailable in memory storage".to_owned(),
             });
         }
+        if note.len() > MAX_NOTE_BYTES {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "gate note has {} bytes; limit is {MAX_NOTE_BYTES} bytes",
+                    note.len()
+                ),
+            ));
+        }
         let tree = self.exact_tree_id(tree)?;
         let snapshot = self.notes_snapshot()?;
         self.write_gate_note_at_snapshot(tree, note, committer, &snapshot)
