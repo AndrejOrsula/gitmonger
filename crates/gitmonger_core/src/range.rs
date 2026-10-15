@@ -112,17 +112,13 @@ pub(crate) fn resolve_author(
 /// denied trailer is intentionally omitted, and an existing identical trailer
 /// in a unit is not duplicated.
 pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, &'static str> {
-    let inherited = inherited_trailers(snapshot, &plan.policy)?;
-
+    let inherited = inherited_trailers_for_plan(snapshot, &plan.policy)?;
     let mut total = 0usize;
     for unit in &plan.units {
         let body = unit.body.as_deref().unwrap_or_default();
-        let existing = final_trailer_block(body);
         let mut bytes = unit.message.len().checked_add(body.len());
-        for trailer in &inherited {
-            if !existing.iter().any(|line| same_trailer(line, trailer)) {
-                bytes = bytes.and_then(|value| value.checked_add(trailer.len() + 2));
-            }
+        for trailer in missing_inherited_trailers(body, &inherited) {
+            bytes = bytes.and_then(|value| value.checked_add(trailer.len() + 2));
         }
         total = bytes
             .and_then(|value| total.checked_add(value))
@@ -132,15 +128,33 @@ pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, &
 
     let mut effective = plan.clone();
     for unit in &mut effective.units {
-        for trailer in &inherited {
-            append_trailer(&mut unit.body, trailer);
+        for trailer in
+            missing_inherited_trailers(unit.body.as_deref().unwrap_or_default(), &inherited)
+        {
+            append_trailer(&mut unit.body, &trailer);
         }
     }
     Ok(effective)
 }
 
+/// Return inherited trailers that will actually be appended to this unit.
+///
+/// Existing authored trailers are excluded, matching materialization and
+/// keeping their message diagnostics in the ordinary authored-line form.
+pub(crate) fn missing_inherited_trailers(body: &str, inherited: &[String]) -> Vec<String> {
+    let existing = final_trailer_block(body);
+    inherited
+        .iter()
+        .filter(|trailer| !existing.iter().any(|line| same_trailer(line, trailer)))
+        .cloned()
+        .collect()
+}
+
 /// Return the source range's distinct `Co-Authored-By` trailers.
-fn inherited_trailers(snapshot: &Snapshot, policy: &Policy) -> Result<Vec<String>, &'static str> {
+pub(crate) fn inherited_trailers_for_plan(
+    snapshot: &Snapshot,
+    policy: &Policy,
+) -> Result<Vec<String>, &'static str> {
     if snapshot.range.is_none() || denied(policy, "co-authored-by") {
         return Ok(Vec::new());
     }

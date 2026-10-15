@@ -4,6 +4,7 @@
 mod dep;
 pub use dep::{Dependency, DependencyPlan, dependency};
 pub mod churn;
+mod structural;
 pub use churn::{Churn, ChurnError, ChurnPlan, churn};
 pub mod forge;
 pub use forge::{ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge};
@@ -91,6 +92,24 @@ fn directory_units(snapshot: &Snapshot) -> Vec<Unit> {
             .entry(new.to_owned())
             .or_default()
             .insert(old.to_owned());
+    }
+    for paths in structural::replacement_groups(snapshot) {
+        let directories = paths
+            .iter()
+            .map(|path| directory_of(path))
+            .collect::<BTreeSet<_>>();
+        if let Some(root) = directories.first() {
+            for directory in directories.iter().skip(1) {
+                links
+                    .entry((*root).to_owned())
+                    .or_default()
+                    .insert((*directory).to_owned());
+                links
+                    .entry((*directory).to_owned())
+                    .or_default()
+                    .insert((*root).to_owned());
+            }
+        }
     }
     let conventional = sampled_style(snapshot) == MessageStyle::Conventional;
     let mut units = Vec::new();

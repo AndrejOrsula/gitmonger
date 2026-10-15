@@ -18,8 +18,6 @@ use crate::model::Hunk;
 const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
 const MAX_CATALOG_PATHS: usize = 100_000;
-const MAX_PLAN_ASSIGNMENTS: usize = 1_000_000;
-const MAX_PLAN_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 /// A read-only hunk catalogue for one base/target endpoint pair.
 #[derive(Debug)]
@@ -412,39 +410,16 @@ fn enclosing(symbols: &[gitmonger_lang::Symbol], start: usize, end: usize) -> Op
 }
 
 fn selected_hunk_paths(plan: &crate::Plan) -> Result<BTreeSet<&str>, BackendError> {
-    let mut assignments = 0usize;
-    let mut path_bytes = 0usize;
+    if let Some(error) = crate::resource::plan_assignment_error(plan) {
+        return Err(BackendError::new("plan.resources", error));
+    }
     let mut selected = BTreeSet::new();
     for unit in &plan.units {
-        for path in &unit.paths {
-            account_plan_assignment(&mut assignments, &mut path_bytes, path.len())?;
-        }
         for hunk in &unit.hunks {
-            account_plan_assignment(&mut assignments, &mut path_bytes, hunk.path.len())?;
             selected.insert(hunk.path.as_str());
         }
     }
     Ok(selected)
-}
-
-fn account_plan_assignment(
-    assignments: &mut usize,
-    path_bytes: &mut usize,
-    path_len: usize,
-) -> Result<(), BackendError> {
-    *assignments = assignments
-        .checked_add(1)
-        .ok_or_else(|| BackendError::new("plan.resources", "plan assignment count overflow"))?;
-    *path_bytes = path_bytes
-        .checked_add(path_len)
-        .ok_or_else(|| BackendError::new("plan.resources", "plan assignment path text overflow"))?;
-    if *assignments > MAX_PLAN_ASSIGNMENTS || *path_bytes > MAX_PLAN_PATH_BYTES {
-        return Err(BackendError::new(
-            "plan.resources",
-            "plan exceeds one million assignments or 64 MiB of assignment path text",
-        ));
-    }
-    Ok(())
 }
 
 fn is_regular_mode(mode: u32) -> bool {

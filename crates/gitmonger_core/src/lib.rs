@@ -13,6 +13,7 @@ pub mod order;
 pub mod range;
 mod resource;
 pub mod signature;
+pub mod structural;
 pub mod verify;
 
 pub use admin::{

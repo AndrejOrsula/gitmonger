@@ -34,6 +34,68 @@ require all of the following:
 or command, missing required fields, and every other nonzero result. Apply
 must also meet the tree and requested-gate conditions in §3.
 
+This Python example saves stdout, stderr and the original exit code in a fresh
+directory outside the worktree. It accepts only a matching `plan` envelope
+with exit 0 and `ok: true`, or exit 2 and `ok: false`; the latter is a
+repairable draft. It extracts the plan payload into a `.json` plan file, which
+`check` can read.
+
+```console
+python3 - <<'PY'
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+artifacts = Path(tempfile.mkdtemp(prefix="gitmonger-plan-", dir=".."))
+result_path = artifacts / "result.json"
+result = subprocess.run(
+    ["gitmonger", "plan", "HEAD", "--strategy", "dep", "--format", "json"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    check=False,
+)
+result_path.write_bytes(result.stdout)
+(artifacts / "stderr").write_bytes(result.stderr)
+(artifacts / "exit").write_text(f"{result.returncode}\n", encoding="ascii")
+sys.stderr.buffer.write(result.stderr)
+
+try:
+    envelope = json.loads(result.stdout)
+except (UnicodeDecodeError, json.JSONDecodeError) as error:
+    print(f"invalid JSON result; see {result_path}: {error}", file=sys.stderr)
+    raise SystemExit(result.returncode or 1)
+
+if not isinstance(envelope, dict):
+    print(f"result envelope is not an object; see {result_path}", file=sys.stderr)
+    raise SystemExit(result.returncode or 1)
+if envelope.get("schema") != "gitmonger.result.v1" or envelope.get("command") != "plan":
+    print(f"unexpected result schema or command; see {result_path}", file=sys.stderr)
+    raise SystemExit(result.returncode or 1)
+required_shapes = {"findings": list, "summary": dict, "plan": dict}
+if any(not isinstance(envelope.get(key), shape) for key, shape in required_shapes.items()):
+    print(f"missing or malformed required fields; see {result_path}", file=sys.stderr)
+    raise SystemExit(result.returncode or 1)
+accepted = (result.returncode == 0 and envelope.get("ok") is True) or (
+    result.returncode == 2 and envelope.get("ok") is False
+)
+plan = envelope.get("plan")
+if not accepted:
+    print(f"rejected plan result; exit={result.returncode}; see {result_path}", file=sys.stderr)
+    raise SystemExit(result.returncode or 1)
+
+plan_path = artifacts / "split.json"
+plan_path.write_text(
+    json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+)
+print(f"saved plan payload to {plan_path}")
+PY
+```
+
+Review the saved plan and findings before editing or checking it. Keep the
+result, stderr and exit code together when diagnosing a rejected result.
+
 <a name="2--exit-codes"></a>
 
 ## 2 — Exit codes

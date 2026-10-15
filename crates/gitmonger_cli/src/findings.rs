@@ -153,6 +153,11 @@ const CATALOG: &[CodeExplanation] = &[
         "Place both rename paths in one unit.",
     ),
     entry(
+        "coverage.split_structure",
+        "A file or directory replacement is split across units, possibly with its rename pairs.",
+        "Keep the replacing leaf, affected directory leaves, and their associated rename pairs in one unit.",
+    ),
+    entry(
         "coverage.unknown",
         "A unit names a path or hunk absent from the target changes.",
         "Remove the unknown assignment or correct the plan target.",
@@ -349,8 +354,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "message.body_wrap",
-        "A message body line exceeds the configured wrap width.",
-        "Wrap the body within the plan's configured width.",
+        "A message body line, including an inherited range trailer, exceeds the configured wrap width.",
+        "Wrap authored body lines or set `policy.body_wrap` to the reported inherited-trailer width.",
     ),
     entry(
         "message.multiline",
@@ -937,6 +942,18 @@ mod tests {
         assert!(serialized["remedy"].is_string());
         assert!(explanation("coverage.not_a_real_code").is_none());
         assert!(explanation("repo.unknown").is_none());
+    }
+
+    #[test]
+    fn structural_replacement_explains_required_grouping() {
+        let entry = explanation("coverage.split_structure");
+        assert!(entry.is_some(), "structural finding missing from catalog");
+        let Some(entry) = entry else {
+            return;
+        };
+        assert!(entry.meaning.contains("replacement"));
+        assert!(entry.remedy.contains("rename pairs"));
+        assert!(entry.remedy.contains("one unit"));
     }
 
     #[test]

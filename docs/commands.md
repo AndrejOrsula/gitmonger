@@ -97,7 +97,8 @@ still names the source shown by your preview.
    ```
 
    The gate runs directly from the repository root. A failed baseline exits 5;
-   a failed split-unit gate exits 3. Python probes use a separate process.
+   a failed split-unit gate exits 3. Python source probes are separate from the
+   authored gate; see [Python source probes](#python-source-probes).
 
 4. Read the report. Success says `apply: ok` and `applied=true`; check that `tree`,
    `split_tree`, and `original_tree` match. Gate runs should show
@@ -168,6 +169,11 @@ restore that backup.
 
 ### Planning and assignment
 
+Plan files are limited to 8,388,608 bytes (8 MiB). Larger files fail with
+`plan.resources` before parsing. A `plan` draft can exit 2 while still
+containing a repairable plan; review its findings and fix the draft before
+checking it.
+
 Hunk indices are one-based addresses in canonical zero-context hunks. Each
 address includes the eight-character fingerprint emitted by `gitmonger hunks`.
 Use that command to obtain addresses. Only unchanged-mode regular
@@ -187,9 +193,39 @@ targets warn by default. If a target is reachable
 from multiple remote refs or a remote branch other than the current upstream,
 applying requires `--published`.
 
+Range plans preserve inherited `Co-authored-by` trailers, and those lines count
+toward `policy.body_wrap` (default 80). `check` or `explain` may report an
+overlong inherited line that was not visible in the draft. Review the source
+trailer, then explicitly raise `body_wrap` to accommodate it when needed.
+
 A target below branch tip is accepted only with a bounded linear suffix.
 Descendants retain trees, messages, identities and dates while parents and
 signatures change. Merges, unrelated targets and exhausted bounds are refused.
+
+### Python source probes
+
+Python source import probes run in a separate process from the authored gate.
+Gitmonger tries the executable named by `PYTHON` first when set, then `python3`,
+then `python`. It moves to the next candidate only if the executable cannot be
+found; an import failure from a started interpreter is reported without trying
+another. The Python interpreter in the gate command or its virtual environment
+does not select this probe interpreter. Set `PYTHON` to the desired executable
+in the environment that launches gitmonger when the probe needs that
+environment. Successful imports show that the probed files import under that
+interpreter; they do not run project tests or establish test coverage. Set
+`PYTHONDONTWRITEBYTECODE=1` when launching gitmonger to keep probes from writing
+bytecode into the source tree; `-B` on the gate command does not affect them.
+
+### Rust source probes
+
+For eligible direct Cargo `check`, `test` and `build` gates, Gitmonger points
+`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` at one
+private per-session build directory. Sequential gate stages reuse it, then
+Gitmonger removes it when the session ends. Cargo config and inherited
+directory choices are overridden for these gates, so expect cold builds and
+the added build time. If the authored argv includes `--target-dir` or
+`--config`, Gitmonger runs it unchanged and Rust source-reachability evidence
+is incomplete (`gate.unprobed`).
 
 ### Gates and signatures
 

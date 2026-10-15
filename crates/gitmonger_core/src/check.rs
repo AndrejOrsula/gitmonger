@@ -132,30 +132,8 @@ fn check_impl(
     snapshot: &Snapshot,
     catalog: Option<&crate::hunks::Catalog>,
 ) -> CheckReport {
-    if plan.units.len() > crate::resource::MAX_SPLIT_COMMITS {
-        let changed_paths = snapshot
-            .changes
-            .iter()
-            .map(|entry| entry.path.as_str())
-            .collect::<BTreeSet<_>>();
-        return CheckReport {
-            findings: vec![finding(
-                "plan.resources",
-                Severity::Error,
-                None,
-                None,
-                format!(
-                    "plan contains {} split units; limit is {}",
-                    plan.units.len(),
-                    crate::resource::MAX_SPLIT_COMMITS
-                ),
-            )],
-            summary: Summary {
-                units: plan.units.len(),
-                paths: changed_paths.len(),
-                assigned: 0,
-            },
-        };
+    if let Some(report) = check_plan_resources(plan, snapshot) {
+        return report;
     }
 
     let effective = crate::range::effective_plan(plan, snapshot);
@@ -193,8 +171,18 @@ fn check_impl(
     let effective_assignments = assignments.effective();
     check_renames(snapshot, &effective_assignments, &mut findings);
     check_couples(plan, &changed_paths, &effective_assignments, &mut findings);
+    check_structural_replacements(snapshot, &effective_assignments, &mut findings);
     match effective {
-        Ok(effective) => check_messages(&effective, &mut findings),
+        Ok(effective) => match crate::range::inherited_trailers_for_plan(snapshot, &plan.policy) {
+            Ok(inherited) => check_messages(&effective, plan, &inherited, &mut findings),
+            Err(message) => findings.push(finding(
+                "repo.resources",
+                Severity::Error,
+                None,
+                None,
+                message,
+            )),
+        },
         Err(message) => findings.push(finding(
             "repo.resources",
             Severity::Error,
@@ -212,6 +200,67 @@ fn check_impl(
             paths: changed_paths.len(),
             assigned,
         },
+    }
+}
+
+fn check_plan_resources(plan: &Plan, snapshot: &Snapshot) -> Option<CheckReport> {
+    let message = if plan.units.len() > crate::resource::MAX_SPLIT_COMMITS {
+        format!(
+            "plan contains {} split units; limit is {}",
+            plan.units.len(),
+            crate::resource::MAX_SPLIT_COMMITS
+        )
+    } else {
+        crate::resource::plan_assignment_error(plan)?.to_owned()
+    };
+    let changed_paths = snapshot
+        .changes
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect::<BTreeSet<_>>();
+    Some(CheckReport {
+        findings: vec![finding(
+            "plan.resources",
+            Severity::Error,
+            None,
+            None,
+            message,
+        )],
+        summary: Summary {
+            units: plan.units.len(),
+            paths: changed_paths.len(),
+            assigned: 0,
+        },
+    })
+}
+
+fn check_structural_replacements(
+    snapshot: &Snapshot,
+    assignments: &BTreeMap<String, Vec<usize>>,
+    findings: &mut Vec<Finding>,
+) {
+    for paths in crate::structural::replacement_groups(snapshot) {
+        let Some(anchor) = paths.first() else {
+            continue;
+        };
+        let mut units = BTreeSet::new();
+        for path in &paths {
+            if let Some(owners) = assignments.get(*path) {
+                units.extend(owners.iter().copied());
+            }
+        }
+        if units.len() > 1 {
+            findings.push(finding(
+                "coverage.split_structure",
+                Severity::Error,
+                Some((*anchor).to_owned()),
+                units.first().copied(),
+                format!(
+                    "structural replacement at {anchor} spans units {}",
+                    format_units(&units)
+                ),
+            ));
+        }
     }
 }
 
@@ -692,9 +741,30 @@ fn directory(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
-fn check_messages(plan: &Plan, findings: &mut Vec<Finding>) {
-    for (unit_offset, unit) in plan.units.iter().enumerate() {
-        check_unit_message(&plan.policy, unit, unit_offset + 1, findings);
+fn check_messages(
+    effective: &Plan,
+    authored: &Plan,
+    inherited: &[String],
+    findings: &mut Vec<Finding>,
+) {
+    for (unit_offset, unit) in effective.units.iter().enumerate() {
+        let inherited_for_unit = authored
+            .units
+            .get(unit_offset)
+            .map(|original| {
+                crate::range::missing_inherited_trailers(
+                    original.body.as_deref().unwrap_or_default(),
+                    inherited,
+                )
+            })
+            .unwrap_or_default();
+        check_unit_message(
+            &effective.policy,
+            unit,
+            unit_offset + 1,
+            &inherited_for_unit,
+            findings,
+        );
     }
 }
 
@@ -702,6 +772,7 @@ fn check_unit_message(
     policy: &Policy,
     unit: &Unit,
     unit_number: usize,
+    inherited_trailers: &[String],
     findings: &mut Vec<Finding>,
 ) {
     let message = unit.message.as_str();
@@ -730,12 +801,24 @@ fn check_unit_message(
         ));
     }
     let body = combine_body(message_body, unit.body.as_deref());
-    check_body_wrap(policy.body_wrap, &body, unit_number, findings);
+    check_body_wrap(
+        policy.body_wrap,
+        &body,
+        unit_number,
+        inherited_trailers,
+        findings,
+    );
     check_style(policy.style, subject, unit_number, findings);
     check_trailers(policy, &body, unit_number, findings);
 }
 
-fn check_body_wrap(body_wrap: usize, body: &str, unit_number: usize, findings: &mut Vec<Finding>) {
+fn check_body_wrap(
+    body_wrap: usize,
+    body: &str,
+    unit_number: usize,
+    inherited_trailers: &[String],
+    findings: &mut Vec<Finding>,
+) {
     if body_wrap == 0 {
         return;
     }
@@ -743,17 +826,23 @@ fn check_body_wrap(body_wrap: usize, body: &str, unit_number: usize, findings: &
         let line = line.trim_end_matches('\r');
         let length = line.chars().count();
         if length > body_wrap {
+            let message = if inherited_trailers.iter().any(|trailer| trailer == line) {
+                format!(
+                    "inherited range trailer in unit {unit_number}, body line {} is {length} Unicode scalar values; set policy.body_wrap to at least {length} (currently {body_wrap})",
+                    line_number + 1
+                )
+            } else {
+                format!(
+                    "body line {} is {length} Unicode scalar values; maximum is {body_wrap}",
+                    line_number + 1
+                )
+            };
             findings.push(finding(
                 "message.body_wrap",
                 Severity::Error,
                 None,
                 Some(unit_number),
-                format!(
-                    "body line {} is {} Unicode scalar values; maximum is {}",
-                    line_number + 1,
-                    length,
-                    body_wrap
-                ),
+                message,
             ));
         }
     }

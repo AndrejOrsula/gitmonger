@@ -13,7 +13,10 @@ use gitmonger_core::{
     CheckReport, Finding, MessageStyle, Plan, Severity, Unit, check_with_catalog,
 };
 use gitmonger_vcs::BackendError;
-use gitmonger_vcs::churn::{ChangedPaths, ChurnError as EvidenceError};
+use gitmonger_vcs::churn::{
+    ChangedPaths, ChurnError as EvidenceError, MAX_CHANGED_PATHS, MAX_COCHANGE_OBSERVATIONS,
+    MAX_COCHANGE_OID_TEXT_BYTES, MAX_COCHANGE_PAIRS, MAX_HISTORY_COMMITS, MAX_PATH_TEXT_BYTES,
+};
 use thiserror::Error;
 
 use crate::{DraftPlan, PlanContext, PlannerBackend};
@@ -156,6 +159,7 @@ fn ensure_matching_snapshot_parts(
 }
 
 fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, ChurnError> {
+    validate_evidence_bounds(evidence)?;
     let seed = crate::directory(&analysis.snapshot);
     let mut paths = BTreeSet::new();
     for entry in &analysis.snapshot.changes {
@@ -212,6 +216,9 @@ fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, Chu
     join_shared_origins(&mut unions, &index, &evidence.paths)?;
     join_builtin_couples(&mut unions, &index, &ordered_paths)?;
     join_explicit_couples(&mut unions, &index, &seed.policy.couples)?;
+    for group in crate::structural::replacement_groups(&analysis.snapshot) {
+        union_paths(&mut unions, &index, group)?;
+    }
 
     let mut groups = BTreeMap::<usize, Vec<String>>::new();
     for path in ordered_paths {
@@ -254,6 +261,215 @@ fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, Chu
     Ok(plan)
 }
 
+fn validate_evidence_bounds(evidence: &ChangedPaths) -> Result<(), ChurnError> {
+    validate_evidence_counts(evidence)?;
+    let mut path_text_bytes = 0_usize;
+    validate_path_evidence(evidence, &mut path_text_bytes)?;
+    let known_paths = evidence
+        .paths
+        .iter()
+        .map(|path| path.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let history_positions =
+        validate_history_evidence(evidence, &known_paths, &mut path_text_bytes)?;
+    validate_cochange_evidence(evidence, &history_positions, &mut path_text_bytes)
+}
+
+fn validate_evidence_counts(evidence: &ChangedPaths) -> Result<(), ChurnError> {
+    if evidence.paths.len() > MAX_CHANGED_PATHS {
+        return Err(resource(
+            "churn.resources",
+            format!("changed paths exceed bounded limit of {MAX_CHANGED_PATHS}"),
+        ));
+    }
+    if evidence.history.len() > MAX_HISTORY_COMMITS {
+        return Err(resource(
+            "churn.resources",
+            format!("history commits exceed bounded limit of {MAX_HISTORY_COMMITS}"),
+        ));
+    }
+    if evidence.cochanges.len() > MAX_COCHANGE_PAIRS {
+        return Err(resource(
+            "churn.resources",
+            format!("co-change pairs exceed bounded limit of {MAX_COCHANGE_PAIRS}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_path_evidence(
+    evidence: &ChangedPaths,
+    path_text_bytes: &mut usize,
+) -> Result<(), ChurnError> {
+    for path in &evidence.paths {
+        add_path_text(path_text_bytes, &path.path)?;
+        if path.base_origins.len() > MAX_HISTORY_COMMITS {
+            return Err(resource(
+                "churn.resources",
+                format!(
+                    "base origins for `{}` exceed bounded limit of {MAX_HISTORY_COMMITS}",
+                    path.path
+                ),
+            ));
+        }
+        if path
+            .base_origins
+            .iter()
+            .any(|origin| !valid_oid_text(origin, evidence.base.len()))
+        {
+            return Err(resource(
+                "churn.coverage",
+                format!(
+                    "base origins for `{}` contain an invalid object id",
+                    path.path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_history_evidence<'a>(
+    evidence: &'a ChangedPaths,
+    known_paths: &BTreeSet<&str>,
+    path_text_bytes: &mut usize,
+) -> Result<BTreeMap<&'a str, usize>, ChurnError> {
+    let mut history_positions = BTreeMap::new();
+    for (position, commit) in evidence.history.iter().enumerate() {
+        if !valid_oid_text(&commit.oid, evidence.base.len()) {
+            return Err(resource(
+                "churn.coverage",
+                "historical commit id has an invalid object-id shape",
+            ));
+        }
+        if commit.paths.len() > MAX_CHANGED_PATHS {
+            return Err(resource(
+                "churn.resources",
+                format!("historical paths exceed bounded limit of {MAX_CHANGED_PATHS}"),
+            ));
+        }
+        if history_positions
+            .insert(commit.oid.as_str(), position)
+            .is_some()
+        {
+            return Err(resource(
+                "churn.coverage",
+                "historical commit inventory contains duplicates",
+            ));
+        }
+        for path in &commit.paths {
+            add_path_text(path_text_bytes, path)?;
+            if !known_paths.contains(path.as_str()) {
+                return Err(resource(
+                    "churn.coverage",
+                    format!("historical commit contains unknown path `{path}`"),
+                ));
+            }
+        }
+        if !commit.paths.windows(2).all(|paths| paths[0] < paths[1]) {
+            return Err(resource(
+                "churn.coverage",
+                "historical path inventory is not unique and sorted",
+            ));
+        }
+    }
+    Ok(history_positions)
+}
+
+fn validate_cochange_evidence(
+    evidence: &ChangedPaths,
+    history_positions: &BTreeMap<&str, usize>,
+    path_text_bytes: &mut usize,
+) -> Result<(), ChurnError> {
+    let mut observations = 0_usize;
+    let mut oid_text_bytes = 0_usize;
+    for pair in &evidence.cochanges {
+        if pair.commits.len() > MAX_HISTORY_COMMITS {
+            return Err(resource(
+                "churn.resources",
+                format!(
+                    "co-change observations exceed bounded limit of {MAX_COCHANGE_OBSERVATIONS}"
+                ),
+            ));
+        }
+        observations = observations
+            .checked_add(pair.commits.len())
+            .ok_or_else(|| resource("churn.resources", "co-change observation count overflow"))?;
+        if observations > MAX_COCHANGE_OBSERVATIONS {
+            return Err(resource(
+                "churn.resources",
+                format!(
+                    "co-change observations exceed bounded limit of {MAX_COCHANGE_OBSERVATIONS}"
+                ),
+            ));
+        }
+        if pair.left >= pair.right {
+            return Err(resource(
+                "churn.coverage",
+                "co-change pair paths are not in unique lexical order",
+            ));
+        }
+        add_path_text(path_text_bytes, &pair.left)?;
+        add_path_text(path_text_bytes, &pair.right)?;
+        if pair.commits.len() < 2 {
+            return Err(resource(
+                "churn.coverage",
+                "co-change commits do not match repeated historical evidence",
+            ));
+        }
+        for oid in &pair.commits {
+            let Some(&position) = history_positions.get(oid.as_str()) else {
+                return Err(resource(
+                    "churn.coverage",
+                    "co-change commits do not match repeated historical evidence",
+                ));
+            };
+            let commit = &evidence.history[position];
+            if commit
+                .paths
+                .binary_search_by(|path| path.as_str().cmp(&pair.left))
+                .is_err()
+                || commit
+                    .paths
+                    .binary_search_by(|path| path.as_str().cmp(&pair.right))
+                    .is_err()
+            {
+                return Err(resource(
+                    "churn.coverage",
+                    "co-change pair is absent from a referenced historical commit",
+                ));
+            }
+        }
+        oid_text_bytes = pair.commits.iter().try_fold(oid_text_bytes, |total, oid| {
+            total
+                .checked_add(oid.len())
+                .ok_or_else(|| resource("churn.resources", "co-change commit-id text overflow"))
+        })?;
+        if oid_text_bytes > MAX_COCHANGE_OID_TEXT_BYTES {
+            return Err(resource(
+                "churn.resources",
+                format!(
+                    "co-change commit-id text exceeds bounded limit of {MAX_COCHANGE_OID_TEXT_BYTES} bytes"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn add_path_text(path_text_bytes: &mut usize, text: &str) -> Result<(), ChurnError> {
+    *path_text_bytes = path_text_bytes
+        .checked_add(text.len())
+        .ok_or_else(|| resource("churn.resources", "path text count overflow"))?;
+    if *path_text_bytes > MAX_PATH_TEXT_BYTES {
+        return Err(resource(
+            "churn.resources",
+            format!("path text exceeds bounded limit of {MAX_PATH_TEXT_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
 fn seed_messages(seed: &Plan) -> BTreeMap<String, String> {
     let mut messages = BTreeMap::new();
     for unit in &seed.units {
@@ -264,6 +480,12 @@ fn seed_messages(seed: &Plan) -> BTreeMap<String, String> {
         }
     }
     messages
+}
+
+fn valid_oid_text(oid: &str, expected_len: usize) -> bool {
+    matches!(expected_len, 40 | 64)
+        && oid.len() == expected_len
+        && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn default_message(style: MessageStyle, path: &str) -> String {

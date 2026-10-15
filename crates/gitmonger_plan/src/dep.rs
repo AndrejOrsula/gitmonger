@@ -93,6 +93,7 @@ fn ordered_plan(analysis: &Analysis) -> Result<Plan, OrderError> {
     let mut dsu = DisjointSets::new(inventory.atoms.len())?;
 
     join_renames(&mut dsu, &inventory.path_atoms, &analysis.snapshot.renames)?;
+    join_structural_replacements(&mut dsu, &inventory.path_atoms, &analysis.snapshot)?;
     join_builtin_couples(&mut dsu, &inventory.path_atoms)?;
     join_explicit_couples(&mut dsu, &inventory.path_atoms, &seed.policy.couples)?;
     join_module_declarations(
@@ -110,6 +111,17 @@ fn ordered_plan(analysis: &Analysis) -> Result<Plan, OrderError> {
     let proposed = analysis.report(&plan)?;
     plan.units = reorder_units(&plan.units, &proposed.suggested_order)?;
     Ok(plan)
+}
+
+fn join_structural_replacements(
+    dsu: &mut DisjointSets,
+    path_atoms: &BTreeMap<String, Vec<usize>>,
+    snapshot: &gitmonger_core::Snapshot,
+) -> Result<(), OrderError> {
+    for paths in crate::structural::replacement_groups(snapshot) {
+        union_paths(dsu, path_atoms, paths)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
