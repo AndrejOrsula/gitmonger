@@ -165,6 +165,24 @@ pub struct Extraction {
     pub(crate) output_text_bytes: usize,
 }
 
+/// Statically known names exported from a Python package initializer.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PythonModuleExports {
+    /// Names bound to ordinary module attributes by static declarations.
+    pub attributes: Vec<String>,
+    /// Names bound by `from . import name`, preserving alias provenance.
+    pub relative_submodules: Vec<PythonRelativeSubmodule>,
+}
+
+/// A package initializer binding that imports a direct relative submodule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PythonRelativeSubmodule {
+    /// Name bound in the package namespace.
+    pub binding: String,
+    /// Child module name imported from the package.
+    pub module: String,
+}
+
 /// A typed failure while parsing or extracting one source blob.
 #[derive(Debug, Error)]
 pub enum ExtractError {
@@ -254,6 +272,21 @@ impl LanguageExtractor for TreeSitter {
 /// cannot be parsed by the selected grammar.
 pub fn extract_deps(path: &str, bytes: &[u8]) -> Result<Extraction, ExtractError> {
     TreeSitter.extract(path, bytes)
+}
+
+/// Return statically known module-scope names for a Python package initializer.
+///
+/// `None` means that syntax or dynamic module behavior prevents a safe static
+/// conclusion. This deliberately does not execute Python source.
+///
+/// # Errors
+///
+/// Returns a typed error when the source exceeds a bound, is not UTF-8, or the
+/// parser cannot load or traverse the Python syntax tree.
+pub fn python_module_scope_exports(
+    bytes: &[u8],
+) -> Result<Option<PythonModuleExports>, ExtractError> {
+    python::module_scope_exports(bytes)
 }
 
 fn extract_with_tree_sitter(path: &str, bytes: &[u8]) -> Result<Extraction, ExtractError> {

@@ -1,6 +1,6 @@
 //! Python imports and declarations with bounded AST traversal.
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Parser};
 
 use crate::{
     ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol, line_span,
@@ -19,6 +19,382 @@ pub(crate) fn extract(
         "call" => dynamic_import(node, bytes, output),
         _ => Ok(()),
     })
+}
+
+pub(crate) fn module_scope_exports(
+    bytes: &[u8],
+) -> Result<Option<crate::PythonModuleExports>, ExtractError> {
+    if bytes.len() > crate::MAX_SOURCE_BYTES {
+        return Err(ExtractError::SourceTooLarge {
+            actual: bytes.len(),
+            limit: crate::MAX_SOURCE_BYTES,
+        });
+    }
+    std::str::from_utf8(bytes).map_err(|error| ExtractError::InvalidUtf8 {
+        offset: error.valid_up_to(),
+    })?;
+
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .map_err(|error| ExtractError::Grammar {
+            language: "Python",
+            message: error.to_string(),
+        })?;
+    let Some(tree) = parser.parse(bytes, None) else {
+        return Err(ExtractError::ParseFailed);
+    };
+    let root = tree.root_node();
+    walk_nodes(root, |_| Ok(()))?;
+    if root.has_error() || has_dynamic_module_behavior(root, bytes) {
+        return Ok(None);
+    }
+
+    let mut exports = Vec::new();
+    let mut relative_submodules = Vec::new();
+    let mut export_text_bytes = 0_usize;
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        collect_module_bindings(
+            statement,
+            bytes,
+            &mut exports,
+            &mut relative_submodules,
+            &mut export_text_bytes,
+        )?;
+    }
+    exports.sort_unstable();
+    exports.dedup();
+    relative_submodules.sort_unstable_by(|left, right| {
+        (&left.binding, &left.module).cmp(&(&right.binding, &right.module))
+    });
+    relative_submodules
+        .dedup_by(|left, right| left.binding == right.binding && left.module == right.module);
+    let conflict = relative_submodules
+        .iter()
+        .any(|submodule| exports.binary_search(&submodule.binding).is_ok());
+    let ambiguous_alias = relative_submodules
+        .windows(2)
+        .any(|pair| pair[0].binding == pair[1].binding && pair[0].module != pair[1].module);
+    if exports.iter().any(|name| name == "__getattr__")
+        || exports.iter().any(|name| name == "__path__")
+        || relative_submodules
+            .iter()
+            .any(|submodule| submodule.binding == "__getattr__")
+        || conflict
+        || ambiguous_alias
+    {
+        return Ok(None);
+    }
+    Ok(Some(crate::PythonModuleExports {
+        attributes: exports,
+        relative_submodules,
+    }))
+}
+
+fn has_dynamic_module_behavior(root: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cursor = root.walk();
+    for statement in root.named_children(&mut cursor) {
+        let declaration = if statement.kind() == "decorated_definition" {
+            statement.named_child(0).unwrap_or(statement)
+        } else {
+            statement
+        };
+        if matches!(
+            declaration.kind(),
+            "if_statement"
+                | "for_statement"
+                | "while_statement"
+                | "try_statement"
+                | "with_statement"
+                | "match_statement"
+                | "delete_statement"
+        ) {
+            return true;
+        }
+        if declaration.kind() == "import_from_statement"
+            && declaration
+                .child_by_field_name("module_name")
+                .is_some_and(|module| {
+                    node_text(module, bytes)
+                        .is_ok_and(|text| text.len() > 1 && text.bytes().all(|byte| byte == b'.'))
+                })
+        {
+            return true;
+        }
+        if contains_dynamic_construct(statement) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_dynamic_construct(node: Node<'_>) -> bool {
+    let mut pending = Vec::new();
+    if pending.try_reserve(1).is_err() {
+        return true;
+    }
+    pending.push(node);
+    let mut visited = 0_usize;
+    while let Some(current) = pending.pop() {
+        visited = visited.saturating_add(1);
+        if visited > crate::MAX_NODES {
+            return true;
+        }
+        if current.kind() == "lambda" {
+            continue;
+        }
+        if matches!(current.kind(), "call" | "wildcard_import") {
+            return true;
+        }
+        if matches!(
+            current.kind(),
+            "assignment" | "augmented_assignment" | "annotated_assignment"
+        ) && current
+            .child_by_field_name("left")
+            .is_none_or(|left| !is_static_binding_pattern(left))
+        {
+            return true;
+        }
+        let body = (current.kind() == "function_definition")
+            .then(|| current.child_by_field_name("body"))
+            .flatten();
+        let mut cursor = current.walk();
+        for child in current.named_children(&mut cursor) {
+            if Some(child) == body {
+                continue;
+            }
+            if pending.try_reserve(1).is_err() {
+                return true;
+            }
+            pending.push(child);
+        }
+    }
+    false
+}
+
+fn is_static_binding_pattern(node: Node<'_>) -> bool {
+    let mut pending = Vec::new();
+    if pending.try_reserve(1).is_err() {
+        return false;
+    }
+    pending.push(node);
+    let mut visited = 0_usize;
+    while let Some(current) = pending.pop() {
+        visited = visited.saturating_add(1);
+        if visited > crate::MAX_NODES {
+            return false;
+        }
+        match current.kind() {
+            "identifier" => {}
+            "tuple" | "list" | "tuple_pattern" | "list_pattern" | "list_splat"
+            | "dictionary_splat" => {
+                let mut cursor = current.walk();
+                for child in current.named_children(&mut cursor) {
+                    if pending.try_reserve(1).is_err() {
+                        return false;
+                    }
+                    pending.push(child);
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn collect_module_bindings(
+    node: Node<'_>,
+    bytes: &[u8],
+    exports: &mut Vec<String>,
+    relative_submodules: &mut Vec<crate::PythonRelativeSubmodule>,
+    export_text_bytes: &mut usize,
+) -> Result<(), ExtractError> {
+    match node.kind() {
+        "decorated_definition" => {
+            if let Some(declaration) = node.named_child(0) {
+                collect_module_bindings(
+                    declaration,
+                    bytes,
+                    exports,
+                    relative_submodules,
+                    export_text_bytes,
+                )?;
+            }
+        }
+        "class_definition" | "function_definition" | "type_alias_statement" => {
+            if let Some(name) = node.child_by_field_name("name") {
+                insert_export(exports, export_text_bytes, name, bytes)?;
+            }
+        }
+        "assignment" | "augmented_assignment" | "named_expression" | "annotated_assignment" => {
+            if let Some(left) = node.child_by_field_name("left") {
+                collect_binding_pattern(left, bytes, exports, export_text_bytes)?;
+            }
+        }
+        "import_statement" => {
+            let mut cursor = node.walk();
+            for imported in node.children_by_field_name("name", &mut cursor) {
+                if let Some(alias) = imported.child_by_field_name("alias") {
+                    insert_export(exports, export_text_bytes, alias, bytes)?;
+                } else {
+                    let imported_name = imported.child_by_field_name("name").unwrap_or(imported);
+                    let imported_name = node_text(imported_name, bytes)?;
+                    insert_export_text(
+                        exports,
+                        export_text_bytes,
+                        imported_name.split('.').next().unwrap_or(""),
+                    )?;
+                }
+            }
+        }
+        "import_from_statement" => {
+            let current_package_import = node
+                .child_by_field_name("module_name")
+                .is_some_and(|module| node_text(module, bytes).ok() == Some("."));
+            let mut cursor = node.walk();
+            for imported in node.children_by_field_name("name", &mut cursor) {
+                if imported.kind() == "wildcard_import" {
+                    continue;
+                }
+                if current_package_import {
+                    let module = imported.child_by_field_name("name").unwrap_or(imported);
+                    let binding = imported.child_by_field_name("alias").unwrap_or(module);
+                    insert_relative_submodule(
+                        relative_submodules,
+                        export_text_bytes,
+                        binding,
+                        module,
+                        bytes,
+                    )?;
+                    continue;
+                }
+                let binding = imported
+                    .child_by_field_name("alias")
+                    .or_else(|| imported.child_by_field_name("name"))
+                    .unwrap_or(imported);
+                insert_export(exports, export_text_bytes, binding, bytes)?;
+            }
+        }
+        "expression_statement" => {
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                collect_module_bindings(
+                    child,
+                    bytes,
+                    exports,
+                    relative_submodules,
+                    export_text_bytes,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_binding_pattern(
+    node: Node<'_>,
+    bytes: &[u8],
+    exports: &mut Vec<String>,
+    export_text_bytes: &mut usize,
+) -> Result<(), ExtractError> {
+    let mut pending = Vec::new();
+    pending
+        .try_reserve(1)
+        .map_err(|error| resource(error.to_string()))?;
+    pending.push(node);
+    let mut visited = 0_usize;
+    while let Some(current) = pending.pop() {
+        visited = visited
+            .checked_add(1)
+            .ok_or_else(|| resource("Python binding pattern node count overflowed"))?;
+        if visited > crate::MAX_NODES {
+            return Err(resource("Python binding pattern exceeds one million nodes"));
+        }
+        match current.kind() {
+            "identifier" => insert_export(exports, export_text_bytes, current, bytes)?,
+            "tuple" | "list" | "tuple_pattern" | "list_pattern" | "list_splat"
+            | "dictionary_splat" => {
+                let mut cursor = current.walk();
+                for child in current.named_children(&mut cursor) {
+                    pending
+                        .try_reserve(1)
+                        .map_err(|error| resource(error.to_string()))?;
+                    pending.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn insert_export(
+    exports: &mut Vec<String>,
+    export_text_bytes: &mut usize,
+    node: Node<'_>,
+    bytes: &[u8],
+) -> Result<(), ExtractError> {
+    let name = node_text(node, bytes)?;
+    insert_export_text(exports, export_text_bytes, name)
+}
+
+fn insert_relative_submodule(
+    submodules: &mut Vec<crate::PythonRelativeSubmodule>,
+    export_text_bytes: &mut usize,
+    binding: Node<'_>,
+    module: Node<'_>,
+    bytes: &[u8],
+) -> Result<(), ExtractError> {
+    if submodules.len() >= crate::MAX_OUTPUT_ITEMS {
+        return Err(resource("too many Python package exports"));
+    }
+    let binding = node_text(binding, bytes)?;
+    let module = node_text(module, bytes)?;
+    for name in [binding, module] {
+        if name.len() > crate::MAX_ITEM_TEXT_BYTES {
+            return Err(resource("Python package export name exceeds 16 KiB"));
+        }
+        *export_text_bytes = export_text_bytes
+            .checked_add(name.len())
+            .ok_or_else(|| resource("Python package export text overflow"))?;
+    }
+    if *export_text_bytes > crate::MAX_OUTPUT_TEXT_BYTES {
+        return Err(resource("Python package export text exceeds 64 MiB"));
+    }
+    submodules
+        .try_reserve(1)
+        .map_err(|error| resource(error.to_string()))?;
+    submodules.push(crate::PythonRelativeSubmodule {
+        binding: binding.to_owned(),
+        module: module.to_owned(),
+    });
+    Ok(())
+}
+
+fn insert_export_text(
+    exports: &mut Vec<String>,
+    export_text_bytes: &mut usize,
+    name: &str,
+) -> Result<(), ExtractError> {
+    if name.len() > crate::MAX_ITEM_TEXT_BYTES {
+        return Err(resource("Python package export name exceeds 16 KiB"));
+    }
+    if exports.len() >= crate::MAX_OUTPUT_ITEMS {
+        return Err(resource("too many Python package exports"));
+    }
+    *export_text_bytes = export_text_bytes
+        .checked_add(name.len())
+        .ok_or_else(|| resource("Python package export text overflow"))?;
+    if *export_text_bytes > crate::MAX_OUTPUT_TEXT_BYTES {
+        return Err(resource("Python package export text exceeds 64 MiB"));
+    }
+    exports
+        .try_reserve(1)
+        .map_err(|error| resource(error.to_string()))?;
+    exports.push(name.to_owned());
+    Ok(())
 }
 
 fn imported_name(node: Node<'_>) -> Option<Node<'_>> {
@@ -200,6 +576,74 @@ mod tests {
                 .iter()
                 .any(|reference| reference.module == "..parent")
         );
+    }
+
+    #[test]
+    fn module_scope_exports_cover_static_bindings_and_reject_dynamic_cases() {
+        let exports = crate::python_module_scope_exports(
+            b"class Foo: pass\ndef helper(): pass\ndef dormant():\n    globals().update({'Unused': 1})\nvalue = 1\nfrom .other import Name as Alias\nimport external.module as imported_alias\nimport another.deep\n",
+        )
+        .expect("parse exports")
+        .expect("static exports");
+        let exports_name = |name: &str| exports.attributes.iter().any(|export| export == name);
+        assert!(exports_name("Foo"));
+        assert!(exports_name("helper"));
+        assert!(exports_name("value"));
+        assert!(exports_name("Alias"));
+        assert!(exports_name("imported_alias"));
+        assert!(exports_name("another"));
+        assert!(exports_name("dormant"));
+        assert!(!exports_name("nested"));
+        let relative = crate::python_module_scope_exports(b"from . import Child as Alias\n")
+            .expect("relative child import")
+            .expect("static relative import");
+        assert_eq!(relative.attributes, Vec::<String>::new());
+        assert_eq!(
+            relative.relative_submodules,
+            [crate::PythonRelativeSubmodule {
+                binding: "Alias".into(),
+                module: "Child".into(),
+            }]
+        );
+
+        for source in [
+            b"def __getattr__(name): return 1\n".as_slice(),
+            b"exec(source)\n",
+            b"__getattr__ = lambda name: 1\n",
+            b"from .dynamic import lookup as __getattr__\n",
+            b"globals().update({'Foo': object()})\n",
+            b"globals()['Foo'] = object()\n",
+            b"__path__ = []\n",
+            b"if enabled:\n    class Foo: pass\n",
+            b"from .other import *\n",
+            b"class {\n",
+        ] {
+            assert_eq!(
+                crate::python_module_scope_exports(source).expect("bounded parse"),
+                None,
+                "source: {}",
+                String::from_utf8_lossy(source)
+            );
+        }
+    }
+
+    #[test]
+    fn module_scope_exports_iterate_deep_destructuring_patterns() {
+        let depth = 4_096;
+        let mut source = String::with_capacity(depth * 3 + 16);
+        for _ in 0..depth {
+            source.push('(');
+        }
+        source.push_str("value");
+        for _ in 0..depth {
+            source.push_str(",)");
+        }
+        source.push_str(" = 1\n");
+
+        let exports = crate::python_module_scope_exports(source.as_bytes())
+            .expect("bounded parse")
+            .expect("static deep destructuring");
+        assert!(exports.attributes.iter().any(|name| name == "value"));
     }
 
     #[test]

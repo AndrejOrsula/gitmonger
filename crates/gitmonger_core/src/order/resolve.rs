@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gitmonger_lang::{Language, ModuleRef, ReferenceKind};
+use gitmonger_lang::{Diagnostic, Language, ModuleRef, PythonModuleExports, ReferenceKind};
 use gitmonger_vcs::{Snapshot, TreeEntry, VcsBackend};
 
 use super::{OrderError, PathDependency};
@@ -39,6 +39,7 @@ pub(super) fn read<B: VcsBackend>(
         findings: Vec::new(),
         total_bytes: 0,
         dependency_bytes: 0,
+        python_exports: BTreeMap::new(),
     };
     reader.endpoint(&snapshot.target_tree, false)?;
     if !reader.deleted.is_empty() {
@@ -60,19 +61,115 @@ struct Reader<'a, B> {
     findings: Vec<Finding>,
     total_bytes: usize,
     dependency_bytes: usize,
+    python_exports: BTreeMap<String, Option<PythonModuleExports>>,
 }
 
 impl<B: VcsBackend> Reader<'_, B> {
     fn endpoint(&mut self, tree: &str, deletion: bool) -> Result<(), OrderError> {
+        self.python_exports.clear();
         let entries = endpoint_entries(self.backend, tree)?;
         let paths: BTreeSet<_> = entries.keys().map(String::as_str).collect();
         let modules = go_modules(self.backend, &entries, &mut self.total_bytes)?;
         for (path, entry) in &entries {
             if self.changed.contains(path.as_str()) && matches!(entry.mode, 0o100_644 | 0o100_755) {
-                self.source(path, entry, &paths, &modules, deletion)?;
+                self.source(path, entry, &paths, &modules, &entries, deletion)?;
             }
         }
         Ok(())
+    }
+
+    fn python_member(
+        &mut self,
+        importer: &str,
+        module: &str,
+        paths: &BTreeSet<&str>,
+        entries: &BTreeMap<String, TreeEntry>,
+    ) -> Result<(BTreeSet<String>, Option<String>), OrderError> {
+        let importer_stub = python_is_stub(importer);
+        let (parent_module, member) = python_member_parts(module);
+        let bases = python_bases(importer, parent_module, paths);
+        if bases.is_empty() {
+            return Ok((BTreeSet::new(), None));
+        }
+        let mut package_bases = BTreeSet::new();
+        let mut initializers = BTreeSet::new();
+        for base in &bases {
+            let module_file = if importer_stub {
+                paths.contains(format!("{base}.pyi").as_str())
+                    || paths.contains(format!("{base}.py").as_str())
+            } else {
+                paths.contains(format!("{base}.py").as_str())
+            };
+            if module_file {
+                continue;
+            }
+            let init = python_module_matches(base, importer_stub, true, paths);
+            let prefix = format!("{base}/");
+            let has_children = paths
+                .range(prefix.as_str()..)
+                .next()
+                .is_some_and(|path| path.starts_with(&prefix));
+            if !init.is_empty() || has_children {
+                package_bases.insert(base.clone());
+                initializers.extend(init);
+            }
+        }
+        if package_bases.len() > 1 {
+            return Ok((
+                BTreeSet::new(),
+                Some(format!(
+                    "member reference {module:?} has multiple package roots"
+                )),
+            ));
+        }
+        let Some(base) = package_bases.iter().next() else {
+            return Ok((BTreeSet::new(), None));
+        };
+        for initializer in &initializers {
+            let evidence = if let Some(evidence) = self.python_exports.get(initializer) {
+                evidence.clone()
+            } else {
+                let entry = entries.get(initializer).ok_or_else(|| {
+                    OrderError::new("order.internal", "Python initializer entry disappeared")
+                })?;
+                let bytes = self
+                    .backend
+                    .read_blob_bounded(&entry.oid, source_limit(self.total_bytes)?)?;
+                account_source_bytes(&mut self.total_bytes, bytes.len())?;
+                let parsed =
+                    gitmonger_lang::python_module_scope_exports(&bytes).map_err(|error| {
+                        OrderError::new("order.extraction", format!("{initializer}: {error}"))
+                    })?;
+                self.python_exports
+                    .insert(initializer.clone(), parsed.clone());
+                parsed
+            };
+            let Some(exports) = evidence else {
+                return Ok((
+                    BTreeSet::new(),
+                    Some(format!(
+                        "member reference {module:?} is ambiguous due to dynamic package exports"
+                    )),
+                ));
+            };
+            if exports
+                .attributes
+                .binary_search_by(|export| export.as_str().cmp(member))
+                .is_ok()
+            {
+                return Ok((BTreeSet::new(), None));
+            }
+        }
+        let submodule = initializers
+            .iter()
+            .filter_map(|initializer| self.python_exports.get(initializer))
+            .filter_map(Option::as_ref)
+            .flat_map(|exports| exports.relative_submodules.iter())
+            .find(|submodule| submodule.binding == member)
+            .map_or(member, |submodule| submodule.module.as_str());
+        let candidate_base = format!("{base}/{submodule}");
+        let found = python_module_matches(&candidate_base, importer_stub, false, paths);
+        Ok((found, None))
     }
 
     fn source(
@@ -81,6 +178,7 @@ impl<B: VcsBackend> Reader<'_, B> {
         entry: &TreeEntry,
         paths: &BTreeSet<&str>,
         modules: &BTreeMap<String, String>,
+        entries: &BTreeMap<String, TreeEntry>,
         deletion: bool,
     ) -> Result<(), OrderError> {
         let Some(language) = Language::detect(path) else {
@@ -92,23 +190,41 @@ impl<B: VcsBackend> Reader<'_, B> {
         account_source_bytes(&mut self.total_bytes, bytes.len())?;
         let extraction = gitmonger_lang::extract_deps(path, &bytes)
             .map_err(|error| OrderError::new("order.extraction", format!("{path}: {error}")))?;
-        if language == Language::Go && modules.is_empty() && !extraction.references.is_empty() {
-            push_finding(
-                &mut self.findings,
-                path,
-                "Go import resolution needs a repository go.mod; module paths were not inferred"
-                    .into(),
-            )?;
+        if language == Language::Python
+            && matches!(
+                path.rsplit('/').next(),
+                Some("__init__.py" | "__init__.pyi")
+            )
+        {
+            let exports = gitmonger_lang::python_module_scope_exports(&bytes)
+                .map_err(|error| OrderError::new("order.extraction", format!("{path}: {error}")))?;
+            self.python_exports.insert(path.to_owned(), exports);
         }
-        for diagnostic in extraction.diagnostics {
-            push_finding(
-                &mut self.findings,
-                path,
-                format!("line {}: {}", diagnostic.start_line + 1, diagnostic.message),
-            )?;
-        }
-        for reference in extraction.references {
-            let (resolved, local) = candidates(language, path, &reference, paths, modules);
+        let gitmonger_lang::Extraction {
+            references,
+            diagnostics,
+            ..
+        } = extraction;
+        self.extraction_findings(
+            path,
+            language,
+            modules.is_empty(),
+            &references,
+            &diagnostics,
+        )?;
+        for reference in references {
+            let (resolved, local) =
+                if language == Language::Python && reference.kind == ReferenceKind::Member {
+                    let (resolved, ambiguity) =
+                        self.python_member(path, &reference.module, paths, entries)?;
+                    if let Some(message) = ambiguity {
+                        push_finding(&mut self.findings, path, message)?;
+                        continue;
+                    }
+                    (resolved, false)
+                } else {
+                    candidates(language, path, &reference, paths, modules)
+                };
             if resolved.len() > 1 && language != Language::Go {
                 push_finding(
                     &mut self.findings,
@@ -161,6 +277,32 @@ impl<B: VcsBackend> Reader<'_, B> {
                     deletion,
                 });
             }
+        }
+        Ok(())
+    }
+
+    fn extraction_findings(
+        &mut self,
+        path: &str,
+        language: Language,
+        no_go_modules: bool,
+        references: &[ModuleRef],
+        diagnostics: &[Diagnostic],
+    ) -> Result<(), OrderError> {
+        if language == Language::Go && no_go_modules && !references.is_empty() {
+            push_finding(
+                &mut self.findings,
+                path,
+                "Go import resolution needs a repository go.mod; module paths were not inferred"
+                    .into(),
+            )?;
+        }
+        for diagnostic in diagnostics {
+            push_finding(
+                &mut self.findings,
+                path,
+                format!("line {}: {}", diagnostic.start_line + 1, diagnostic.message),
+            )?;
         }
         Ok(())
     }
@@ -290,7 +432,8 @@ fn candidates(
     match language {
         Language::Rust => rust(path, reference, paths),
         Language::Python => {
-            let (resolved, local) = python(path, &reference.module, paths);
+            let (resolved, local) =
+                python_for_importer(path, &reference.module, python_is_stub(path), paths);
             (resolved, local && reference.kind != ReferenceKind::Member)
         }
         Language::TypeScript => typescript(path, &reference.module, paths),
@@ -410,19 +553,62 @@ fn rust(path: &str, reference: &ModuleRef, paths: &BTreeSet<&str>) -> (BTreeSet<
     (BTreeSet::new(), local)
 }
 
+fn python_is_stub(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pyi"))
+}
+
+#[cfg(test)]
 fn python(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
+    python_for_importer(path, module, false, paths)
+}
+
+fn python_member_parts(module: &str) -> (&str, &str) {
+    let dots = module.bytes().take_while(|byte| *byte == b'.').count();
+    let remainder = &module[dots..];
+    if let Some((parent, member)) = remainder.rsplit_once('.') {
+        let parent_end = dots + parent.len();
+        (&module[..parent_end], member)
+    } else {
+        (&module[..dots], remainder)
+    }
+}
+
+fn python_for_importer(
+    path: &str,
+    module: &str,
+    stub: bool,
+    paths: &BTreeSet<&str>,
+) -> (BTreeSet<String>, bool) {
+    let dots = module.bytes().take_while(|byte| *byte == b'.').count();
+    let bases = python_bases(path, module, paths);
+    let module = module.trim_start_matches('.');
+    let selected_bases = if dots > 0 {
+        bases.into_iter().take(1).collect::<Vec<_>>()
+    } else {
+        bases
+    };
+    let found = selected_bases
+        .iter()
+        .flat_map(|base| python_module_matches(base, stub, module.is_empty(), paths))
+        .collect();
+    (found, dots > 0 && !module.is_empty())
+}
+
+fn python_bases(path: &str, module: &str, paths: &BTreeSet<&str>) -> Vec<String> {
     let dots = module.bytes().take_while(|byte| *byte == b'.').count();
     // Relative imports cannot climb past the repository or a known `src/` root.
     let root = python_source_root(path, paths);
     let mut directory = parent(path).to_owned();
     if dots > 0 {
         if directory == root {
-            return (BTreeSet::new(), true);
+            return Vec::new();
         }
         for _ in 1..dots {
             let next = parent(&directory);
             if next == root {
-                return (BTreeSet::new(), true);
+                return Vec::new();
             }
             directory = next.into();
         }
@@ -438,34 +624,51 @@ fn python(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>
     } else if let Some(candidate) = join(&directory, &module_path) {
         bases.push(candidate);
     }
-    let suffixes: &[&str] = if module.is_empty() {
-        &["/__init__.py"]
-    } else {
-        &[".py", "/__init__.py"]
-    };
-    let found = if dots == 0 {
-        all_matches(&bases, suffixes, paths)
-    } else {
-        first_matches(&bases, suffixes, paths)
-    };
-    // A relative package marker can name a namespace package without a file.
-    (found, dots > 0 && !module.is_empty())
+    bases
+}
+
+fn python_module_matches(
+    base: &str,
+    stub: bool,
+    package_only: bool,
+    paths: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    let runtime_modules = if package_only { &[][..] } else { &[".py"][..] };
+    let runtime_packages = &["/__init__.py"][..];
+    if stub {
+        let stub_modules = if package_only { &[][..] } else { &[".pyi"][..] };
+        let stub_packages = &["/__init__.pyi"][..];
+        let stub_matches = matching_python_suffixes(base, stub_modules, stub_packages, paths);
+        if !stub_matches.is_empty() {
+            return stub_matches;
+        }
+    }
+    matching_python_suffixes(base, runtime_modules, runtime_packages, paths)
+}
+
+fn matching_python_suffixes(
+    base: &str,
+    module_suffixes: &[&str],
+    package_suffixes: &[&str],
+    paths: &BTreeSet<&str>,
+) -> BTreeSet<String> {
+    module_suffixes
+        .iter()
+        .chain(package_suffixes)
+        .map(|suffix| format!("{base}{suffix}"))
+        .filter(|candidate| paths.contains(candidate.as_str()))
+        .collect()
 }
 
 fn python_source_root(path: &str, paths: &BTreeSet<&str>) -> String {
-    if path.starts_with("src/") && !paths.contains("src/__init__.py") {
+    if path.starts_with("src/")
+        && !paths.contains("src/__init__.py")
+        && !paths.contains("src/__init__.pyi")
+    {
         "src".into()
     } else {
         String::new()
     }
-}
-
-fn all_matches(bases: &[String], suffixes: &[&str], paths: &BTreeSet<&str>) -> BTreeSet<String> {
-    bases
-        .iter()
-        .flat_map(|base| suffixes.iter().map(move |suffix| format!("{base}{suffix}")))
-        .filter(|candidate| paths.contains(candidate.as_str()))
-        .collect()
 }
 
 fn typescript(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {

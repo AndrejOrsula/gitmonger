@@ -87,6 +87,216 @@ mod tests {
     }
 
     #[test]
+    fn python_package_exports_and_dynamic_members_do_not_make_speculative_edges() {
+        let repository = GitRepository::new().expect("repository");
+        for (path, source) in [
+            ("app.py", "value = 0\n"),
+            ("dynamic_app.py", "value = 0\n"),
+            ("assigned_app.py", "value = 0\n"),
+            ("imported_app.py", "value = 0\n"),
+            ("mutation_app.py", "value = 0\n"),
+            ("reexport_app.py", "value = 0\n"),
+            ("pkg/__init__.py", "class Foo: pass\n"),
+            ("reexport_pkg/__init__.py", "from . import Foo as Alias\n"),
+            (
+                "dynamic_pkg/__init__.py",
+                "def __getattr__(name): return 1\n",
+            ),
+            ("assigned_pkg/__init__.py", "__getattr__ = lambda name: 1\n"),
+            (
+                "imported_pkg/__init__.py",
+                "from implementation import resolver as __getattr__\n",
+            ),
+            (
+                "mutation_pkg/__init__.py",
+                "globals().update({'Widget': object()})\n",
+            ),
+        ] {
+            repository
+                .write_file(path, source.as_bytes())
+                .expect("base source");
+        }
+        repository.add_all().expect("stage base");
+        repository
+            .commit_at("Base", 1_700_000_000)
+            .expect("base commit");
+        for (path, source) in [
+            ("app.py", "from pkg import Foo\n"),
+            ("pkg/Foo.py", "value = 1\n"),
+            ("dynamic_app.py", "from dynamic_pkg import Widget\n"),
+            ("dynamic_pkg/Widget.py", "value = 2\n"),
+            ("assigned_app.py", "from assigned_pkg import Widget\n"),
+            ("assigned_pkg/Widget.py", "value = 3\n"),
+            ("imported_app.py", "from imported_pkg import Widget\n"),
+            ("imported_pkg/Widget.py", "value = 4\n"),
+            ("mutation_app.py", "from mutation_pkg import Widget\n"),
+            ("mutation_pkg/Widget.py", "value = 5\n"),
+            ("reexport_app.py", "from reexport_pkg import Alias\n"),
+            ("reexport_pkg/Foo.py", "value = 6\n"),
+        ] {
+            repository
+                .write_file(path, source.as_bytes())
+                .expect("target source");
+        }
+        repository.add_all().expect("stage target");
+        let target = repository
+            .commit_at("Target", 1_700_000_001)
+            .expect("target commit");
+
+        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
+            .expect("analysis");
+        assert!(!analysis.dependencies.iter().any(|dependency| {
+            dependency.consumer == "app.py" && dependency.prerequisite == "pkg/Foo.py"
+        }));
+        assert!(!analysis.dependencies.iter().any(|dependency| {
+            dependency.consumer == "dynamic_app.py"
+                && dependency.prerequisite == "dynamic_pkg/Widget.py"
+        }));
+        for (consumer, prerequisite) in [
+            ("dynamic_app.py", "dynamic_pkg/Widget.py"),
+            ("assigned_app.py", "assigned_pkg/Widget.py"),
+            ("imported_app.py", "imported_pkg/Widget.py"),
+            ("mutation_app.py", "mutation_pkg/Widget.py"),
+        ] {
+            assert!(!analysis.dependencies.iter().any(|dependency| {
+                dependency.consumer == consumer && dependency.prerequisite == prerequisite
+            }));
+            assert!(
+                analysis.findings.iter().any(|finding| {
+                    finding.code == "order.unresolved"
+                        && finding.path.as_deref() == Some(consumer)
+                        && finding.message.contains("dynamic package exports")
+                }),
+                "findings: {:?}",
+                analysis.findings
+            );
+        }
+        assert!(
+            analysis.dependencies.iter().any(|dependency| {
+                dependency.consumer == "reexport_app.py"
+                    && dependency.prerequisite == "reexport_pkg/Foo.py"
+            }),
+            "dependencies: {:?}; findings: {:?}",
+            analysis.dependencies,
+            analysis.findings
+        );
+        let report = order(repository.path(), &plan(&target, &["app.py", "pkg/Foo.py"]))
+            .expect("ordering report");
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "order.forward_reference")
+        );
+    }
+
+    #[test]
+    fn python_empty_package_and_namespace_members_resolve_real_children() {
+        let repository = GitRepository::new().expect("repository");
+        for (path, source) in [
+            ("plain_app.py", "value = 0\n"),
+            ("plain_pkg/__init__.py", "# no exports\n"),
+            ("ns/client.py", "value = 0\n"),
+        ] {
+            repository
+                .write_file(path, source.as_bytes())
+                .expect("base source");
+        }
+        repository.add_all().expect("stage base");
+        repository
+            .commit_at("Base", 1_700_000_000)
+            .expect("base commit");
+        for (path, source) in [
+            ("plain_app.py", "from plain_pkg import Child\n"),
+            ("plain_pkg/Child.py", "value = 1\n"),
+            ("ns/client.py", "from . import child\n"),
+            ("ns/child.py", "value = 2\n"),
+        ] {
+            repository
+                .write_file(path, source.as_bytes())
+                .expect("target source");
+        }
+        repository.add_all().expect("stage target");
+        let target = repository
+            .commit_at("Target", 1_700_000_001)
+            .expect("target commit");
+        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
+            .expect("analysis");
+        let dependencies = analysis
+            .dependencies
+            .iter()
+            .map(|dependency| {
+                (
+                    dependency.consumer.as_str(),
+                    dependency.prerequisite.as_str(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        assert!(
+            dependencies.contains(&("plain_app.py", "plain_pkg/Child.py")),
+            "dependencies: {dependencies:?}; findings: {:?}; paths: {:?}",
+            analysis.findings,
+            analysis.catalog.paths.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            dependencies.contains(&("ns/client.py", "ns/child.py")),
+            "dependencies: {dependencies:?}; findings: {:?}",
+            analysis.findings
+        );
+    }
+
+    #[test]
+    fn python_stub_importers_prefer_stubs_and_runtime_importers_ignore_them() {
+        let repository = GitRepository::new().expect("repository");
+        for (path, source) in [
+            ("pkg/consumer.pyi", "value: int\n"),
+            ("pkg/__init__.py", "# package\n"),
+            ("runtime.py", "value = 0\n"),
+            ("runpkg/__init__.py", "# package\n"),
+        ] {
+            repository
+                .write_file(path, source.as_bytes())
+                .expect("base source");
+        }
+        repository.add_all().expect("stage base");
+        repository
+            .commit_at("Base", 1_700_000_000)
+            .expect("base commit");
+        for (path, source) in [
+            ("pkg/consumer.pyi", "from .dep import value\n"),
+            ("pkg/dep.py", "value = 1\n"),
+            ("pkg/dep.pyi", "value: int\n"),
+            ("runtime.py", "from runpkg import OnlyStub\n"),
+            ("runpkg/OnlyStub.pyi", "value: int\n"),
+        ] {
+            repository
+                .write_file(path, source.as_bytes())
+                .expect("target source");
+        }
+        repository.add_all().expect("stage target");
+        let target = repository
+            .commit_at("Target", 1_700_000_001)
+            .expect("target commit");
+        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
+            .expect("analysis");
+        assert!(
+            analysis.dependencies.iter().any(|dependency| {
+                dependency.consumer == "pkg/consumer.pyi"
+                    && dependency.prerequisite == "pkg/dep.pyi"
+            }),
+            "dependencies: {:?}; findings: {:?}",
+            analysis.dependencies,
+            analysis.findings
+        );
+        assert!(!analysis.dependencies.iter().any(|dependency| {
+            dependency.consumer == "pkg/consumer.pyi" && dependency.prerequisite == "pkg/dep.py"
+        }));
+        assert!(!analysis.dependencies.iter().any(|dependency| {
+            dependency.consumer == "runtime.py" && dependency.prerequisite == "runpkg/OnlyStub.pyi"
+        }));
+    }
+
+    #[test]
     fn python_spine_import_hunks_keep_their_dependency_edges() {
         let repository = GitRepository::new().expect("repository");
         repository
