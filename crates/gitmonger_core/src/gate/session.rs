@@ -1,6 +1,9 @@
 //! Serial, in-place execution of an authored gate over a commit series.
 
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gitmonger_vcs::{BackendError, CheckoutState, Signature, VcsBackend};
@@ -9,6 +12,8 @@ use serde::Serialize;
 use crate::{Finding, Severity};
 
 use super::{CacheMode, GateOptions, GateStage, cache, probe, process};
+
+static TARGET_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// One commit and its source paths in a gate session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -113,6 +118,28 @@ pub fn execute<B: VcsBackend>(
         return report;
     }
 
+    let (target_dir, target_dir_error) = if super::rust::can_isolate_target_dir(&options.argv) {
+        match IsolatedTargetDir::create() {
+            Ok(target_dir) => (Some(target_dir), None),
+            Err(error) => (
+                None,
+                Some(format!(
+                    "could not create private Cargo target directory: {error}"
+                )),
+            ),
+        }
+    } else if super::rust::is_cargo_gate(&options.argv) {
+        (
+            None,
+            Some(
+                "Cargo target directory is selected by command-line target/config settings; attribution is incomplete"
+                    .to_owned(),
+            ),
+        )
+    } else {
+        (None, None)
+    };
+
     let mut coordinator = Coordinator {
         backend,
         report,
@@ -121,6 +148,8 @@ pub fn execute<B: VcsBackend>(
         work_dir,
         original: original.clone(),
         pending_cache: Vec::new(),
+        target_dir,
+        target_dir_error,
         expected_state: original.clone(),
         unsafe_restore: false,
     };
@@ -153,6 +182,8 @@ struct Coordinator<'a, B> {
     work_dir: PathBuf,
     original: CheckoutState,
     pending_cache: Vec<(String, cache::CacheEntry)>,
+    target_dir: Option<IsolatedTargetDir>,
+    target_dir_error: Option<String>,
     expected_state: CheckoutState,
     unsafe_restore: bool,
 }
@@ -277,7 +308,14 @@ impl<B: VcsBackend> Coordinator<'_, B> {
         {
             return cached_run(commit, entry, &mut self.report);
         }
-        run_process(&self.work_dir, self.options, commit, &mut self.report)
+        run_process(
+            &self.work_dir,
+            self.options,
+            commit,
+            self.target_dir.as_ref().map(|target| target.path.as_path()),
+            self.target_dir_error.as_deref(),
+            &mut self.report,
+        )
     }
 
     fn maybe_cache(
@@ -330,10 +368,17 @@ fn run_process(
     work_dir: &Path,
     options: &GateOptions,
     commit: &GateCommit,
+    target_dir: Option<&Path>,
+    target_dir_error: Option<&str>,
     report: &mut GateReport,
 ) -> GateRun {
-    let before = probe::capture_before(work_dir, &options.argv);
-    match process::run(work_dir, &options.argv) {
+    let before = probe::capture_before_with_target_dir(
+        work_dir,
+        &options.argv,
+        target_dir,
+        target_dir_error,
+    );
+    match process::run_with_target_dir(work_dir, &options.argv, target_dir) {
         Ok(result) => {
             let success = result.status.success;
             let mut evidence = Vec::new();
@@ -369,6 +414,48 @@ fn run_process(
                 probe_results: Vec::new(),
                 evidence: Vec::new(),
             }
+        }
+    }
+}
+
+struct IsolatedTargetDir {
+    path: PathBuf,
+}
+
+impl IsolatedTargetDir {
+    fn create() -> io::Result<Self> {
+        let parent = std::env::temp_dir();
+        for _ in 0..64 {
+            let sequence = TARGET_DIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(
+                "gitmonger-cargo-target-{}-{sequence}",
+                std::process::id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate a unique target directory",
+        ))
+    }
+}
+
+impl Drop for IsolatedTargetDir {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_dir_all(&self.path)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.path.display(), %error, "could not clean up private Cargo target directory");
         }
     }
 }
@@ -794,7 +881,10 @@ impl StageName for GateCommit {
 
 #[cfg(test)]
 mod tests {
+    use super::IsolatedTargetDir;
     use std::collections::BTreeSet;
+    use std::fs;
+    use std::sync::{Arc, Barrier};
 
     use super::cache_covers_paths;
     use crate::gate::cache::SourceEvidence;
@@ -821,5 +911,43 @@ mod tests {
             &evidence,
             &["crates/b/src/orphan.rs".into()]
         ));
+    }
+
+    #[test]
+    fn concurrent_gate_sessions_do_not_share_foreign_dep_info() {
+        const SESSIONS: usize = 4;
+        let barrier = Arc::new(Barrier::new(SESSIONS));
+        let sessions = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..SESSIONS)
+                .map(|session| {
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || {
+                        let target = IsolatedTargetDir::create().expect("private target dir");
+                        let artifact = target.path.join("debug/deps/fixture.d");
+                        fs::create_dir_all(artifact.parent().expect("artifact parent"))
+                            .expect("artifact directory");
+                        fs::write(&artifact, session.to_string()).expect("session dep-info");
+                        barrier.wait();
+                        let contents = fs::read_to_string(artifact).expect("own dep-info");
+                        (target, contents)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("session thread"))
+                .collect::<Vec<_>>()
+        });
+
+        let paths: BTreeSet<_> = sessions
+            .iter()
+            .map(|(target, _)| target.path.clone())
+            .collect();
+        assert_eq!(paths.len(), SESSIONS);
+        for (session, (_, contents)) in sessions.iter().enumerate() {
+            assert_eq!(contents, &session.to_string());
+        }
+        drop(sessions);
+        assert!(paths.iter().all(|path| !path.exists()));
     }
 }

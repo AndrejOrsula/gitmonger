@@ -115,9 +115,10 @@ impl RustEvidence {
 
 /// Capture the dep-info state before a direct Cargo gate.
 ///
-/// Only `cargo check`, `cargo test`, and `cargo build` are eligible. Cargo
-/// metadata supplies explicit package and target roots; target directory
-/// resolution still honors argv, environment, and Cargo configuration.
+/// This standalone entry point cannot establish ownership of an ambient Cargo
+/// target directory, so direct Cargo commands produce incomplete evidence.
+/// Gate sessions use a private target directory through the internal capture
+/// seam. Only `cargo check`, `cargo test`, and `cargo build` are eligible.
 ///
 /// Unsupported commands and ordinary discovery failures are represented in
 /// the returned snapshot.  They become incomplete evidence in [`DepSnapshot::after`]
@@ -127,6 +128,16 @@ impl RustEvidence {
 ///
 /// Returns an error when `repository` cannot be resolved to a directory.
 pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot, ProbeError> {
+    capture_before_with_target_dir(repository, argv, None)
+}
+
+/// Capture dep-info while matching the target directory assigned to the gate
+/// child. The caller must ensure the child uses this directory.
+pub(super) fn capture_before_with_target_dir(
+    repository: &Path,
+    argv: &[String],
+    target_dir_override: Option<&Path>,
+) -> Result<DepSnapshot, ProbeError> {
     let repository = repository_root(repository)?;
     let Some(invocation) = CargoInvocation::parse(argv) else {
         return Ok(DepSnapshot {
@@ -138,8 +149,21 @@ pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot,
             reason: Some("gate is not a direct cargo check, test, or build command".to_owned()),
         });
     };
+    let Some(target_dir_override) = target_dir_override else {
+        return Ok(DepSnapshot {
+            repository,
+            target_dir: None,
+            packages: Vec::new(),
+            target_roots: BTreeSet::new(),
+            before: BTreeMap::new(),
+            reason: Some(
+                "Rust reachability requires a session-owned Cargo target directory".to_owned(),
+            ),
+        });
+    };
 
-    let (metadata, metadata_reason) = cargo_metadata(&repository, argv, &invocation);
+    let (metadata, metadata_reason) =
+        cargo_metadata(&repository, argv, &invocation, Some(target_dir_override));
     let packages = metadata
         .as_ref()
         .map(|metadata| package_scopes(&repository, metadata))
@@ -155,6 +179,7 @@ pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot,
             .as_ref()
             .map(|metadata| metadata.target_directory.as_path()),
         metadata_reason.as_deref(),
+        Some(target_dir_override),
     );
     let Some(target_dir) = target_dir else {
         return Ok(DepSnapshot {
@@ -189,6 +214,43 @@ pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot,
         before,
         reason,
     })
+}
+
+/// Return whether this Cargo invocation can safely receive an owned target
+/// directory without changing its authored command-line behavior.
+pub(super) fn can_isolate_target_dir(argv: &[String]) -> bool {
+    let Some(invocation) = CargoInvocation::parse(argv) else {
+        return false;
+    };
+    match explicit_target_dir(argv) {
+        Ok(None) => {}
+        Ok(Some(_)) | Err(_) => return false,
+    }
+    !has_config_override(argv, &invocation)
+}
+
+pub(super) fn is_cargo_gate(argv: &[String]) -> bool {
+    CargoInvocation::parse(argv).is_some()
+}
+
+fn has_config_override(argv: &[String], invocation: &CargoInvocation) -> bool {
+    let mut index = 1_usize;
+    while let Some(argument) = argv.get(index) {
+        if argument == "--" {
+            break;
+        }
+        if argument == "--config" || argument.starts_with("--config=") {
+            return true;
+        }
+        if index == invocation.command_index {
+            index = index.saturating_add(1);
+        } else if option_takes_value(argument) && !argument.contains('=') {
+            index = index.saturating_add(2);
+        } else {
+            index = index.saturating_add(1);
+        }
+    }
+    false
 }
 
 impl DepSnapshot {
@@ -445,7 +507,11 @@ fn resolve_target_dir(
     argv: &[String],
     metadata_target_dir: Option<&Path>,
     metadata_reason: Option<&str>,
+    target_dir_override: Option<&Path>,
 ) -> (Option<PathBuf>, Option<String>) {
+    if let Some(target_dir) = target_dir_override {
+        return (Some(resolve_path(repository, target_dir)), None);
+    }
     match explicit_target_dir(argv) {
         Ok(Some(value)) => return (Some(resolve_path(repository, value)), None),
         Ok(None) => {}
@@ -522,12 +588,14 @@ fn cargo_metadata(
     repository: &Path,
     argv: &[String],
     invocation: &CargoInvocation,
+    target_dir_override: Option<&Path>,
 ) -> (Option<CargoMetadata>, Option<String>) {
     let metadata_argv = match metadata_argv(argv, invocation) {
         Ok(argv) => argv,
         Err(reason) => return (None, Some(reason.to_owned())),
     };
-    let output = match process::run(repository, &metadata_argv) {
+    let output = match process::run_with_target_dir(repository, &metadata_argv, target_dir_override)
+    {
         Ok(output) => output,
         Err(error) => return (None, Some(format!("Cargo metadata probe failed: {error}"))),
     };
@@ -1354,11 +1422,13 @@ fn repository_root(repository: &Path) -> Result<PathBuf, ProbeError> {
 mod tests {
     use super::{
         CargoInvocation, CargoMetadata, CargoPackage, CargoTarget, DepFingerprint, Scan,
-        collect_fresh_evidence, explicit_target_dir, finish_fresh_evidence, is_fresh,
-        metadata_argv, normalize_source, package_scopes, parse_makefile_dependencies,
+        can_isolate_target_dir, collect_fresh_evidence, explicit_target_dir, finish_fresh_evidence,
+        is_fresh, metadata_argv, normalize_source, package_scopes, parse_makefile_dependencies,
         record_dep_info,
     };
+    use crate::gate::cache;
     use crate::gate::process;
+    use crate::gate::process::{ProcessResult, ProcessStatus};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::time::{Duration, SystemTime};
@@ -1468,6 +1538,76 @@ mod tests {
         assert!(metadata.is_ok());
         let metadata = metadata.unwrap_or_default();
         assert!(!metadata.iter().any(|argument| argument == "--target-dir"));
+    }
+
+    #[test]
+    fn only_unambiguous_cargo_target_selection_can_be_isolated() {
+        assert!(can_isolate_target_dir(&[
+            "cargo".into(),
+            "check".into(),
+            "--locked".into(),
+        ]));
+        assert!(!can_isolate_target_dir(&[
+            "cargo".into(),
+            "check".into(),
+            "--target-dir".into(),
+            "shared".into(),
+        ]));
+        assert!(!can_isolate_target_dir(&[
+            "cargo".into(),
+            "check".into(),
+            "--config".into(),
+            "build.target-dir=shared".into(),
+        ]));
+        assert!(!can_isolate_target_dir(&[
+            "cargo".into(),
+            "--config=some-config.toml".into(),
+            "check".into(),
+        ]));
+    }
+
+    #[test]
+    fn standalone_cargo_probe_does_not_claim_ambient_target_ownership() {
+        let repository = tempfile::tempdir().expect("temporary repository");
+        let snapshot = super::capture_before(repository.path(), &["cargo".into(), "check".into()])
+            .expect("snapshot");
+        let evidence = snapshot.after(repository.path()).expect("evidence");
+        assert!(!evidence.complete);
+        assert_eq!(
+            evidence.reason.as_deref(),
+            Some("Rust reachability requires a session-owned Cargo target directory")
+        );
+    }
+
+    #[test]
+    fn cache_entries_from_shared_target_attribution_are_rejected() {
+        let argv = ["cargo".to_owned(), "check".to_owned()];
+        let old_hash = gitmonger_vcs::hash::sha256(
+            std::iter::once(b"gitmonger-gate-argv-v1\0".as_slice()).chain(
+                argv.iter()
+                    .flat_map(|argument| [argument.as_bytes(), b"\0".as_slice()]),
+            ),
+        )
+        .expect("old gate identity");
+        let old_entry = cache::new(
+            old_hash,
+            0,
+            ProcessResult {
+                status: ProcessStatus {
+                    code: Some(0),
+                    success: true,
+                    signal: None,
+                },
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            },
+            Vec::new(),
+        );
+        let old_note = cache::encode(&old_entry).expect("old cache note");
+        let current_hash = crate::gate::argv_hash(&argv).expect("current gate identity");
+        assert!(cache::decode(&old_note, &current_hash).is_none());
     }
 
     #[test]
@@ -1607,7 +1747,8 @@ second: ./src/four.rs
             ])?;
             let target = process::run(repository.path(), &argv)?;
             assert!(target.status.success);
-            let snapshot = super::capture_before(repository.path(), &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(repository.path(), &argv, Some(&target_dir))?;
             let stale = snapshot.clone().after(repository.path())?;
             assert!(!stale.complete);
             assert!(stale.sources.is_empty());
@@ -1688,7 +1829,8 @@ second: ./src/four.rs
             let baseline = process::run(root, &argv)?;
             assert!(baseline.status.success, "{baseline:?}");
 
-            let snapshot = super::capture_before(root, &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
             fs::write(
                 root.join("crates/c/src/lib.rs"),
                 "pub fn value() -> u8 { 2 }\n",
@@ -1784,7 +1926,8 @@ second: ./src/four.rs
             assert!(lock.status.success, "{lock:?}");
             let baseline = process::run(root, &argv)?;
             assert!(baseline.status.success, "{baseline:?}");
-            let snapshot = super::capture_before(root, &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
             fs::write(
                 root.join("crates/c/src/lib.rs"),
                 "#[path = \"../../a/src/lib.rs\"] mod imported_a;\npub fn value() -> u8 { imported_a::value() + 1 }\n",
@@ -1860,7 +2003,8 @@ second: ./src/four.rs
             assert!(lock.status.success, "{lock:?}");
             let baseline = process::run(root, &argv)?;
             assert!(baseline.status.success, "{baseline:?}");
-            let snapshot = super::capture_before(root, &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
             assert_eq!(snapshot.packages.len(), 2);
             assert!(
                 snapshot
@@ -1932,7 +2076,8 @@ second: ./src/four.rs
             assert!(lock.status.success, "{lock:?}");
             let baseline = process::run(root, &argv)?;
             assert!(baseline.status.success, "{baseline:?}");
-            let snapshot = super::capture_before(root, &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
             fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 2 }\n")?;
             let gate = process::run(root, &argv)?;
             assert!(gate.status.success, "{gate:?}");
@@ -2028,7 +2173,8 @@ second: ./src/four.rs
             assert!(lock.status.success, "{lock:?}");
             let baseline = process::run(root, &argv)?;
             assert!(baseline.status.success, "{baseline:?}");
-            let snapshot = super::capture_before(root, &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
             assert!(
                 snapshot
                     .packages
@@ -2038,7 +2184,7 @@ second: ./src/four.rs
             );
             let invocation = CargoInvocation::parse(&argv)
                 .ok_or("could not parse the fixture's Cargo gate command")?;
-            let (metadata, reason) = super::cargo_metadata(root, &argv, &invocation);
+            let (metadata, reason) = super::cargo_metadata(root, &argv, &invocation, None);
             let metadata = metadata.ok_or_else(|| {
                 format!(
                     "Cargo metadata was unavailable: {}",
@@ -2171,7 +2317,8 @@ second: ./src/four.rs
 
             let baseline = process::run(repository.path(), &argv)?;
             assert!(baseline.status.success);
-            let snapshot = super::capture_before(repository.path(), &argv)?;
+            let snapshot =
+                super::capture_before_with_target_dir(repository.path(), &argv, Some(&target_dir))?;
             let source = fs::read_to_string(fixture.lib_path())?;
             let changed = source.replace("gamma::gamma()", "format!(\"{}\", gamma::gamma())");
             if source == changed {

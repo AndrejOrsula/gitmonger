@@ -46,7 +46,9 @@ pub fn argv_hash(argv: &[String]) -> Result<String, gitmonger_vcs::BackendError>
     process::validate_argv(argv)
         .map_err(|error| gitmonger_vcs::BackendError::new(error.code(), error.to_string()))?;
     gitmonger_vcs::hash::sha256(
-        std::iter::once(b"gitmonger-gate-argv-v1\0".as_slice()).chain(
+        // Bump the gate identity when reachability evidence semantics change;
+        // old notes may contain dep-info attributed from a shared target dir.
+        std::iter::once(b"gitmonger-gate-argv-v2\0".as_slice()).chain(
             argv.iter()
                 .flat_map(|argument| [argument.as_bytes(), b"\0".as_slice()]),
         ),

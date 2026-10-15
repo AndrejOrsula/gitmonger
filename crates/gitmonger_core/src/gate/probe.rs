@@ -26,8 +26,22 @@ pub struct ProbeOutcome {
 /// Capture available language metadata before running the exact gate argv.
 #[must_use]
 pub fn capture_before(repository: &Path, argv: &[String]) -> ProbeBefore {
+    capture_before_with_target_dir(repository, argv, None, None)
+}
+
+pub(super) fn capture_before_with_target_dir(
+    repository: &Path,
+    argv: &[String],
+    target_dir: Option<&Path>,
+    unavailable_reason: Option<&str>,
+) -> ProbeBefore {
     ProbeBefore {
-        rust: rust::capture_before(repository, argv).map_err(|error| error.to_string()),
+        rust: if let Some(reason) = unavailable_reason {
+            Err(reason.to_owned())
+        } else {
+            rust::capture_before_with_target_dir(repository, argv, target_dir)
+                .map_err(|error| error.to_string())
+        },
     }
 }
 

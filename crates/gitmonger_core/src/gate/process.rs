@@ -235,6 +235,19 @@ pub fn validate_argv(argv: &[String]) -> Result<(), ProcessError> {
 /// Returns an error when argv validation, process creation, waiting, output
 /// capture, or bounded-resource handling fails.
 pub fn run(repository: &Path, argv: &[String]) -> Result<ProcessResult, ProcessError> {
+    run_with_target_dir(repository, argv, None)
+}
+
+/// Run a gate while directing Cargo builds to an owned target directory.
+///
+/// The argument vector remains literal. The override is applied only through
+/// the child environment, which Cargo gives precedence over configuration
+/// files.
+pub(super) fn run_with_target_dir(
+    repository: &Path,
+    argv: &[String],
+    target_dir: Option<&Path>,
+) -> Result<ProcessResult, ProcessError> {
     validate_argv(argv)?;
     let Some((executable, arguments)) = argv.split_first() else {
         return Err(ProcessError::EmptyArgv);
@@ -247,6 +260,12 @@ pub fn run(repository: &Path, argv: &[String]) -> Result<ProcessResult, ProcessE
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(target_dir) = target_dir {
+        command
+            .env("CARGO_TARGET_DIR", target_dir)
+            .env("CARGO_BUILD_TARGET_DIR", target_dir)
+            .env("CARGO_BUILD_BUILD_DIR", target_dir);
+    }
     let mut child = command
         .spawn()
         .map_err(|source| ProcessError::Spawn { source })?;
