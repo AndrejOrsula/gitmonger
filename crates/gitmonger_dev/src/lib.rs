@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Development tooling and generated documentation support.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -48,26 +49,59 @@ fn schema_json_for(schema: schemars::Schema, source: &str) -> Result<String, Err
     Ok(json)
 }
 
-/// Write the plan schema or check its bytes against the current plan type.
+/// Check or regenerate the checked-in plan schema.
+///
+/// The schema is generated before any file is read or written, so a
+/// generation failure leaves every file unchanged. In write mode each file is
+/// staged next to its target and renamed into place only after every staged
+/// write succeeded.
 ///
 /// # Errors
 ///
-/// Returns an I/O or serialization error, or [`Error::Drift`] in check mode.
-pub fn schema_file(path: &Path, check: bool) -> Result<(), Error> {
-    let generated = schema_json()?;
-    write_or_check(path, check, &generated)
+/// Returns a layout, serialization or I/O error, or [`Error::Drift`] for the
+/// first out-of-date file in check mode.
+pub fn workspace_schemas(check: bool) -> Result<(), Error> {
+    let files = [(workspace_schema()?, schema_json()?)];
+    if check {
+        check_files(&files)
+    } else {
+        replace_files(&files)
+    }
 }
 
-fn write_or_check(path: &Path, check: bool, generated: &str) -> Result<(), Error> {
-    if check {
+fn check_files(files: &[(PathBuf, String)]) -> Result<(), Error> {
+    for (path, generated) in files {
         if std::fs::read(path)? != generated.as_bytes() {
-            return Err(Error::Drift(path.to_owned()));
+            return Err(Error::Drift(path.clone()));
         }
-    } else {
+    }
+    Ok(())
+}
+
+fn staged_path(path: &Path) -> PathBuf {
+    let mut staged = path.as_os_str().to_owned();
+    staged.push(".partial");
+    PathBuf::from(staged)
+}
+
+fn replace_files(files: &[(PathBuf, String)]) -> Result<(), Error> {
+    let mut staged = Vec::with_capacity(files.len());
+    let result = files.iter().try_for_each(|(path, generated)| {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(path, generated)?;
+        let partial = staged_path(path);
+        staged.push(partial.clone());
+        std::fs::write(&partial, generated)
+    });
+    if let Err(error) = result {
+        for partial in &staged {
+            let _ = std::fs::remove_file(partial);
+        }
+        return Err(error.into());
+    }
+    for (path, _) in files {
+        std::fs::rename(staged_path(path), path)?;
     }
     Ok(())
 }
@@ -83,24 +117,29 @@ fn workspace_schema() -> Result<PathBuf, Error> {
 /// Run development commands, including schema regeneration and drift checks.
 #[must_use]
 pub fn run() -> ExitCode {
+    run_with(std::env::args_os().skip(1))
+}
+
+/// Run one development command from `args`, which exclude the program name.
+///
+/// A missing or unknown subcommand prints every usage line and fails, so a CI
+/// step with a typo cannot pass.
+#[must_use]
+pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     const SCHEMA_USAGE: &str = "Usage: cargo dev schema [--check]";
     const ABSORB_USAGE: &str = "Usage: cargo dev absorb-smoke [EXECUTABLE]";
-    let mut args = std::env::args_os().skip(1);
+    let mut args = args.into_iter();
     let first = args.next();
     let second = args.next();
     let extra = args.next();
     match first.as_deref() {
-        None => {
-            eprintln!("{SCHEMA_USAGE}");
-            ExitCode::SUCCESS
-        }
-        Some(command) if command == std::ffi::OsStr::new("schema") => {
-            let check = second.as_deref() == Some(std::ffi::OsStr::new("--check"));
+        Some(command) if command == OsStr::new("schema") => {
+            let check = second.as_deref() == Some(OsStr::new("--check"));
             if (second.is_some() && !check) || extra.is_some() {
                 eprintln!("{SCHEMA_USAGE}");
                 return ExitCode::FAILURE;
             }
-            match workspace_schema().and_then(|path| schema_file(&path, check)) {
+            match workspace_schemas(check) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
@@ -108,7 +147,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        Some(command) if command == std::ffi::OsStr::new("absorb-smoke") => {
+        Some(command) if command == OsStr::new("absorb-smoke") => {
             if extra.is_some() {
                 eprintln!("{ABSORB_USAGE}");
                 return ExitCode::FAILURE;
@@ -133,7 +172,7 @@ pub fn run() -> ExitCode {
                 }
             }
         }
-        Some(_) => {
+        None | Some(_) => {
             eprintln!("{SCHEMA_USAGE}\n{ABSORB_USAGE}");
             ExitCode::FAILURE
         }
@@ -141,4 +180,62 @@ pub fn run() -> ExitCode {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::process::ExitCode;
+
+    use super::{check_files, replace_files, run_with, staged_path};
+
+    #[test]
+    fn missing_or_unknown_subcommands_fail() {
+        assert_eq!(run_with(Vec::<OsString>::new()), ExitCode::FAILURE);
+        assert_eq!(run_with([OsString::from("schemas")]), ExitCode::FAILURE);
+        assert_eq!(
+            run_with([OsString::from("schema"), OsString::from("--chek")]),
+            ExitCode::FAILURE
+        );
+    }
+
+    #[test]
+    fn schema_files_are_replaced_together_or_not_at_all() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        std::fs::write(&first, "old first\n").expect("seed first");
+        std::fs::write(&second, "old second\n").expect("seed second");
+
+        // A second target whose parent is a regular file cannot be staged; the
+        // first target must stay untouched and no staged file may remain.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "").expect("seed blocker");
+        let unwritable = blocker.join("second.json");
+        let failing = [
+            (first.clone(), String::from("new first\n")),
+            (unwritable, String::from("new second\n")),
+        ];
+        assert!(replace_files(&failing).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("read first"),
+            "old first\n"
+        );
+        assert!(!staged_path(&first).exists(), "staged file left behind");
+
+        let files: [(PathBuf, String); 2] = [
+            (first.clone(), String::from("new first\n")),
+            (second.clone(), String::from("new second\n")),
+        ];
+        assert!(check_files(&files).is_err(), "stale files passed the check");
+        replace_files(&files).expect("replace both");
+        assert_eq!(
+            std::fs::read_to_string(&first).expect("read first"),
+            "new first\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&second).expect("read second"),
+            "new second\n"
+        );
+        assert!(!staged_path(&first).exists() && !staged_path(&second).exists());
+        assert!(check_files(&files).is_ok());
+    }
+}

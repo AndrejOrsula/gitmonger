@@ -1,4 +1,6 @@
 /target/
+# Staged by `cargo dev schema` until both schemas are renamed into place.
+/schemas/*.partial
 *.swp
 *.swo
 .DS_Store

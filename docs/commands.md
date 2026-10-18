@@ -157,9 +157,9 @@ restore that backup.
 | Command | Purpose |
 | --- | --- |
 | `import-todo <todo> --range <base>..<head>` | Convert a bounded rebase todo to an editable endpoint plan. |
-| `import-hc <plan> --evidence <log>` | Convert one hc rewrite and its matching log to a checked plan. |
-| `forge <base>..<head> --base <branch>` | Print branch, push and review-request commands for the caller to inspect and run. |
-| `resolve-jj <change>`, `plan-jj <change>`, `export-jj <plan>` | Resolve jj IDs, draft directory plans, or print a checked whole-path script. |
+| `import-hc <rewrite> --evidence <log>` | Convert one hc rewrite and its matching log to a checked plan. |
+| `forge <base>..<head> --base <branch>` | Print branch, push and review-request commands for the caller to inspect and run. `--provider github\|gitlab` (default `github`) selects the review syntax, `--remote` (default `origin`) the push remote and `--branch-prefix` (default `gitmonger`) the generated branch names. |
+| `resolve-jj <change>`, `plan-jj <change>`, `export-jj <plan>` | Resolve jj IDs, draft directory plans, or print a checked whole-path script. `--jj-command <path>` (default `jj`) names the executable, which runs directly. |
 
 ### Utilities
 
@@ -302,6 +302,7 @@ Common findings:
 | `hunk.unsupported`, `hunk.stale` | Hunk cannot be addressed or its fingerprint changed; refresh `hunks` output or assign the whole path. |
 | `unit.empty` | Unit has no effective paths or hunks; revise or remove it. |
 | `order.forward_reference` | Dependency order fails; reorder or combine dependent units. |
+| `coverage.split_rename`, `coverage.split_structure` | A rename pair, or a file or directory replacement with its affected leaves, is split across units; keep them in one unit. |
 | `order.cycle`, `order.unresolved`, `coverage.split_pair`, `repo.target_published` | Warnings requiring review; published targets require `--published` in the cases described above. |
 | `message.*`, `policy.*` | Commit message or trailer/signing policy conflict; edit message or plan policy. |
 | `repo.dirty`, `repo.detached`, `repo.merge_target`, `repo.base_not_parent` | Repository precondition or base is unsuitable; restore the expected clean branch state. |

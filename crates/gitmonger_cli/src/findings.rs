@@ -388,6 +388,11 @@ const CATALOG: &[CodeExplanation] = &[
         "Move the introducing unit earlier or merge the dependent units.",
     ),
     entry(
+        "order.internal",
+        "Dependency ordering reached a state its own invariants rule out.",
+        "Report the failure with its detail and order the affected units manually.",
+    ),
+    entry(
         "order.resources",
         "A bounded dependency-ordering allocation or count was exceeded.",
         "Reduce the analyzed input or order the affected units manually.",
@@ -909,7 +914,137 @@ pub const fn known_codes() -> &'static [CodeExplanation] {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
+
     use super::{catalog, explanation};
+
+    /// String literals outside this file that share a code namespace but are
+    /// not emitted codes: file names, jj script field paths and codes that
+    /// exist only in tests.
+    const NOT_CODES: &[&str] = &[
+        "churn.test",
+        "gate.log",
+        "plan.toml",
+        "plan.yaml",
+        "policy.author",
+        "policy.gate",
+        "policy.sign",
+        "policy.signer",
+        "policy.signoff",
+        "repo.injected",
+        "unit.body",
+        "unit.hunks",
+        "unit.message",
+        "unit.path",
+    ];
+
+    fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        let mut entries = std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| panic!("list {}: {error}", dir.display()));
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn is_code_shaped(literal: &str, namespaces: &BTreeSet<&str>) -> bool {
+        let Some((namespace, code)) = literal.split_once('.') else {
+            return false;
+        };
+        namespaces.contains(namespace)
+            && code.starts_with(|first: char| first.is_ascii_lowercase())
+            && code
+                .chars()
+                .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+    }
+
+    /// Every string literal in the workspace sources, except this catalog file,
+    /// that is a bare catalog code or has the `"<namespace>.<code>"` shape of a
+    /// namespace the catalog already uses.
+    fn emitted_codes() -> BTreeSet<String> {
+        let namespaces = catalog()
+            .iter()
+            .filter_map(|entry| entry.code.split_once('.').map(|(namespace, _)| namespace))
+            .collect::<BTreeSet<_>>();
+        let bare = catalog()
+            .iter()
+            .map(|entry| entry.code)
+            .filter(|code| !code.contains('.'))
+            .collect::<BTreeSet<_>>();
+        let catalog_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/findings.rs");
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut crate_dirs = std::fs::read_dir(&crates)
+            .expect("read the crates directory")
+            .map(|entry| entry.map(|entry| entry.path().join("src")))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("list the crates directory");
+        crate_dirs.sort();
+        let mut sources = Vec::new();
+        for dir in crate_dirs.iter().filter(|dir| dir.is_dir()) {
+            rust_sources(dir, &mut sources);
+        }
+        assert!(sources.len() > 50, "found only {} sources", sources.len());
+        let mut codes = BTreeSet::new();
+        let catalog_file = std::fs::canonicalize(catalog_file).expect("locate the catalog file");
+        let mut skipped_catalog = false;
+        for path in sources {
+            if std::fs::canonicalize(&path).is_ok_and(|path| path == catalog_file) {
+                skipped_catalog = true;
+                continue;
+            }
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+            for literal in text.split('"').skip(1).step_by(2) {
+                if bare.contains(literal) || is_code_shaped(literal, &namespaces) {
+                    codes.insert(literal.to_owned());
+                }
+            }
+        }
+        assert!(
+            skipped_catalog,
+            "the catalog file was not among the sources"
+        );
+        codes
+    }
+
+    #[test]
+    fn catalog_matches_the_codes_the_sources_emit() {
+        let emitted = emitted_codes();
+        let not_codes = NOT_CODES.iter().copied().collect::<BTreeSet<_>>();
+        let uncataloged = emitted
+            .iter()
+            .filter(|code| explanation(code).is_none() && !not_codes.contains(code.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            uncataloged.is_empty(),
+            "codes missing from the catalog: {uncataloged:?}"
+        );
+        let stale_allowances = not_codes
+            .iter()
+            .filter(|literal| !emitted.contains(**literal) || explanation(literal).is_some())
+            .collect::<Vec<_>>();
+        assert!(
+            stale_allowances.is_empty(),
+            "stale NOT_CODES entries: {stale_allowances:?}"
+        );
+        let unemitted = catalog()
+            .iter()
+            .filter(|entry| !emitted.contains(entry.code))
+            .map(|entry| entry.code)
+            .collect::<Vec<_>>();
+        assert!(
+            unemitted.is_empty(),
+            "catalog codes no source emits: {unemitted:?}"
+        );
+    }
 
     #[test]
     fn catalog_is_bounded_sorted_unique_and_nonempty() {

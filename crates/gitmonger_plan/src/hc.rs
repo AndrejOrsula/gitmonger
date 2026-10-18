@@ -186,8 +186,8 @@ pub fn import_hc(
 ) -> Result<HcPlan, HcError> {
     check_input_bound(rewrite_json, "rewrite")?;
     check_input_bound(evidence_json, "evidence")?;
-    let rewrite: RewriteDocument = parse_json(rewrite_json, "rewrite")?;
-    let evidence: EvidenceDocument = parse_json(evidence_json, "evidence")?;
+    let rewrite: RewriteDocument = parse_json(rewrite_json, "rewrite", "hc.rewrite_schema")?;
+    let evidence: EvidenceDocument = parse_json(evidence_json, "evidence", "hc.evidence_schema")?;
     if rewrite.rewrites.len() != 1 {
         return Err(unsupported(
             "rewrite input must contain exactly one rewrite",
@@ -272,14 +272,13 @@ fn check_input_bound(input: &str, label: &str) -> Result<(), HcError> {
     Ok(())
 }
 
-fn parse_json<T: for<'de> Deserialize<'de>>(input: &str, label: &str) -> Result<T, HcError> {
-    serde_json::from_str(input).map_err(|error| {
-        HcError::new(
-            format!("hc.{label}_schema"),
-            2,
-            format!("invalid hc {label} JSON: {error}"),
-        )
-    })
+fn parse_json<T: for<'de> Deserialize<'de>>(
+    input: &str,
+    label: &str,
+    code: &'static str,
+) -> Result<T, HcError> {
+    serde_json::from_str(input)
+        .map_err(|error| HcError::new(code, 2, format!("invalid hc {label} JSON: {error}")))
 }
 
 fn unsupported(message: impl Into<String>) -> HcError {
