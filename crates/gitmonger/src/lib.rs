@@ -17,9 +17,11 @@ pub use gitmonger_core::{ExplainError, ExplainPath, ExplainReport, ExplainUnit, 
 pub use gitmonger_core::{
     HunkInfo, HunkPath, HunksReport, check_repository, check_with_catalog, hunks,
 };
-pub use gitmonger_plan::jj::{
-    JjError, JjRevision, JjScript, resolve_change, script, script as jj_script,
-};
+/// The same function as [`script`], under the name the command line uses.
+///
+/// Both names are supported public API; neither is deprecated.
+pub use gitmonger_plan::jj::script as jj_script;
+pub use gitmonger_plan::jj::{JjError, JjRevision, JjScript, resolve_change, script};
 pub use gitmonger_plan::{Churn, ChurnError, ChurnPlan, churn};
 pub use gitmonger_plan::{Dependency, DependencyPlan, dependency};
 pub use gitmonger_plan::{Directory, DraftPlan, PlanContext, PlannerBackend, directory};
