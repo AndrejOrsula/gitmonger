@@ -110,9 +110,12 @@ pub fn run() -> std::process::ExitCode {
     }
 }
 
+/// Find the output format for a usage failure clap rejected, from the raw
+/// arguments. The last well-formed `--format` wins; a `--format` followed by
+/// another option takes no value, so the option after it is still scanned.
 fn requested_format(arguments: &[OsString]) -> Format {
     let mut format = Format::Human;
-    let mut arguments = arguments.iter().skip(1);
+    let mut arguments = arguments.iter().skip(1).peekable();
     while let Some(argument) = arguments.next() {
         if argument == "--" {
             break;
@@ -122,6 +125,12 @@ fn requested_format(arguments: &[OsString]) -> Format {
         } else if argument == "--format=human" {
             format = Format::Human;
         } else if argument == "--format" {
+            let is_option = arguments
+                .peek()
+                .is_some_and(|value| value.as_encoded_bytes().starts_with(b"-"));
+            if is_option {
+                continue;
+            }
             match arguments.next().and_then(|value| value.to_str()) {
                 Some("json") => format = Format::Json,
                 Some("human") => format = Format::Human,
@@ -735,7 +744,33 @@ fn render_failure(format: Format, command: &str, failure: &Failure) -> ExitCode 
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorCode, repository_failure};
+    use std::ffi::OsString;
+
+    use super::{ErrorCode, Format, repository_failure, requested_format};
+
+    fn format_of(arguments: &[&str]) -> Format {
+        let arguments = std::iter::once("gitmonger")
+            .chain(arguments.iter().copied())
+            .map(OsString::from)
+            .collect::<Vec<_>>();
+        requested_format(&arguments)
+    }
+
+    #[test]
+    fn format_prescan_never_takes_an_option_as_its_value() {
+        assert_eq!(
+            format_of(&["--format", "--format", "json", "bogus"]),
+            Format::Json
+        );
+        assert_eq!(format_of(&["--format", "--explain", "json"]), Format::Human);
+        assert_eq!(format_of(&["--format", "json", "--format"]), Format::Json);
+        assert_eq!(
+            format_of(&["--format=json", "--format", "human"]),
+            Format::Human
+        );
+        assert_eq!(format_of(&["--", "--format", "json"]), Format::Human);
+        assert_eq!(format_of(&["--format", "-x"]), Format::Human);
+    }
 
     #[test]
     fn backend_failure_classes_follow_finding_prefixes() {
