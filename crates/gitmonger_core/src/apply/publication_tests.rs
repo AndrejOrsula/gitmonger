@@ -411,3 +411,39 @@ fn unrestorable_publication_keeps_the_backup_for_undo() {
         Some("source")
     );
 }
+
+#[test]
+fn reservation_collision_moves_to_the_next_slot_and_leaves_the_colliding_ref() {
+    // Another run creates backup slot 7 between the slot scan and the
+    // reservation, once with this run's source OID and once with another OID.
+    // Either way the reservation must retry on slot 8 and never touch slot 7.
+    for colliding in ["source", "other"] {
+        let mut backend = References {
+            values: BTreeMap::from([("refs/heads/main".into(), "source".into())]),
+            external_before_prepare: Some((
+                "refs/gitmonger/backup/main/7".into(),
+                colliding.into(),
+            )),
+            ..References::default()
+        };
+        let reserved = reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
+            .expect("a collision is retried on the next slot");
+        assert_eq!(
+            reserved,
+            (
+                "refs/gitmonger/backup/main/8".to_owned(),
+                "refs/gitmonger/run/main/8".to_owned()
+            ),
+            "collision with {colliding}"
+        );
+        assert_eq!(
+            backend.values,
+            BTreeMap::from([
+                ("refs/heads/main".into(), "source".into()),
+                ("refs/gitmonger/backup/main/7".into(), colliding.into()),
+                ("refs/gitmonger/backup/main/8".into(), "source".into()),
+            ]),
+            "collision with {colliding}"
+        );
+    }
+}
