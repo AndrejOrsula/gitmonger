@@ -207,19 +207,30 @@ fn decode_literal(node: Node<'_>, bytes: &[u8]) -> Result<Option<String>, Extrac
     if !matches!(quote, b'\'' | b'"' | b'`') || last != quote {
         return Ok(None);
     }
-    Ok(decode_escaped(&raw[1..raw.len() - 1]))
+    decode_escaped(&raw[1..raw.len() - 1])
 }
 
-fn decode_escaped(raw: &str) -> Option<String> {
-    let mut result = String::with_capacity(raw.len());
+fn decode_escaped(raw: &str) -> Result<Option<String>, ExtractError> {
+    let mut result = String::new();
+    result.try_reserve(raw.len()).map_err(|error| {
+        crate::resource(format!("TypeScript string allocation failed: {error}"))
+    })?;
     let mut chars = raw.chars().peekable();
     while let Some(character) = chars.next() {
         if character != '\\' {
             result.push(character);
             continue;
         }
-        let escaped = chars.next()?;
+        let Some(escaped) = chars.next() else {
+            return Ok(None);
+        };
         match escaped {
+            '\n' | '\u{2028}' | '\u{2029}' => {}
+            '\r' => {
+                if chars.peek().is_some_and(|character| *character == '\n') {
+                    let _ = chars.next();
+                }
+            }
             'n' => result.push('\n'),
             'r' => result.push('\r'),
             't' => result.push('\t'),
@@ -229,46 +240,69 @@ fn decode_escaped(raw: &str) -> Option<String> {
             '0' => result.push('\0'),
             '\\' | '\'' | '"' | '`' => result.push(escaped),
             'x' => {
-                let value = read_hex(&mut chars, 2)?;
-                result.push(char::from_u32(value)?);
+                let Some(value) = read_hex(&mut chars, 2) else {
+                    return Ok(None);
+                };
+                let Some(character) = char::from_u32(value) else {
+                    return Ok(None);
+                };
+                result.push(character);
             }
             'u' => {
                 let value = if chars.peek().is_some_and(|character| *character == '{') {
                     let _ = chars.next();
-                    let mut digits = String::new();
+                    let mut value = 0_u32;
+                    let mut count = 0_usize;
+                    let mut closed = false;
                     for digit in chars.by_ref() {
                         if digit == '}' {
+                            closed = true;
                             break;
                         }
-                        digits.push(digit);
+                        let Some(digit) = digit.to_digit(16) else {
+                            return Ok(None);
+                        };
+                        let Some(next) = value.checked_mul(16).and_then(|v| v.checked_add(digit))
+                        else {
+                            return Ok(None);
+                        };
+                        value = next;
+                        count += 1;
                     }
-                    if digits.is_empty() || digits.len() > 6 {
-                        return None;
+                    if !closed || count == 0 || count > 6 {
+                        return Ok(None);
                     }
-                    u32::from_str_radix(&digits, 16).ok()?
+                    value
                 } else {
-                    let value = read_hex(&mut chars, 4)?;
+                    let Some(value) = read_hex(&mut chars, 4) else {
+                        return Ok(None);
+                    };
                     if (0xD800..=0xDBFF).contains(&value) {
-                        if chars.next()? != '\\' || chars.next()? != 'u' {
-                            return None;
+                        if chars.next() != Some('\\') || chars.next() != Some('u') {
+                            return Ok(None);
                         }
-                        let low = read_hex(&mut chars, 4)?;
+                        let Some(low) = read_hex(&mut chars, 4) else {
+                            return Ok(None);
+                        };
                         if !(0xDC00..=0xDFFF).contains(&low) {
-                            return None;
+                            return Ok(None);
                         }
                         0x1_0000 + ((value - 0xD800) << 10) + (low - 0xDC00)
                     } else {
                         value
                     }
                 };
-                result.push(char::from_u32(value)?);
+                let Some(character) = char::from_u32(value) else {
+                    return Ok(None);
+                };
+                result.push(character);
             }
             // JavaScript treats an escaped non-special character as that
             // character. Keeping it is more useful than silently dropping it.
             other => result.push(other),
         }
     }
-    Some(result)
+    Ok(Some(result))
 }
 
 fn read_hex(chars: &mut impl Iterator<Item = char>, count: usize) -> Option<u32> {
@@ -372,5 +406,27 @@ import unpaired from './\uD800';
                 .message
                 .contains("not a decodable string literal")
         }));
+    }
+
+    #[test]
+    fn removes_typescript_line_continuations() {
+        for raw in [
+            "a\\\nb",
+            "a\\\rb",
+            "a\\\r\nb",
+            "a\\\u{2028}b",
+            "a\\\u{2029}b",
+        ] {
+            assert_eq!(
+                super::decode_escaped(raw).ok().flatten(),
+                Some("ab".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unterminated_braced_unicode_escape() {
+        assert_eq!(super::decode_escaped(r"\u{1F600").ok().flatten(), None);
+        assert_eq!(super::decode_escaped(r"\u{").ok().flatten(), None);
     }
 }

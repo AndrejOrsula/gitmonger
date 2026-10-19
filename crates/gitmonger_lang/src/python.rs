@@ -1,5 +1,7 @@
 //! Python imports and declarations with bounded AST traversal.
 
+use std::collections::HashSet;
+
 use tree_sitter::{Node, Parser};
 
 use crate::{
@@ -12,13 +14,108 @@ pub(crate) fn extract(
     bytes: &[u8],
     output: &mut Extraction,
 ) -> Result<(), ExtractError> {
+    let dynamic_import_names = dynamic_import_names(root, bytes)?;
     walk_nodes(root, |node| match node.kind() {
         "import_statement" => imports(node, bytes, output),
         "import_from_statement" => from_import(node, bytes, output),
         "function_definition" | "class_definition" => symbol(node, bytes, output),
-        "call" => dynamic_import(node, bytes, output),
+        "call" => dynamic_import(node, bytes, &dynamic_import_names, output),
         _ => Ok(()),
     })
+}
+
+/// Callables that import a module named at run time: `(module, member)`.
+const DYNAMIC_IMPORTERS: [(&str, &str); 2] =
+    [("importlib", "import_module"), ("builtins", "__import__")];
+
+/// Every spelling under which this file can call a dynamic importer: the
+/// builtin and qualified names, plus the bindings its `import` and
+/// `from … import` statements create, aliases included.
+fn dynamic_import_names(root: Node<'_>, bytes: &[u8]) -> Result<HashSet<String>, ExtractError> {
+    let mut names = HashSet::new();
+    for name in [
+        "__import__",
+        "builtins.__import__",
+        "import_module",
+        "importlib.import_module",
+    ] {
+        insert_dynamic_name(&mut names, name, "")?;
+    }
+    walk_nodes(root, |statement| {
+        match statement.kind() {
+            "import_from_statement" => {
+                let Some(module) = statement.child_by_field_name("module_name") else {
+                    return Ok(());
+                };
+                let module = node_text(module, bytes)?;
+                let mut cursor = statement.walk();
+                for imported in statement.children_by_field_name("name", &mut cursor) {
+                    let imported_name = imported.child_by_field_name("name").unwrap_or(imported);
+                    let member = node_text(imported_name, bytes)?;
+                    if DYNAMIC_IMPORTERS.contains(&(module, member)) {
+                        let binding = imported
+                            .child_by_field_name("alias")
+                            .unwrap_or(imported_name);
+                        insert_dynamic_name(&mut names, node_text(binding, bytes)?, "")?;
+                    }
+                }
+            }
+            "import_statement" => {
+                let mut cursor = statement.walk();
+                for imported in statement.children_by_field_name("name", &mut cursor) {
+                    let imported_name = imported.child_by_field_name("name").unwrap_or(imported);
+                    let module = node_text(imported_name, bytes)?;
+                    let binding = imported
+                        .child_by_field_name("alias")
+                        .map_or(Ok(module), |alias| node_text(alias, bytes))?;
+                    for (importer_module, member) in DYNAMIC_IMPORTERS {
+                        if module == importer_module {
+                            insert_dynamic_name(&mut names, binding, member)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(names)
+}
+
+/// Insert `binding`, or `binding.member` when `member` is not empty.
+fn insert_dynamic_name(
+    names: &mut HashSet<String>,
+    binding: &str,
+    member: &str,
+) -> Result<(), ExtractError> {
+    if names.len() >= crate::MAX_NODES {
+        return Err(resource("too many Python dynamic import aliases"));
+    }
+    let length = if member.is_empty() {
+        binding.len()
+    } else {
+        binding
+            .len()
+            .checked_add(1)
+            .and_then(|length| length.checked_add(member.len()))
+            .ok_or_else(|| resource("Python import alias length overflow"))?
+    };
+    if length > crate::MAX_ITEM_TEXT_BYTES {
+        return Err(resource("Python import alias exceeds 16 KiB"));
+    }
+    let mut name = String::new();
+    name.try_reserve_exact(length)
+        .map_err(|error| resource(error.to_string()))?;
+    name.push_str(binding);
+    if !member.is_empty() {
+        name.push('.');
+        name.push_str(member);
+    }
+    names
+        .try_reserve(1)
+        .map_err(|error| resource(error.to_string()))?;
+    names.insert(name);
+    Ok(())
 }
 
 pub(crate) fn module_scope_exports(
@@ -95,14 +192,12 @@ pub(crate) fn module_scope_exports(
 fn has_dynamic_module_behavior(root: Node<'_>, bytes: &[u8]) -> bool {
     let mut cursor = root.walk();
     for statement in root.named_children(&mut cursor) {
-        let declaration = if statement.kind() == "decorated_definition" {
-            statement.named_child(0).unwrap_or(statement)
-        } else {
-            statement
-        };
+        // A decorator can rebind or register the name it decorates, so a
+        // decorated definition is not a static export either.
         if matches!(
-            declaration.kind(),
-            "if_statement"
+            statement.kind(),
+            "decorated_definition"
+                | "if_statement"
                 | "for_statement"
                 | "while_statement"
                 | "try_statement"
@@ -112,8 +207,8 @@ fn has_dynamic_module_behavior(root: Node<'_>, bytes: &[u8]) -> bool {
         ) {
             return true;
         }
-        if declaration.kind() == "import_from_statement"
-            && declaration
+        if statement.kind() == "import_from_statement"
+            && statement
                 .child_by_field_name("module_name")
                 .is_some_and(|module| {
                     node_text(module, bytes)
@@ -474,13 +569,11 @@ fn symbol(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<(), E
 fn dynamic_import(
     node: Node<'_>,
     bytes: &[u8],
+    dynamic_import_names: &HashSet<String>,
     output: &mut Extraction,
 ) -> Result<(), ExtractError> {
     if let Some(function) = node.child_by_field_name("function")
-        && matches!(
-            node_text(function, bytes)?,
-            "__import__" | "builtins.__import__" | "import_module" | "importlib.import_module"
-        )
+        && dynamic_import_names.contains(node_text(function, bytes)?)
     {
         add_diagnostic(
             output,
@@ -561,6 +654,24 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_import_aliases_are_recognized_from_imports() {
+        for source in [
+            b"from importlib import import_module as load\nload('pkg')\n".as_slice(),
+            b"import importlib as il\nil.import_module('pkg')\n".as_slice(),
+            b"from builtins import __import__ as load\nload('pkg')\n".as_slice(),
+            b"import builtins as b\nb.__import__('pkg')\n".as_slice(),
+            b"import importlib\nimportlib.import_module('pkg')\n".as_slice(),
+        ] {
+            let extraction = extract_deps("pkg/api.py", source).expect("extract");
+            assert!(extraction.diagnostics.iter().any(|diagnostic| {
+                diagnostic.message == "dynamic Python import cannot be resolved statically"
+            }));
+        }
+        let extraction = extract_deps("pkg/api.py", b"load('pkg')\n").expect("extract");
+        assert!(extraction.diagnostics.is_empty());
+    }
+
+    #[test]
     fn relative_namespace_members_have_no_extra_separator() {
         let extraction = extract_deps(
             "pkg/api.py",
@@ -615,6 +726,7 @@ mod tests {
             b"globals()['Foo'] = object()\n",
             b"__path__ = []\n",
             b"if enabled:\n    class Foo: pass\n",
+            b"@decorate\ndef exported(): pass\n",
             b"from .other import *\n",
             b"class {\n",
         ] {
