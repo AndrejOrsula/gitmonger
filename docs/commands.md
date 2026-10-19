@@ -252,8 +252,9 @@ verification requires a clean working copy, a passing audit, and an explicit
 command or preset; it reads cache notes but never writes them. Bare
 `verify --gate` is a usage error. Base and target baselines run first; a failure
 exits 5 without blaming a split unit. `cargo-check` covers Cargo's
-default targets and members; use `cargo check --workspace --all-targets --locked` when that coverage is needed. Cache keys omit external tools and
-environment, so use `--no-gate-cache` when those inputs change.
+default targets and members; use `cargo check --workspace --all-targets --locked` when that coverage is needed. Cache notes are host-scoped (see
+[Safety](#3--safety)), but other external tools and most environment are
+outside the cache key, so use `--no-gate-cache` when those inputs change.
 
 `--require-good-signature` on `apply --apply` requires signing to be enabled and
 accepts only signature status `G`; the flag does not enable signing. On verify,
@@ -371,6 +372,37 @@ process group killed, and its stage fails with the stage's usual failure code
 and exit status plus a `gate.timeout` warning. Without it a gate may run
 indefinitely.
 
+Gate notes are host-scoped. Each note records the `release:` and `host:`
+lines of `rustc -vV` and a SHA-256 digest of the sorted names and values of
+`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`,
+`RUSTC_WORKSPACE_WRAPPER` and every `CARGO_BUILD_*` variable in gitmonger's
+environment. A note is honoured only under the same fingerprint; notes from
+another fingerprint and version-two notes are cache misses, so those gates
+rerun. The compiler is `RUSTC`, else `CARGO_BUILD_RUSTC`, else `rustc`; it runs
+once per gated session from the repository root, with a 10-second limit and
+4 KiB output captures. A compiler that is not installed records `absent` for
+both lines, so hosts without Rust keep the cache for other gates. If the
+compiler fails, times out or does not print each line once, the session reads
+and writes no notes and reports a `gate.cache_read` warning; the gates still
+run.
+
+**Host environment.** Gate subprocesses inherit gitmonger's environment and
+the host's tool configuration. Flags from a global `~/.cargo/config.toml`, such
+as `-Ctarget-cpu=native` or a `mold` linker, `RUSTC_WRAPPER` (for example
+`sccache`), `LD_PRELOAD` and locale variables such as `LANG` and `LC_ALL` all
+reach gate subprocesses and can change their results. Cargo configuration
+files, `LD_PRELOAD` and locale are not part of the fingerprint. When the host
+differs from CI, launch gitmonger without `LD_PRELOAD` and bypass the cache:
+
+```console
+env -u LD_PRELOAD gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
+```
+
+On shared hosts, bound gate parallelism by setting `CARGO_BUILD_JOBS` and
+`RUST_TEST_THREADS` when launching gitmonger, for example
+`CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`; gates inherit both. `CARGO_BUILD_JOBS`
+is part of the fingerprint, so notes recorded with another value are misses.
+
 On Unix, `SIGINT`, `SIGTERM` and `SIGHUP` are managed. A signal during the last gate still
 fails the session, so the series is not published. A second signal, or a first one outside
 those phases, exits at once like the default action and can leave the
@@ -407,8 +439,10 @@ worktree or host; the preview prints its path.
   `verify` reads the newest record when present.
 - **Gate cache:** notes live at `refs/notes/gitmonger/gate`. Inspect a tree's
   note with `git notes --ref gitmonger/gate show <tree>`. Use
-  `--no-gate-cache` to bypass reads and writes; tools, environment, metadata
-  and refs are outside the cache key.
+  `--no-gate-cache` to bypass reads and writes. Version-three notes are keyed
+  by tree, gate argv and the host fingerprint described in
+  [Safety](#3--safety); version-two notes are misses. Other tools and
+  environment, metadata and refs are outside the cache key.
 - **Recovery:** `gitmonger backups` lists backup and run refs. Preserve them
   after write or restoration failures.
 - **Operation lock:** `gitmonger-gate.lock` in the common Git directory exists

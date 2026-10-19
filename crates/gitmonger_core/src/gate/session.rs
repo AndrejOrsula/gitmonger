@@ -80,6 +80,10 @@ impl GateReport {
 /// The caller owns the session lock. This function always attempts to restore
 /// the checkout after capturing it, including process, probe, and backend
 /// failures. Cache notes are written only after that restoration succeeds.
+/// With the cache enabled, the host is fingerprinted once before the first
+/// gate; notes are read and written only under that fingerprint, and a failed
+/// fingerprint disables the cache for the session with a `gate.cache_read`
+/// warning.
 #[must_use]
 pub fn execute<B: VcsBackend>(
     backend: &mut B,
@@ -120,6 +124,12 @@ pub fn execute<B: VcsBackend>(
         return report;
     }
 
+    let host = if options.cache == CacheMode::Use {
+        session_host(&work_dir, &mut report)
+    } else {
+        None
+    };
+
     let (target_dir, target_dir_error) = if super::rust::can_isolate_target_dir(&options.argv) {
         match IsolatedTargetDir::create() {
             Ok(target_dir) => (Some(target_dir), None),
@@ -147,6 +157,7 @@ pub fn execute<B: VcsBackend>(
         report,
         options,
         argv_hash,
+        host,
         work_dir,
         original: original.clone(),
         pending_cache: Vec::new(),
@@ -155,7 +166,7 @@ pub fn execute<B: VcsBackend>(
         expected_state: original.clone(),
         unsafe_restore: false,
     };
-    let cache_enabled = options.cache == CacheMode::Use && cache_actor.is_some();
+    let cache_enabled = coordinator.host.is_some() && cache_actor.is_some();
     if cache_enabled
         && coordinator
             .pending_cache
@@ -181,6 +192,9 @@ struct Coordinator<'a, B> {
     report: GateReport,
     options: &'a GateOptions,
     argv_hash: String,
+    /// Host fingerprint for this session; `None` disables cache reads and
+    /// writes.
+    host: Option<cache::HostFingerprint>,
     work_dir: PathBuf,
     original: CheckoutState,
     pending_cache: Vec<(String, cache::CacheEntry)>,
@@ -332,8 +346,15 @@ impl<B: VcsBackend> Coordinator<'_, B> {
 
     fn obtain_run(&mut self, commit: &GateCommit) -> GateRun {
         if self.options.cache == CacheMode::Use
-            && let Some(entry) = read_cache(self.backend, commit, &self.argv_hash, &mut self.report)
-                .filter(|entry| cache_covers_paths(&entry.evidence, &commit.paths))
+            && let Some(host) = self.host.as_ref()
+            && let Some(entry) = read_cache(
+                self.backend,
+                commit,
+                &self.argv_hash,
+                host,
+                &mut self.report,
+            )
+            .filter(|entry| cache_covers_paths(&entry.evidence, &commit.paths))
         {
             return cached_run(commit, entry, &mut self.report);
         }
@@ -365,6 +386,9 @@ impl<B: VcsBackend> Coordinator<'_, B> {
         {
             return;
         }
+        let Some(host) = self.host.clone() else {
+            return;
+        };
         let Some(result) = run.result.clone() else {
             return;
         };
@@ -372,7 +396,13 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             push_cache_write_warning(&mut self.report, "cache clock is before the Unix epoch");
             return;
         };
-        let entry = cache::new(self.argv_hash.clone(), date, result, run.evidence.clone());
+        let entry = cache::new(
+            self.argv_hash.clone(),
+            host,
+            date,
+            result,
+            run.evidence.clone(),
+        );
         if self.pending_cache.try_reserve(1).is_err() {
             push_resource_finding(&mut self.report, "could not reserve gate cache entry");
             *stopped = true;
@@ -642,10 +672,34 @@ fn check_branch<B: VcsBackend>(backend: &B, original: &CheckoutState) -> Result<
     Ok(())
 }
 
+/// Fingerprint the host for this session's cache, or report why the cache is
+/// disabled. The gates run either way.
+fn session_host(work_dir: &Path, report: &mut GateReport) -> Option<cache::HostFingerprint> {
+    match cache::host_fingerprint(work_dir) {
+        Ok(host) => Some(host),
+        Err(error) => {
+            push_finding(
+                report,
+                Finding {
+                    code: "gate.cache_read".into(),
+                    severity: Severity::Warn,
+                    path: None,
+                    unit: None,
+                    message: format!(
+                        "gate cache disabled for this session: no host fingerprint: {error}"
+                    ),
+                },
+            );
+            None
+        }
+    }
+}
+
 fn read_cache<B: VcsBackend>(
     backend: &B,
     commit: &GateCommit,
     hash: &str,
+    host: &cache::HostFingerprint,
     report: &mut GateReport,
 ) -> Option<cache::CacheEntry> {
     let note = match backend.gate_note(&commit.tree) {
@@ -664,7 +718,7 @@ fn read_cache<B: VcsBackend>(
             return None;
         }
     }?;
-    cache::decode(&note, hash)
+    cache::decode(&note, hash, host)
 }
 
 fn cached_run(commit: &GateCommit, entry: cache::CacheEntry, report: &mut GateReport) -> GateRun {

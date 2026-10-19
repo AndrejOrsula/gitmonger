@@ -1589,8 +1589,14 @@ mod tests {
             ),
         )
         .expect("old gate identity");
+        let host = cache::HostFingerprint {
+            rustc_release: "1.92.0".to_owned(),
+            rustc_host: "x86_64-unknown-linux-gnu".to_owned(),
+            build_env_sha256: "0".repeat(64),
+        };
         let old_entry = cache::new(
             old_hash,
+            host.clone(),
             0,
             ProcessResult {
                 status: ProcessStatus {
@@ -1607,7 +1613,7 @@ mod tests {
         );
         let old_note = cache::encode(&old_entry).expect("old cache note");
         let current_hash = crate::gate::argv_hash(&argv).expect("current gate identity");
-        assert!(cache::decode(&old_note, &current_hash).is_none());
+        assert!(cache::decode(&old_note, &current_hash, &host).is_none());
     }
 
     #[test]

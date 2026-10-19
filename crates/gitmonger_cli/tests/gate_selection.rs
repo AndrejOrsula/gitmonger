@@ -163,4 +163,104 @@ mod tests {
         assert!(text.contains("stderr:"), "{text}");
         assert!(text.contains("gate restored=true"), "{text}");
     }
+
+    /// Count the cached runs of a successful gated apply and return the codes
+    /// of its gate findings.
+    #[cfg(unix)]
+    fn cached_runs(report: &Value) -> (usize, usize, Vec<String>) {
+        let gate = &report["gate"];
+        let runs = gate["runs"].as_array().map_or(&[][..], Vec::as_slice);
+        let cached = runs
+            .iter()
+            .filter(|run| run["cached"].as_bool() == Some(true))
+            .count();
+        let codes = gate["findings"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .filter_map(|finding| finding["code"].as_str().map(str::to_owned))
+            .collect();
+        (runs.len(), cached, codes)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_notes_are_honoured_only_under_the_recording_host_fingerprint() {
+        let fixture = blob_fixture().expect("fixture");
+        let repository = fixture.fixture().repository();
+        let plan = plan_file(&fixture);
+        let plan_path = plan.path().to_str().expect("UTF-8 plan path");
+        let tools = tempfile::tempdir().expect("fake compiler directory");
+        let calls = tools.path().join("calls");
+        let rustc = tools.path().join("rustc");
+        gitmonger_fixtures::write_executable(
+            &rustc,
+            b"#!/bin/sh\n\
+              printf x >> \"$GITMONGER_TEST_RUSTC_CALLS\"\n\
+              printf 'host: %s\\nrelease: 0.0.0-test\\n' \"$GITMONGER_TEST_RUSTC_HOST\"\n",
+        )
+        .expect("fake rustc");
+        let missing = tools.path().join("missing-rustc");
+        let broken = tools.path().join("not-executable");
+        std::fs::write(&broken, "").expect("non-executable compiler");
+        let probes = || std::fs::read(&calls).map_or(0, |bytes| bytes.len());
+
+        let gated = |compiler: &Path, host: &str, jobs: &str| {
+            let output = Command::new(env!("CARGO_BIN_EXE_gitmonger"))
+                .current_dir(repository.path())
+                .args(["apply", plan_path, "--apply", "--gate", "true"])
+                .args(["--format", "json"])
+                .env("RUSTC", compiler)
+                .env("GITMONGER_TEST_RUSTC_CALLS", &calls)
+                .env("GITMONGER_TEST_RUSTC_HOST", host)
+                .env("CARGO_BUILD_JOBS", jobs)
+                .output()
+                .expect("apply subprocess");
+            assert_eq!(output.status.code(), Some(0), "{output:?}");
+            let report = json_report(&output);
+            let undo = cli(repository.path(), &["undo", "--apply"]).expect("undo subprocess");
+            assert_eq!(undo.status.code(), Some(0), "{undo:?}");
+            cached_runs(&report)
+        };
+
+        let (runs, cached, _) = gated(&rustc, "host-a", "1");
+        assert_eq!((runs, cached), (70, 0), "first session records notes");
+        assert_eq!(probes(), 1, "one compiler probe per gate session");
+        let (runs, cached, _) = gated(&rustc, "host-a", "1");
+        assert_eq!((runs, cached), (70, 70), "same fingerprint hits");
+        assert_eq!(probes(), 2);
+
+        let (_, cached, _) = gated(&rustc, "host-b", "1");
+        assert_eq!(cached, 0, "another rustc host misses");
+        let (_, cached, _) = gated(&rustc, "host-b", "2");
+        assert_eq!(cached, 0, "another CARGO_BUILD_JOBS misses");
+        assert_eq!(probes(), 4);
+
+        let (runs, cached, codes) = gated(&broken, "host-b", "2");
+        assert_eq!((runs, cached), (70, 0), "no fingerprint reads no notes");
+        assert!(
+            codes.iter().any(|code| code == "gate.cache_read"),
+            "{codes:?}"
+        );
+        let (runs, cached, _) = gated(&rustc, "host-b", "2");
+        assert_eq!((runs, cached), (70, 70), "no fingerprint wrote no notes");
+        assert_eq!(probes(), 5);
+
+        let (runs, cached, codes) = gated(&missing, "host-b", "2");
+        assert_eq!(
+            (runs, cached),
+            (70, 0),
+            "an absent compiler is its own fingerprint"
+        );
+        assert!(
+            !codes.iter().any(|code| code == "gate.cache_read"),
+            "{codes:?}"
+        );
+        let (_, cached, _) = gated(&missing, "host-b", "2");
+        assert_eq!(
+            cached, 70,
+            "notes without a compiler hit while it stays absent"
+        );
+        assert_eq!(probes(), 5, "a missing compiler never runs");
+    }
 }

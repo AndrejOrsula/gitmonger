@@ -279,8 +279,10 @@ counter.write_text(str(value + 1))
             .repository()
             .tree_oid(fixture.fixture().base_oid())
             .expect("base tree");
+        let host = cache::host_fingerprint(repository.path()).expect("host fingerprint");
         let entry = cache::new(
             hash,
+            host,
             1_700_000_000,
             ProcessResult {
                 status: ProcessStatus {
@@ -319,5 +321,61 @@ counter.write_text(str(value + 1))
             repository.head_oid().expect("restored source"),
             fixture.fixture().target_oid()
         );
+    }
+
+    #[test]
+    fn other_host_and_version_two_failures_are_rerun_not_honoured() {
+        let fixture = blob_fixture().expect("68-unit fixture");
+        let repository = fixture.fixture().repository();
+        let counter_dir = counter_dir();
+        let counter_path = counter_dir.path().join("invocations");
+        let plan = plan(&fixture);
+        let options = counter_gate(&counter_path, "same", CacheMode::Use);
+        let argv = &options.gate.as_ref().expect("gate options").argv;
+        let hash = argv_hash(argv).expect("gate argv hash");
+        let host = cache::host_fingerprint(repository.path()).expect("host fingerprint");
+        let failed = ProcessResult {
+            status: ProcessStatus {
+                code: Some(7),
+                success: false,
+                signal: None,
+            },
+            stdout: Vec::new(),
+            stderr: b"failed elsewhere\n".to_vec(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        };
+        let other_host = cache::HostFingerprint {
+            rustc_host: format!("other-{}", host.rustc_host),
+            ..host.clone()
+        };
+        let foreign = cache::new(
+            hash.clone(),
+            other_host,
+            1_700_000_000,
+            failed.clone(),
+            Vec::new(),
+        );
+        let base_tree = repository
+            .tree_oid(fixture.fixture().base_oid())
+            .expect("base tree");
+        let note = cache::encode(&foreign).expect("other-host cache note");
+        write_gate_note(repository.path(), &base_tree, &note);
+
+        // Version two is version three without the host fingerprint.
+        let current = cache::new(hash, host, 1_700_000_000, failed, Vec::new());
+        let mut version_two = serde_json::to_value(&current).expect("cache note value");
+        let object = version_two.as_object_mut().expect("cache note object");
+        object.insert("version".to_owned(), serde_json::json!(2));
+        object.remove("host").expect("host fingerprint field");
+        let target_tree = fixture.fixture().target_tree_oid().expect("target tree");
+        let note = serde_json::to_vec(&version_two).expect("version-two note");
+        write_gate_note(repository.path(), &target_tree, &note);
+
+        let report = apply(repository.path(), &plan, &options).expect("gated apply reruns");
+        let gate = assert_successful_gate(&report);
+        assert_eq!(counter(&counter_path), 70, "both baselines rerun");
+        assert!(!baseline_run(gate, &GateStage::Base).cached);
+        assert!(!baseline_run(gate, &GateStage::Target).cached);
     }
 }
