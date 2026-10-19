@@ -4,6 +4,45 @@
 //! syntax, then Serde converts the generic value into the strongly typed plan.
 //! A syntactically valid value with a missing, wrongly typed, or unknown field
 //! is therefore reported as a schema error.
+//!
+//! # Examples
+//!
+//! A hunk reference takes one of two shapes: a one-based index with the
+//! fingerprint that `gitmonger hunks` reports, or a new-side line range that
+//! checking later resolves to an index. Both shapes survive a round trip
+//! through either canonical format:
+//!
+//! ```
+//! use gitmonger_core::model::{self, PlanFormat};
+//!
+//! let source = r#"
+//! [meta]
+//! target = "HEAD"
+//!
+//! [[unit]]
+//! message = "fix(parser): reject empty input"
+//! hunks = [
+//!     { path = "src/parser.rs", index = 1, fingerprint = "0f3a9c12" },
+//!     { path = "src/parser.rs", lines = "40-52" },
+//! ]
+//! "#;
+//! let plan = model::parse(source, PlanFormat::Toml)?;
+//! let [indexed, ranged] = plan.units[0].hunks.as_slice() else {
+//!     return Err("expected two hunk references".into());
+//! };
+//! assert_eq!((indexed.index, indexed.fingerprint.as_str()), (1, "0f3a9c12"));
+//! assert_eq!(indexed.lines, None);
+//! // Until checking resolves it, a line range carries index zero and no
+//! // fingerprint.
+//! assert_eq!((ranged.index, ranged.fingerprint.as_str()), (0, ""));
+//! assert_eq!(ranged.lines.as_deref(), Some("40-52"));
+//!
+//! let json = model::to_json(&plan)?;
+//! assert!(json.contains(r#""fingerprint": "0f3a9c12""#));
+//! assert_eq!(model::parse(&json, PlanFormat::Json)?, plan);
+//! assert_eq!(model::parse(&model::to_toml(&plan)?, PlanFormat::Toml)?, plan);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::fmt;
 use std::path::Path;
@@ -412,6 +451,25 @@ struct LinesHunkSchema {
 /// Returns [`ParseError::Syntax`] for malformed TOML or JSON and
 /// [`ParseError::Schema`] for a parseable value that does not match the plan
 /// schema.
+///
+/// # Examples
+///
+/// ```
+/// use gitmonger_core::model::{self, PlanFormat};
+///
+/// // Truncated JSON never reaches the schema.
+/// let syntax = model::parse(r#"{"meta":"#, PlanFormat::Json).expect_err("truncated JSON");
+/// assert!(syntax.is_syntax());
+///
+/// // The units key is singular `unit`, matching TOML's `[[unit]]` tables, so
+/// // a plural key is an unknown field in well-formed JSON.
+/// let schema = model::parse(
+///     r#"{"meta": {"target": "HEAD"}, "units": []}"#,
+///     PlanFormat::Json,
+/// )
+/// .expect_err("unknown field");
+/// assert!(schema.is_schema());
+/// ```
 pub fn parse(text: &str, format: PlanFormat) -> Result<Plan, ParseError> {
     match format {
         PlanFormat::Toml => {
@@ -476,6 +534,43 @@ pub fn to_toml(plan: &Plan) -> Result<String, ParseError> {
 ///
 /// Returns [`ParseError::Schema`] for an invalid typed plan or
 /// [`ParseError::Serialization`] if JSON cannot serialize a valid plan.
+///
+/// # Examples
+///
+/// A plan built in code is validated before it is rendered:
+///
+/// ```
+/// use gitmonger_core::model::{self, Hunk, Meta, ParseError, Plan, Policy, Timestamps, Unit};
+///
+/// let mut plan = Plan {
+///     meta: Meta {
+///         target: "HEAD".into(),
+///         base: "auto".into(),
+///         timestamps: Timestamps::Preserve,
+///         schedule: None,
+///     },
+///     policy: Policy::default(),
+///     units: vec![Unit {
+///         message: "docs: describe the plan model".into(),
+///         body: None,
+///         paths: vec!["README.md".into()],
+///         hunks: Vec::new(),
+///     }],
+/// };
+/// let json = model::to_json(&plan)?;
+/// assert!(json.contains(r#""unit": ["#));
+///
+/// // An indexed hunk needs a one-based index and an eight-character
+/// // fingerprint, so this reference is rejected before serialization.
+/// plan.units[0].hunks.push(Hunk {
+///     path: "README.md".into(),
+///     index: 0,
+///     fingerprint: String::new(),
+///     lines: None,
+/// });
+/// assert!(model::to_json(&plan).is_err_and(|error| error.is_schema()));
+/// # Ok::<(), ParseError>(())
+/// ```
 pub fn to_json(plan: &Plan) -> Result<String, ParseError> {
     validate_plan(plan).map_err(|message| ParseError::Schema {
         format: PlanFormat::Json,

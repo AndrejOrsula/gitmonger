@@ -211,7 +211,10 @@ mod tests {
         let manual = cli(directory.path(), &["man"]).expect("manual subprocess");
         assert_eq!(manual.status.code(), Some(0), "{manual:?}");
         let manual_text = String::from_utf8(manual.stdout).expect("manual UTF-8");
-        assert!(manual_text.contains(".TH gitmonger 1 2026-09-20"));
+        assert!(manual_text.contains(&format!(
+            ".TH gitmonger 1 {}",
+            gitmonger_cli::generated::RELEASE_DATE
+        )));
         assert!(manual_text.contains("gitmonger"));
     }
 

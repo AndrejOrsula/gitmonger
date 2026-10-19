@@ -10,7 +10,24 @@ use clap_mangen::Man;
 
 use crate::cli::Cli;
 
-const MANUAL_DATE: &str = "2026-09-20";
+/// Package version whose release [`RELEASE_DATE`] records.
+///
+/// The root manual's `.TH` header pairs [`RELEASE_DATE`] with the package
+/// version, as in `.TH gitmonger 1 <date> "gitmonger <version>"`. The release
+/// process updates both constants together with `workspace.package.version`
+/// in the root `Cargo.toml`. A unit test fails while this value differs from
+/// the package version, so a version bump cannot leave a stale manual date
+/// behind silently.
+pub const RELEASE_VERSION: &str = "0.1.0";
+
+/// Release date, as `YYYY-MM-DD`, in the `.TH` header of every generated
+/// manual page.
+///
+/// The date is source data rather than the build clock or environment, so one
+/// source tree always renders byte-identical manual pages. Update it only
+/// with [`RELEASE_VERSION`], as part of a release.
+pub const RELEASE_DATE: &str = "2026-09-20";
+
 const BIN_NAME: &str = "gitmonger";
 
 /// Errors produced while rendering generated CLI text.
@@ -80,7 +97,7 @@ pub fn manuals() -> Result<BTreeMap<String, String>, GeneratedError> {
 }
 
 fn render_manual(command: clap::Command) -> Result<String, GeneratedError> {
-    let manual = Man::new(command).date(MANUAL_DATE);
+    let manual = Man::new(command).date(RELEASE_DATE);
     let mut output = Vec::new();
     manual.render(&mut output).map_err(GeneratedError::Manual)?;
     String::from_utf8(output).map_err(GeneratedError::from)
@@ -110,7 +127,7 @@ mod tests {
 
     use tempfile::NamedTempFile;
 
-    use super::{GeneratedError, completions, manual, manuals};
+    use super::{GeneratedError, RELEASE_DATE, RELEASE_VERSION, completions, manual, manuals};
 
     #[test]
     fn completions_are_deterministic_and_describe_the_cli() {
@@ -180,10 +197,38 @@ mod tests {
         let Some(rendered) = rendered.ok() else {
             return;
         };
-        assert!(rendered.contains(".TH gitmonger 1 2026-09-20"));
+        assert!(rendered.contains(&format!(".TH gitmonger 1 {RELEASE_DATE}")));
         assert!(rendered.contains("gitmonger"));
         assert!(rendered.contains("plan"));
         assert!(rendered.contains("format"));
+    }
+
+    #[test]
+    fn release_date_belongs_to_the_package_version() {
+        assert_eq!(
+            RELEASE_VERSION,
+            env!("CARGO_PKG_VERSION"),
+            "update RELEASE_VERSION and RELEASE_DATE in generated.rs with the release"
+        );
+        let fields: Vec<&str> = RELEASE_DATE.split('-').collect();
+        assert_eq!(
+            fields.iter().map(|field| field.len()).collect::<Vec<_>>(),
+            [4, 2, 2],
+            "{RELEASE_DATE} is not YYYY-MM-DD"
+        );
+        assert!(
+            fields
+                .iter()
+                .all(|field| field.bytes().all(|byte| byte.is_ascii_digit())),
+            "{RELEASE_DATE} is not YYYY-MM-DD"
+        );
+        let month: u8 = fields[1].parse().expect("two-digit month");
+        let day: u8 = fields[2].parse().expect("two-digit day");
+        assert!(
+            (1..=12).contains(&month),
+            "{RELEASE_DATE} has no such month"
+        );
+        assert!((1..=31).contains(&day), "{RELEASE_DATE} has no such day");
     }
 
     #[test]
