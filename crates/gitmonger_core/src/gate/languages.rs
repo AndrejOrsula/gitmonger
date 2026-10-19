@@ -515,9 +515,16 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use gitmonger_fixtures::skip_without_host_tool;
     use tempfile::tempdir;
 
     use super::{probe_python, probe_typescript};
+
+    /// Skip a Python probe test on a host without an interpreter the probe
+    /// falls back to.
+    fn python_missing(test: &str) -> bool {
+        skip_without_host_tool(test, &["python3", "python"])
+    }
 
     fn write(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
@@ -528,6 +535,9 @@ mod tests {
 
     #[test]
     fn python_package_relative_imports_are_reachable() {
+        if python_missing("python_package_relative_imports_are_reachable") {
+            return;
+        }
         let repository = tempdir().expect("temporary repository");
         write(
             &repository.path().join("package/__init__.py"),
@@ -555,6 +565,9 @@ mod tests {
 
     #[test]
     fn python_import_failure_is_reported_for_the_requested_path() {
+        if python_missing("python_import_failure_is_reported_for_the_requested_path") {
+            return;
+        }
         let repository = tempdir().expect("temporary repository");
         write(
             &repository.path().join("package/module.py"),
@@ -574,6 +587,9 @@ mod tests {
 
     #[test]
     fn python_syntax_failure_is_reported_for_the_requested_path() {
+        if python_missing("python_syntax_failure_is_reported_for_the_requested_path") {
+            return;
+        }
         let repository = tempdir().expect("temporary repository");
         write(&repository.path().join("syntax.py"), "def broken(:\n");
 
@@ -613,6 +629,12 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::process::Command;
 
+        if skip_without_host_tool(
+            "direct_typescript_list_files_are_normalized_to_repository_paths",
+            &["python3"],
+        ) {
+            return;
+        }
         let repository = tempdir().expect("temporary repository");
         write(&repository.path().join("src/main.ts"), "export {}\n");
         let compiler = repository.path().join("tsc");

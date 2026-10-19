@@ -173,6 +173,12 @@ mod tests {
         let Some(script) = script.ok() else {
             return;
         };
+        if gitmonger_fixtures::skip_without_host_tool(
+            "bash_completion_passes_shell_syntax_check",
+            &["bash"],
+        ) {
+            return;
+        }
 
         let check = (|| -> std::io::Result<bool> {
             let mut file = NamedTempFile::new()?;

@@ -100,6 +100,71 @@ pub fn write_executable(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Return whether `program` names an executable file that a `PATH` search
+/// finds.
+///
+/// A `program` with more than one path component is checked as given. Hosts
+/// other than Unix also try each `PATHEXT` extension.
+#[must_use]
+pub fn host_tool_available(program: &str) -> bool {
+    let program = Path::new(program);
+    if program.components().count() != 1 {
+        return is_executable_file(program);
+    }
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path)
+            .filter(|directory| !directory.as_os_str().is_empty())
+            .any(|directory| is_executable_file(&directory.join(program)))
+    })
+}
+
+/// Decide whether a test that needs a host tool must skip.
+///
+/// Returns `false` when any of `programs` is found by
+/// [`host_tool_available`]. Otherwise prints
+/// `skipping <test>: host tool not found on PATH: <programs>` to standard
+/// error and returns `true`, and the caller returns before asserting. The
+/// test then passes on a host without the tool and keeps every assertion on
+/// a host with it.
+#[must_use]
+pub fn skip_without_host_tool(test: &str, programs: &[&str]) -> bool {
+    if programs.iter().any(|program| host_tool_available(program)) {
+        return false;
+    }
+    eprintln!(
+        "skipping {test}: host tool not found on PATH: {}",
+        programs.join(" or ")
+    );
+    true
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    if fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return true;
+    }
+    let extensions = std::env::var_os("PATHEXT").map_or_else(
+        || String::from(".COM;.EXE;.BAT;.CMD"),
+        |value| value.to_string_lossy().into_owned(),
+    );
+    extensions
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .any(|extension| {
+            let mut candidate = path.as_os_str().to_owned();
+            candidate.push(extension);
+            fs::metadata(candidate).is_ok_and(|metadata| metadata.is_file())
+        })
+}
+
 /// A temporary Git repository with isolated configuration.
 ///
 /// The directory is removed when the value is dropped.  It is intentionally
@@ -1255,6 +1320,8 @@ mod tests {
         Ok(())
     }
 
+    // The fixture creates a symbolic link, which needs a Unix host.
+    #[cfg(unix)]
     #[test]
     fn edge_case_fixture_preserves_git_entry_kinds() -> Result<()> {
         let fixture = edge_case_fixture()?;
@@ -1398,6 +1465,30 @@ mod tests {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_tool_lookup_requires_an_executable_file() -> Result<()> {
+        const MISSING: &str = "gitmonger-fixture-missing-host-tool";
+        assert!(host_tool_available("sh"));
+        assert!(!host_tool_available(MISSING));
+        assert!(!skip_without_host_tool("lookup test", &[MISSING, "sh"]));
+        assert!(skip_without_host_tool("lookup test", &[MISSING]));
+        assert!(skip_without_host_tool("lookup test", &[]));
+
+        let directory = tempdir()?;
+        let plain = directory.path().join("plain");
+        fs::write(&plain, b"#!/bin/sh\n")?;
+        let executable = directory.path().join("tool");
+        write_executable(&executable, b"#!/bin/sh\n")?;
+        let missing = directory.path().join(MISSING);
+        for (path, expected) in [(&plain, false), (&executable, true), (&missing, false)] {
+            let path = path.to_str().ok_or(Error::InvalidPath(path.clone()))?;
+            assert_eq!(host_tool_available(path), expected, "{path}");
+        }
+        assert!(!host_tool_available(&directory.path().to_string_lossy()));
         Ok(())
     }
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub mod absorb;
+pub mod links;
 
 /// Errors from deterministic schema generation or drift verification.
 #[derive(Debug, thiserror::Error)]
@@ -114,7 +115,8 @@ fn workspace_schema() -> Result<PathBuf, Error> {
         .ok_or(Error::Layout)
 }
 
-/// Run development commands, including schema regeneration and drift checks.
+/// Run development commands, including schema regeneration, drift and link
+/// checks.
 #[must_use]
 pub fn run() -> ExitCode {
     run_with(std::env::args_os().skip(1))
@@ -128,6 +130,7 @@ pub fn run() -> ExitCode {
 pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     const SCHEMA_USAGE: &str = "Usage: cargo dev schema [--check]";
     const ABSORB_USAGE: &str = "Usage: cargo dev absorb-smoke [EXECUTABLE]";
+    const LINKS_USAGE: &str = "Usage: cargo dev links --check";
     let mut args = args.into_iter();
     let first = args.next();
     let second = args.next();
@@ -146,6 +149,13 @@ pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Some(command) if command == OsStr::new("links") => {
+            if second.as_deref() != Some(OsStr::new("--check")) || extra.is_some() {
+                eprintln!("{LINKS_USAGE}");
+                return ExitCode::FAILURE;
+            }
+            run_links()
         }
         Some(command) if command == OsStr::new("absorb-smoke") => {
             if extra.is_some() {
@@ -173,7 +183,37 @@ pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             }
         }
         None | Some(_) => {
-            eprintln!("{SCHEMA_USAGE}\n{ABSORB_USAGE}");
+            eprintln!("{SCHEMA_USAGE}\n{LINKS_USAGE}\n{ABSORB_USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Check local Markdown links, print each broken one as `file:line: target`
+/// and fail if any is broken or the check cannot complete.
+fn run_links() -> ExitCode {
+    match links::check_workspace() {
+        Ok(report) if report.broken.is_empty() => {
+            println!(
+                "links: {} local links in {} Markdown files resolve",
+                report.links, report.files
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(report) => {
+            for broken in &report.broken {
+                eprintln!("{broken}");
+            }
+            eprintln!(
+                "links: {} of {} local links in {} Markdown files are broken",
+                report.broken.len(),
+                report.links,
+                report.files
+            );
+            ExitCode::FAILURE
+        }
+        Err(error) => {
+            eprintln!("links: {error}");
             ExitCode::FAILURE
         }
     }
@@ -193,6 +233,19 @@ mod tests {
         assert_eq!(run_with([OsString::from("schemas")]), ExitCode::FAILURE);
         assert_eq!(
             run_with([OsString::from("schema"), OsString::from("--chek")]),
+            ExitCode::FAILURE
+        );
+        assert_eq!(run_with([OsString::from("links")]), ExitCode::FAILURE);
+        assert_eq!(
+            run_with([OsString::from("links"), OsString::from("--chek")]),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            run_with([
+                OsString::from("links"),
+                OsString::from("--check"),
+                OsString::from("extra"),
+            ]),
             ExitCode::FAILURE
         );
     }

@@ -262,7 +262,8 @@ accepts only signature status `G`; the flag does not enable signing. On verify,
 it audits existing signatures without a signer and requires status `G`.
 `--trailer split-from` opts into the provenance trailer. `--format json`
 selects the result envelope; `--explain <code>` explains a finding. Completion,
-and does not establish signed-history acceptance.
+manual and finding-explanation commands need no repository. last uses a disposable fixture and does not establish signed-history
+acceptance.
 
 ### Integration limits
 

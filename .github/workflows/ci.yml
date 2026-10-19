@@ -37,6 +37,8 @@ jobs:
         run: cargo +1.92.0 test --workspace --all-targets --locked
       - name: Generated schema
         run: cargo +1.92.0 dev schema --check
+      - name: Markdown links
+        run: cargo +1.92.0 dev links --check
       - name: Documentation tests
         run: cargo +1.92.0 test --workspace --doc
       - name: Documentation

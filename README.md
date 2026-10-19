@@ -9,7 +9,7 @@ final tree matches the original.
 
 ## Install
 
-Install Rust 1.92.0 or newer and Git. In a checkout of gitmonger, run:
+In a checkout of gitmonger, run:
 
 ```console
 cargo install --locked --path crates/gitmonger_cli

@@ -1,5 +1,8 @@
 [advisories]
 version = 2
+# Fail on unsound advisories for every crate in the graph, not only for
+# direct dependencies of workspace members (the cargo-deny default).
+unsound = "all"
 
 [bans]
 multiple-versions = "warn"
