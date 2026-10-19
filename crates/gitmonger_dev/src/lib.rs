@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub mod absorb;
+mod limits;
 pub mod links;
 
 /// Errors from deterministic schema generation or drift verification.

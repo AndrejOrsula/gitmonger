@@ -8,6 +8,7 @@
 //! fixed identity, fixed dates, and no hooks, so its object ids do not depend
 //! on the developer's global Git configuration.
 
+pub mod docs;
 pub mod ranges;
 
 use std::fs::{self, File, OpenOptions};

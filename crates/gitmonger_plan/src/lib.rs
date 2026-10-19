@@ -10,6 +10,7 @@ pub mod forge;
 pub use forge::{ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge};
 pub mod hc;
 pub mod jj;
+pub mod limits;
 mod process;
 pub mod todo;
 pub use hc::{HcError, HcPlan, import_hc};

@@ -10,11 +10,8 @@ use gitmonger_vcs::Snapshot;
 use gitmonger_vcs::write::Signature;
 
 use crate::check::final_trailer_block;
+use crate::limits::{MAX_RANGE_MESSAGE_BYTES, MAX_RANGE_TRAILER_BYTES, MAX_RANGE_TRAILERS};
 use crate::model::{Plan, Policy};
-
-const MAX_TRAILERS: usize = 1024;
-const MAX_TRAILER_BYTES: usize = 16 * 1024;
-const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
 /// A resolved author policy failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -122,7 +119,7 @@ pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, &
         }
         total = bytes
             .and_then(|value| total.checked_add(value))
-            .filter(|value| *value <= MAX_MESSAGE_BYTES)
+            .filter(|value| *value <= MAX_RANGE_MESSAGE_BYTES)
             .ok_or("range message expansion exceeds 64 MiB")?;
     }
 
@@ -179,12 +176,12 @@ pub(crate) fn inherited_trailers_for_plan(
             if value.is_empty() {
                 continue;
             }
-            if value.len() > MAX_TRAILER_BYTES - "Co-Authored-By: ".len() {
+            if value.len() > MAX_RANGE_TRAILER_BYTES - "Co-Authored-By: ".len() {
                 return Err("inherited range trailer exceeds 16 KiB");
             }
             let key = value.to_ascii_lowercase();
             if seen.insert(key) {
-                if trailers.len() >= MAX_TRAILERS {
+                if trailers.len() >= MAX_RANGE_TRAILERS {
                     return Err("range contains more than 1,024 distinct coauthor trailers");
                 }
                 trailers

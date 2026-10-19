@@ -13,6 +13,7 @@ pub mod order;
 pub use gitmonger_vcs::process;
 pub mod range;
 mod resource;
+pub use resource::limits;
 pub mod signature;
 pub mod structural;
 mod util;

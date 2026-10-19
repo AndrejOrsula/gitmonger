@@ -9,6 +9,7 @@ mod git_command;
 pub mod hash;
 pub mod hunks;
 pub mod inspect;
+pub mod limits;
 pub mod notes;
 pub mod operation_lock;
 pub mod process;

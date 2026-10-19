@@ -1,0 +1,132 @@
+//! Resource limits of the VCS backend, one definition per bounded surface.
+//!
+//! Every fixed bound the backend enforces on repository objects, Git
+//! subprocesses, gate notes, lock files and churn evidence is defined here
+//! once; modules import their limits from this module. [`crate::churn`]
+//! re-exports the churn evidence limits at their established paths, and core
+//! re-exports the public limits it enforces on the same surfaces.
+//! `docs/commands.md` quotes some of these numbers; the test below keeps both
+//! in step.
+
+use crate::inspect::TreeDiffBounds;
+
+/// Bytes of one commit object, signature included: commit headers read for
+/// metadata and every commit the backend creates.
+pub const MAX_COMMIT_OBJECT_BYTES: usize = 16 * 1024 * 1024;
+/// [`MAX_COMMIT_OBJECT_BYTES`] as a `u64`, compared with object header sizes.
+pub(crate) const MAX_COMMIT_BYTES: u64 = MAX_COMMIT_OBJECT_BYTES as u64;
+/// Annotated tags peeled while resolving one revision to a commit.
+pub(crate) const MAX_TAG_DEPTH: usize = 64;
+
+/// Bytes of one commit, tag or tree object read by read-only inspection.
+pub(crate) const MAX_INSPECT_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+/// First-parent commit subjects sampled for a snapshot's message style.
+pub(crate) const MAX_SAMPLED_SUBJECTS: usize = 100;
+/// Aggregate bytes of the sampled commit subjects.
+pub(crate) const MAX_SAMPLED_SUBJECT_BYTES: usize = 64 * 1024 * 1024;
+/// Commits in one range target.
+pub(crate) const MAX_RANGE_COMMITS: usize = 10_000;
+/// Message bytes of one range source commit.
+pub(crate) const MAX_RANGE_MESSAGE_BYTES: usize = 1024 * 1024;
+/// Aggregate message and author identity bytes retained for one range.
+pub(crate) const MAX_RANGE_MESSAGE_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Author name and email bytes of one range source commit.
+pub(crate) const MAX_RANGE_IDENTITY_BYTES: usize = 1024 * 1024;
+/// Commits in the single-parent suffix from a target below `HEAD` to `HEAD`.
+pub const MAX_DESCENDANT_COMMITS: usize = 4096;
+/// Aggregate object bytes of the descendant suffix inspected above a target.
+pub(crate) const MAX_DESCENDANT_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+/// Base-to-target tree comparison, also reused by replay's leaf collection:
+/// bytes of one tree, of all trees and similarity blobs, entries decoded and
+/// retained path text.
+pub(crate) const TREE_DIFF_BOUNDS: TreeDiffBounds = TreeDiffBounds {
+    object_bytes: MAX_INSPECT_OBJECT_BYTES,
+    total_bytes: 256 * 1024 * 1024,
+    visits: 1_000_000,
+    path_bytes: 64 * 1024 * 1024,
+};
+
+/// Standard output retained from one Git subprocess.
+pub(crate) const MAX_GIT_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+/// Standard error retained from one Git subprocess.
+pub(crate) const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
+/// Path records one checkout or restoration scan collects across its Git
+/// outputs, and dirty paths it retains.
+pub(crate) const MAX_GIT_PATH_RECORDS: usize = 100_000;
+
+/// Bytes of one serialized gate-cache note read from or written to the notes
+/// ref.
+pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes of the owner record read from one operation lock file.
+pub(crate) const MAX_LOCK_PAYLOAD_BYTES: u64 = 4096;
+
+/// Maximum number of historical first-parent commits inspected.
+pub const MAX_HISTORY_COMMITS: usize = 128;
+/// Maximum number of net endpoint changed paths retained in evidence.
+pub const MAX_CHANGED_PATHS: usize = 1_000;
+/// Maximum number of distinct historical co-change pairs retained.
+pub const MAX_COCHANGE_PAIRS: usize = 1_000_000;
+/// Maximum number of historical path-pair observations retained.
+pub const MAX_COCHANGE_OBSERVATIONS: usize = 1_000_000;
+/// Maximum bytes of historical commit-id text retained for co-change evidence.
+pub const MAX_COCHANGE_OID_TEXT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum bytes of source blobs read for base-side blame.
+pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum aggregate bytes of historical blobs preflight for base-side blame.
+pub const MAX_BLAME_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum bytes of one historical tree object examined for churn.
+pub const MAX_HISTORY_TREE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum aggregate bytes of distinct historical tree objects examined for churn.
+pub const MAX_HISTORY_TREE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum historical tree entries decoded while probing selected paths.
+pub const MAX_HISTORY_TREE_VISITS: usize = 1_000_000;
+/// Maximum bytes of retained repository-relative path text.
+pub const MAX_PATH_TEXT_BYTES: usize = 16 * 1024 * 1024;
+/// Base-side origin commits retained for one churn path.
+pub(crate) const MAX_ORIGINS_PER_PATH: usize = MAX_HISTORY_COMMITS;
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use gitmonger_fixtures::docs::{binary_size, grouped, prose};
+
+    use super::{
+        MAX_COMMIT_OBJECT_BYTES, MAX_GIT_PATH_RECORDS, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES,
+    };
+    use crate::process::DRAIN_GRACE;
+
+    #[test]
+    fn commands_doc_quotes_the_vcs_limits() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/commands.md");
+        let docs = prose(&path).expect("docs/commands.md is readable");
+        assert_eq!(
+            DRAIN_GRACE,
+            Duration::from_secs(2),
+            "docs/commands.md spells the orphaned-output grace as two seconds"
+        );
+        let records = grouped(MAX_GIT_PATH_RECORDS as u64);
+        for quoted in [
+            "processes that still hold its output get two seconds to finish".to_owned(),
+            format!(
+                "Each created commit object, signature included, is limited to {} bytes;",
+                grouped(MAX_COMMIT_OBJECT_BYTES as u64)
+            ),
+            format!(
+                "Their stdout is capped at {} and stderr at {}.",
+                binary_size(MAX_GIT_STDOUT_BYTES as u64),
+                binary_size(MAX_GIT_STDERR_BYTES as u64)
+            ),
+            format!(
+                "collects at most {records} path records in total across its Git outputs and \
+                 retains at most {records} dirty paths."
+            ),
+        ] {
+            assert!(
+                docs.contains(&quoted),
+                "docs/commands.md no longer states `{quoted}`"
+            );
+        }
+    }
+}

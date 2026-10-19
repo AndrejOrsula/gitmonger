@@ -4,11 +4,7 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-/// Maximum number of bytes accepted from an interactive-rebase todo file.
-pub const MAX_TODO_BYTES: usize = 8 * 1024 * 1024;
-
-/// Maximum number of bytes accepted from each hc JSON input file.
-pub const MAX_HC_INPUT_BYTES: usize = 8 * 1024 * 1024;
+pub use crate::limits::{MAX_HC_INPUT_BYTES, MAX_TODO_BYTES};
 
 /// The kind of hc JSON input being read.
 #[derive(Debug, Clone, Copy)]

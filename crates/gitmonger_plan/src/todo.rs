@@ -10,11 +10,10 @@ use gitmonger_core::{CheckReport, Plan, Unit};
 use gitmonger_vcs::{RangeInput, Snapshot, Storage, VcsBackend, Writer};
 use thiserror::Error;
 
-const MAX_TODO_BYTES: usize = 8 * 1024 * 1024;
-const MAX_TODO_LINES: usize = 10_000;
-const MAX_SOURCE_PATHS: usize = 1_000_000;
-const MAX_SOURCE_PATH_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PROJECTED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+use crate::limits::{
+    MAX_PROJECTED_MESSAGE_BYTES, MAX_TODO_BYTES, MAX_TODO_LINES, MAX_TODO_SOURCE_PATH_BYTES,
+    MAX_TODO_SOURCE_PATHS,
+};
 
 /// A plan and the authoritative report produced for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -373,22 +372,24 @@ fn source_change_paths(
             }
             source_path_count = source_path_count
                 .checked_add(1)
-                .filter(|count| *count <= MAX_SOURCE_PATHS)
+                .filter(|count| *count <= MAX_TODO_SOURCE_PATHS)
                 .ok_or_else(|| {
                     TodoError::new(
                         "todo.resources",
                         2,
-                        format!("source change evidence exceeds {MAX_SOURCE_PATHS} paths"),
+                        format!("source change evidence exceeds {MAX_TODO_SOURCE_PATHS} paths"),
                     )
                 })?;
             source_path_bytes = source_path_bytes
                 .checked_add(change.path.len())
-                .filter(|bytes| *bytes <= MAX_SOURCE_PATH_BYTES)
+                .filter(|bytes| *bytes <= MAX_TODO_SOURCE_PATH_BYTES)
                 .ok_or_else(|| {
                     TodoError::new(
                         "todo.resources",
                         2,
-                        format!("source change evidence exceeds {MAX_SOURCE_PATH_BYTES} bytes"),
+                        format!(
+                            "source change evidence exceeds {MAX_TODO_SOURCE_PATH_BYTES} bytes"
+                        ),
                     )
                 })?;
             paths.insert(change.path);

@@ -16,11 +16,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::limits::MAX_LOCK_PAYLOAD_BYTES;
 use crate::write::{BackendError, Storage, Writer};
 
 const LOCK_FILE: &str = "gitmonger-gate.lock";
 const PAYLOAD_HEADER: &str = "gitmonger operation lock v1";
-const MAX_PAYLOAD_BYTES: u64 = 4096;
 
 /// Identity of the process that took an operation lock.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -272,7 +272,7 @@ fn describe_holder(common_dir: &Path) -> String {
 fn read_payload(path: &Path) -> std::io::Result<Vec<u8>> {
     let mut payload = Vec::new();
     File::open(path)?
-        .take(MAX_PAYLOAD_BYTES)
+        .take(MAX_LOCK_PAYLOAD_BYTES)
         .read_to_end(&mut payload)?;
     Ok(payload)
 }

@@ -1,8 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-const MAX_NODES: usize = 100_000;
-const MAX_EDGES: usize = 1_000_000;
+use crate::limits::{MAX_ORDER_GRAPH_EDGES, MAX_ORDER_GRAPH_NODES};
+
 const NO_COMPONENT: usize = usize::MAX;
 
 struct Adjacency {
@@ -222,14 +222,14 @@ fn assemble_sorted(
 }
 
 fn validate_size(nodes: usize, edge_count: usize) -> Result<(), String> {
-    if nodes > MAX_NODES {
+    if nodes > MAX_ORDER_GRAPH_NODES {
         return Err(format!(
-            "graph has {nodes} nodes; maximum supported is {MAX_NODES}"
+            "graph has {nodes} nodes; maximum supported is {MAX_ORDER_GRAPH_NODES}"
         ));
     }
-    if edge_count > MAX_EDGES {
+    if edge_count > MAX_ORDER_GRAPH_EDGES {
         return Err(format!(
-            "graph has {edge_count} edges; maximum supported is {MAX_EDGES}"
+            "graph has {edge_count} edges; maximum supported is {MAX_ORDER_GRAPH_EDGES}"
         ));
     }
     Ok(())

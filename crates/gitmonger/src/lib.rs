@@ -110,3 +110,8 @@ pub use gitmonger_plan::{
 };
 pub use gitmonger_plan::{HcError, HcPlan, import_hc};
 pub use gitmonger_plan::{TodoError, TodoPlan, import_todo};
+
+/// Input limits that frontends apply while reading importer files.
+pub mod limits {
+    pub use gitmonger_plan::limits::{MAX_HC_INPUT_BYTES, MAX_TODO_BYTES};
+}

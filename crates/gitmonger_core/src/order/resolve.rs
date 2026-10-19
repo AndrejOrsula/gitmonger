@@ -6,17 +6,18 @@ use gitmonger_lang::{Diagnostic, Language, ModuleRef, PythonModuleExports, Refer
 use gitmonger_vcs::{Snapshot, TreeEntry, VcsBackend};
 
 use super::{OrderError, PathDependency};
+use crate::limits::{
+    MAX_GO_MODULE_BYTES, MAX_GO_MODULES, MAX_ORDER_BLOB_BYTES, MAX_ORDER_DEPENDENCIES,
+    MAX_ORDER_DEPENDENCY_PATH_BYTES, MAX_ORDER_PATH_BYTES, MAX_ORDER_PATHS, MAX_ORDER_SOURCE_BYTES,
+    MAX_ORDER_TREE_DEPTH,
+};
 use crate::{Finding, Severity};
-
-const MAX_PATHS: usize = 100_000;
-const MAX_BYTES: usize = 256 * 1024 * 1024;
-const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn read<B: VcsBackend>(
     backend: &B,
     snapshot: &Snapshot,
 ) -> Result<(Vec<PathDependency>, Vec<Finding>), OrderError> {
-    if snapshot.changes.len() > MAX_PATHS {
+    if snapshot.changes.len() > MAX_ORDER_PATHS {
         return Err(OrderError::new(
             "order.resources",
             "too many changed paths for dependency analysis",
@@ -254,7 +255,7 @@ impl<B: VcsBackend> Reader<'_, B> {
                 {
                     continue;
                 }
-                if self.dependencies.len() >= 1_000_000 {
+                if self.dependencies.len() >= MAX_ORDER_DEPENDENCIES {
                     return Err(OrderError::new(
                         "order.resources",
                         "too many extracted dependencies",
@@ -265,7 +266,7 @@ impl<B: VcsBackend> Reader<'_, B> {
                     .checked_add(path.len())
                     .and_then(|bytes| bytes.checked_add(prerequisite.len()))
                     .ok_or_else(|| super::resources("dependency path text overflow"))?;
-                if self.dependency_bytes > 64 * 1024 * 1024 {
+                if self.dependency_bytes > MAX_ORDER_DEPENDENCY_PATH_BYTES {
                     return Err(super::resources("dependency path text exceeds 64 MiB"));
                 }
                 self.dependencies.insert(PathDependency {
@@ -320,7 +321,7 @@ fn endpoint_entries<B: VcsBackend>(
         visited = visited
             .checked_add(children.len())
             .ok_or_else(|| super::resources("tree entry count overflow"))?;
-        if visited > MAX_PATHS || depth > 256 {
+        if visited > MAX_ORDER_PATHS || depth > MAX_ORDER_TREE_DEPTH {
             return Err(super::resources(
                 "endpoint exceeds 100000 tree entries or 256 directory levels",
             ));
@@ -344,7 +345,7 @@ fn endpoint_entries<B: VcsBackend>(
             } else {
                 format!("{prefix}/{name}")
             };
-            if path.len() > 16 * 1024 {
+            if path.len() > MAX_ORDER_PATH_BYTES {
                 return Err(super::resources("endpoint path exceeds 16 KiB"));
             }
             if entry.mode == 0o040_000 {
@@ -362,7 +363,7 @@ fn push_finding(
     path: &str,
     message: String,
 ) -> Result<(), OrderError> {
-    if findings.len() >= MAX_PATHS {
+    if findings.len() >= MAX_ORDER_PATHS {
         return Err(OrderError::new(
             "order.resources",
             "too many extraction diagnostics",
@@ -394,13 +395,15 @@ fn go_modules<B: VcsBackend>(
             continue;
         }
         manifests += 1;
-        if manifests > 1000 {
+        if manifests > MAX_GO_MODULES {
             return Err(OrderError::new("order.resources", "too many Go modules"));
         }
-        let bytes =
-            backend.read_blob_bounded(&entry.oid, source_limit(*total_bytes)?.min(1024 * 1024))?;
+        let bytes = backend.read_blob_bounded(
+            &entry.oid,
+            source_limit(*total_bytes)?.min(MAX_GO_MODULE_BYTES),
+        )?;
         account_source_bytes(total_bytes, bytes.len())?;
-        if bytes.len() > 1024 * 1024 {
+        if bytes.len() > MAX_GO_MODULE_BYTES {
             return Err(OrderError::new(
                 "order.resources",
                 "Go module manifest exceeds 1 MiB",
@@ -443,9 +446,9 @@ fn candidates(
 }
 
 fn source_limit(total_bytes: usize) -> Result<usize, OrderError> {
-    MAX_BYTES
+    MAX_ORDER_SOURCE_BYTES
         .checked_sub(total_bytes)
-        .map(|remaining| remaining.min(MAX_BLOB_BYTES))
+        .map(|remaining| remaining.min(MAX_ORDER_BLOB_BYTES))
         .ok_or_else(|| super::resources("dependency analysis source budget overflow"))
 }
 
@@ -453,7 +456,7 @@ fn account_source_bytes(total_bytes: &mut usize, bytes: usize) -> Result<(), Ord
     *total_bytes = total_bytes
         .checked_add(bytes)
         .ok_or_else(|| super::resources("source byte count overflow"))?;
-    if *total_bytes > MAX_BYTES {
+    if *total_bytes > MAX_ORDER_SOURCE_BYTES {
         return Err(super::resources(
             "dependency analysis exceeds 256 MiB of source",
         ));

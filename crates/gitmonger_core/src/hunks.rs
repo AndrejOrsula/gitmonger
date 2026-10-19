@@ -13,11 +13,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::check::Finding;
+use crate::limits::{MAX_CATALOG_BYTES, MAX_CATALOG_PATHS, MAX_HUNK_BLOB_BYTES};
 use crate::model::Hunk;
-
-const MAX_BLOB_BYTES: usize = 16 * 1024 * 1024;
-const MAX_CATALOG_BYTES: usize = 256 * 1024 * 1024;
-const MAX_CATALOG_PATHS: usize = 100_000;
 
 /// A read-only hunk catalogue for one base/target endpoint pair.
 #[derive(Debug)]
@@ -376,7 +373,7 @@ fn read_endpoint<B: VcsBackend>(
     oid: &str,
     remaining: &mut usize,
 ) -> Result<Vec<u8>, BackendError> {
-    let bytes = backend.read_blob_bounded(oid, MAX_BLOB_BYTES.min(*remaining))?;
+    let bytes = backend.read_blob_bounded(oid, MAX_HUNK_BLOB_BYTES.min(*remaining))?;
     *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
         BackendError::new(
             "hunk.resources",

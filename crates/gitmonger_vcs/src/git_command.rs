@@ -4,10 +4,8 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
+use crate::limits::{MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES};
 use crate::process::{self, Options};
-
-pub(crate) const STDOUT_LIMIT: usize = 64 * 1024 * 1024;
-pub(crate) const STDERR_LIMIT: usize = 1024 * 1024;
 
 pub(crate) struct BoundedOutput {
     pub(crate) status: ExitStatus,
@@ -80,12 +78,17 @@ pub(crate) fn repository(git_dir: &Path, work_tree: Option<&Path>) -> Command {
 
 /// Run Git with bounded retained output and no stdin.
 pub(crate) fn output(command: Command) -> io::Result<BoundedOutput> {
-    output_with_limits(command, None, STDOUT_LIMIT, STDERR_LIMIT)
+    output_with_limits(command, None, MAX_GIT_STDOUT_BYTES, MAX_GIT_STDERR_BYTES)
 }
 
 /// Run Git with bounded retained output and supplied stdin.
 pub(crate) fn output_with_input(command: Command, input: &[u8]) -> io::Result<BoundedOutput> {
-    output_with_limits(command, Some(input), STDOUT_LIMIT, STDERR_LIMIT)
+    output_with_limits(
+        command,
+        Some(input),
+        MAX_GIT_STDOUT_BYTES,
+        MAX_GIT_STDERR_BYTES,
+    )
 }
 
 /// Run Git under [`crate::process`] supervision, retaining at most `limit`

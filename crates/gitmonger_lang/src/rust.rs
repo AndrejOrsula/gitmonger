@@ -4,12 +4,11 @@ use std::sync::Arc;
 
 use tree_sitter::Node;
 
+use crate::limits::MAX_USE_TASKS;
 use crate::{
     ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol, line_span,
     node_text, walk_nodes,
 };
-
-const MAX_USE_TASKS: usize = 100_000;
 
 pub(crate) fn extract(
     root: Node<'_>,
@@ -367,7 +366,7 @@ fn join_module(prefix: &str, path: &str) -> Result<String, ExtractError> {
         .checked_add(separator.saturating_mul(2))
         .and_then(|value| value.checked_add(path.len()))
         .ok_or_else(|| resource("module reference length overflowed"))?;
-    if length > crate::MAX_ITEM_TEXT_BYTES {
+    if length > crate::limits::MAX_ITEM_TEXT_BYTES {
         return Err(resource("module reference text exceeds 16 KiB"));
     }
     let mut joined = String::new();
@@ -400,7 +399,7 @@ mod tests {
     #[test]
     fn grouped_use_fan_out_does_not_amplify_prefix_allocations() -> Result<(), ExtractError> {
         let prefix = format!("{}tail", "segment::".repeat(1_800));
-        if prefix.len() > crate::MAX_ITEM_TEXT_BYTES {
+        if prefix.len() > crate::limits::MAX_ITEM_TEXT_BYTES {
             return Err(resource("test prefix exceeds the Rust reference limit"));
         }
         let names = (0..2_000)

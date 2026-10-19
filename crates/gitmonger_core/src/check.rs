@@ -208,11 +208,11 @@ fn check_impl(
 }
 
 fn check_plan_resources(plan: &Plan, snapshot: &Snapshot) -> Option<CheckReport> {
-    let message = if plan.units.len() > crate::resource::MAX_SPLIT_COMMITS {
+    let message = if plan.units.len() > crate::limits::MAX_SPLIT_COMMITS {
         format!(
             "plan contains {} split units; limit is {}",
             plan.units.len(),
-            crate::resource::MAX_SPLIT_COMMITS
+            crate::limits::MAX_SPLIT_COMMITS
         )
     } else {
         crate::resource::plan_assignment_error(plan)?.to_owned()
@@ -1314,7 +1314,7 @@ mod tests {
     fn repository_error_precedes_plan_resource_error() {
         let mut state = snapshot(&["a"]);
         state.dirty = true;
-        let units = (0..=crate::resource::MAX_SPLIT_COMMITS)
+        let units = (0..=crate::limits::MAX_SPLIT_COMMITS)
             .map(|_| unit(&["a"]))
             .collect();
         let report = check(&plan(units), &state);

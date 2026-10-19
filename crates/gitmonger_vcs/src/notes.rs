@@ -2,12 +2,11 @@
 
 use std::fmt::Display;
 
-use crate::write::{BackendError, MAX_COMMIT_BYTES, Signature, Storage, Writer};
+use crate::limits::{MAX_COMMIT_BYTES, MAX_NOTE_BYTES};
+use crate::write::{BackendError, Signature, Storage, Writer};
 
 /// The notes namespace is intentionally fixed so cache entries are easy to inspect.
 const GATE_NOTES_REF: &str = "refs/notes/gitmonger/gate";
-/// Maximum serialized gate-cache note accepted from the repository.
-const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A snapshot of the notes ref used for compare-and-swap publication.
 struct NotesSnapshot {

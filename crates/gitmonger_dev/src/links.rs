@@ -18,12 +18,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
-/// Largest Markdown file the checker reads.
-pub const MAX_MARKDOWN_BYTES: u64 = 1024 * 1024;
-/// Most Markdown files one run reads, counting link targets read for anchors.
-pub const MAX_MARKDOWN_FILES: usize = 256;
-/// Deepest directory level searched below `docs/`.
-pub const MAX_DOCS_DEPTH: usize = 8;
+pub use crate::limits::{MAX_DOCS_DEPTH, MAX_MARKDOWN_BYTES, MAX_MARKDOWN_FILES};
 
 /// Markdown files checked before and after the `docs/` tree.
 const LEADING_FILES: [&str; 1] = ["README.md"];

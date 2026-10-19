@@ -19,16 +19,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::process;
-
-const MAX_DEP_INFO_BYTES: usize = 8 * 1024 * 1024;
-const MAX_DEP_INFO_BYTES_U64: u64 = 8 * 1024 * 1024;
-const MAX_TOTAL_DEP_INFO_BYTES: usize = 128 * 1024 * 1024;
-const MAX_SCAN_ENTRIES: usize = 100_000;
-const MAX_DEP_INFO_FILES: usize = 16_384;
-const MAX_SOURCE_PATHS: usize = 100_000;
-const MAX_NEGATIVE_PATHS: usize = 100_000;
-const MAX_MANIFEST_DEPTH: usize = 256;
-const MAX_CARGO_TARGET_ROOTS: usize = 100_000;
+use crate::limits::{
+    MAX_CARGO_MANIFEST_DEPTH, MAX_CARGO_TARGET_ROOTS, MAX_DEP_INFO_BYTES, MAX_DEP_INFO_BYTES_U64,
+    MAX_DEP_INFO_FILES, MAX_DEP_INFO_SCAN_ENTRIES, MAX_RUST_NEGATIVE_PATHS, MAX_RUST_SOURCE_PATHS,
+    MAX_TOTAL_DEP_INFO_BYTES,
+};
 
 /// A bounded failure that prevented the probe from producing reliable
 /// evidence.
@@ -362,9 +357,9 @@ fn collect_fresh_evidence(
         fresh.parseable_files = fresh.parseable_files.saturating_add(1);
         for dependency in dependencies {
             if let Some(source) = normalize_source(repository, &dependency) {
-                if fresh.sources.len() >= MAX_SOURCE_PATHS {
+                if fresh.sources.len() >= MAX_RUST_SOURCE_PATHS {
                     fresh.reason = Some(format!(
-                        "fresh dep-info source evidence exceeded {MAX_SOURCE_PATHS} paths"
+                        "fresh dep-info source evidence exceeded {MAX_RUST_SOURCE_PATHS} paths"
                     ));
                     return fresh;
                 }
@@ -709,7 +704,7 @@ fn negative_coverage(
     records: &[(bool, Option<BTreeSet<String>>)],
     fresh_sources: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>, &'static str> {
-    if paths.len() > MAX_NEGATIVE_PATHS {
+    if paths.len() > MAX_RUST_NEGATIVE_PATHS {
         return Err("Rust negative-coverage path count exceeded its bound");
     }
     if records.iter().any(|(_, roots)| roots.is_none()) {
@@ -739,7 +734,7 @@ fn negative_coverage(
             .copied()
             .unwrap_or(false)
         {
-            let remaining = MAX_SOURCE_PATHS.saturating_sub(fresh_sources.len());
+            let remaining = MAX_RUST_SOURCE_PATHS.saturating_sub(fresh_sources.len());
             if covered.len() >= remaining {
                 return Err("Rust positive and negative evidence exceeded its path bound");
             }
@@ -813,7 +808,7 @@ fn owning_scope<'a>(
     let mut depth = 0_usize;
     loop {
         depth = depth.saturating_add(1);
-        if depth > MAX_MANIFEST_DEPTH {
+        if depth > MAX_CARGO_MANIFEST_DEPTH {
             return None;
         }
         let metadata = fs::symlink_metadata(&directory).ok()?;
@@ -1043,9 +1038,9 @@ fn scan_directory(
     };
     for entry in entries {
         *entries_seen = entries_seen.saturating_add(1);
-        if *entries_seen > MAX_SCAN_ENTRIES {
+        if *entries_seen > MAX_DEP_INFO_SCAN_ENTRIES {
             return Some(format!(
-                "dep-info scan exceeded {MAX_SCAN_ENTRIES} filesystem entries"
+                "dep-info scan exceeded {MAX_DEP_INFO_SCAN_ENTRIES} filesystem entries"
             ));
         }
         let entry = match entry {
@@ -1283,7 +1278,7 @@ fn parse_makefile_dependencies(bytes: &[u8]) -> Option<Vec<String>> {
     if !logical_line.trim().is_empty() {
         parse_makefile_line(&logical_line, &mut dependencies)?;
     }
-    if dependencies.len() > MAX_SOURCE_PATHS {
+    if dependencies.len() > MAX_RUST_SOURCE_PATHS {
         return None;
     }
     Some(dependencies)
@@ -1311,7 +1306,7 @@ fn parse_makefile_line(line: &str, dependencies: &mut Vec<String>) -> Option<()>
         } else {
             current.push(character);
         }
-        if dependencies.len() > MAX_SOURCE_PATHS {
+        if dependencies.len() > MAX_RUST_SOURCE_PATHS {
             return None;
         }
     }

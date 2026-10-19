@@ -8,6 +8,7 @@ pub mod gate;
 pub mod generated;
 pub mod interop;
 mod interrupt;
+mod limits;
 mod logging;
 pub mod output;
 
@@ -20,8 +21,7 @@ use clap::Parser;
 use cli::{Cli, Command, ForgeProvider, Format, Strategy, Trailer};
 use error::{ErrorCode, ExitCode};
 use gate::GateArgs;
-
-const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
+use limits::MAX_PLAN_BYTES;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]

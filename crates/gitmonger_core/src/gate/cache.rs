@@ -17,21 +17,17 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::process::{MAX_CAPTURE_BYTES, ProcessResult, ProcessStatus};
+use super::process::{ProcessResult, ProcessStatus};
+use crate::limits::{
+    MAX_CAPTURE_BYTES, MAX_CARGO_CONFIG_BYTES, MAX_CARGO_CONFIG_DIRECTORIES,
+    MAX_GATE_EVIDENCE_ENTRIES, MAX_GATE_SOURCES_PER_EVIDENCE, MAX_GATE_TOTAL_SOURCES,
+    MAX_RUSTC_PROBE_OUTPUT_BYTES, RUSTC_PROBE_TIMEOUT,
+};
+pub use crate::limits::{MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES};
 use crate::process as supervisor;
 
 /// Version of the gate-note payload understood by this crate.
 pub const CACHE_VERSION: u32 = 3;
-
-/// Maximum length of the `rustc -vV` release and host values in a
-/// [`HostFingerprint`].
-pub const MAX_FINGERPRINT_FIELD_BYTES: usize = 256;
-
-/// Wall-clock limit for the `rustc -vV` probe behind [`host_fingerprint`].
-const RUSTC_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Bytes retained from each output stream of the `rustc -vV` probe.
-const RUSTC_PROBE_OUTPUT_LIMIT: usize = 4 * 1024;
 
 /// Release and host recorded when the compiler is not installed.
 const ABSENT_COMPILER: &str = "absent";
@@ -55,20 +51,6 @@ const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v1\0";
 /// Separator between the variables and the Cargo configuration files in the
 /// build-environment digest encoding.
 const CARGO_CONFIG_DOMAIN: &[u8] = b"gitmonger-gate-cargo-config-v1\0";
-
-/// Largest Cargo configuration file read for [`host_fingerprint`].
-const MAX_CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
-
-/// Most `.cargo` directories searched for configuration files: the working
-/// copy, its ancestors and `CARGO_HOME`.
-const MAX_CARGO_CONFIG_DIRECTORIES: usize = 256;
-
-/// Maximum serialized size of one gate-note payload.
-pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
-
-const MAX_EVIDENCE_ENTRIES: usize = 100_000;
-const MAX_SOURCES_PER_EVIDENCE: usize = 100_000;
-const MAX_TOTAL_SOURCES: usize = 100_000;
 
 /// A versioned gate result stored in a tree-keyed repository note.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -164,7 +146,7 @@ pub enum FingerprintError {
         program: String,
     },
     /// The compiler printed more than the bounded capture retains.
-    #[error("`{program} -vV` printed more than {RUSTC_PROBE_OUTPUT_LIMIT} bytes")]
+    #[error("`{program} -vV` printed more than {MAX_RUSTC_PROBE_OUTPUT_BYTES} bytes")]
     Oversized {
         /// Compiler that was invoked.
         program: String,
@@ -267,7 +249,7 @@ fn probe_rustc(
     let options = supervisor::Options {
         deadline: Some(deadline),
         interruptible: true,
-        ..supervisor::Options::new(RUSTC_PROBE_OUTPUT_LIMIT, RUSTC_PROBE_OUTPUT_LIMIT)
+        ..supervisor::Options::new(MAX_RUSTC_PROBE_OUTPUT_BYTES, MAX_RUSTC_PROBE_OUTPUT_BYTES)
     };
     let outcome = match supervisor::run(command, &options) {
         Ok(outcome) => outcome,
@@ -555,9 +537,9 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
     }
     validate_host_fingerprint(&entry.host)?;
     validate_process_result(&entry.result)?;
-    if entry.evidence.len() > MAX_EVIDENCE_ENTRIES {
+    if entry.evidence.len() > MAX_GATE_EVIDENCE_ENTRIES {
         return Err(format!(
-            "gate cache contains more than {MAX_EVIDENCE_ENTRIES} evidence entries"
+            "gate cache contains more than {MAX_GATE_EVIDENCE_ENTRIES} evidence entries"
         ));
     }
 
@@ -582,22 +564,22 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
             ));
         }
         add_text_bytes(&mut total_text_bytes, evidence.language.len())?;
-        if evidence.sources.len() > MAX_SOURCES_PER_EVIDENCE {
+        if evidence.sources.len() > MAX_GATE_SOURCES_PER_EVIDENCE {
             return Err(format!(
-                "one gate cache evidence entry contains more than {MAX_SOURCES_PER_EVIDENCE} sources"
+                "one gate cache evidence entry contains more than {MAX_GATE_SOURCES_PER_EVIDENCE} sources"
             ));
         }
-        if evidence.negative_paths.len() > MAX_SOURCES_PER_EVIDENCE {
+        if evidence.negative_paths.len() > MAX_GATE_SOURCES_PER_EVIDENCE {
             return Err(format!(
-                "one gate cache evidence entry contains more than {MAX_SOURCES_PER_EVIDENCE} negative paths"
+                "one gate cache evidence entry contains more than {MAX_GATE_SOURCES_PER_EVIDENCE} negative paths"
             ));
         }
         total_sources = total_sources
             .checked_add(evidence.sources.len())
             .ok_or_else(|| "gate cache source count overflow".to_owned())?;
-        if total_sources > MAX_TOTAL_SOURCES {
+        if total_sources > MAX_GATE_TOTAL_SOURCES {
             return Err(format!(
-                "gate cache contains more than {MAX_TOTAL_SOURCES} sources"
+                "gate cache contains more than {MAX_GATE_TOTAL_SOURCES} sources"
             ));
         }
         for source in &evidence.sources {
@@ -607,9 +589,9 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
         total_sources = total_sources
             .checked_add(evidence.negative_paths.len())
             .ok_or_else(|| "gate cache path count overflow".to_owned())?;
-        if total_sources > MAX_TOTAL_SOURCES {
+        if total_sources > MAX_GATE_TOTAL_SOURCES {
             return Err(format!(
-                "gate cache contains more than {MAX_TOTAL_SOURCES} paths"
+                "gate cache contains more than {MAX_GATE_TOTAL_SOURCES} paths"
             ));
         }
         for path in &evidence.negative_paths {

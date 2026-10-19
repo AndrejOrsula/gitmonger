@@ -3,9 +3,7 @@
 use tree_sitter::Node;
 
 use super::{ExtractError, Extraction, ReferenceKind};
-
-const MAX_CHILDREN_PER_NODE: u32 = 1024;
-const MAX_TRAVERSED_NODES: usize = 1_000_000;
+use crate::limits::{MAX_CHILDREN_PER_NODE, MAX_NODES};
 
 /// Extract TypeScript or TSX references and declarations from a parsed tree.
 pub(crate) fn extract(
@@ -17,7 +15,7 @@ pub(crate) fn extract(
     let mut traversed = 0_usize;
     while let Some(node) = pending.pop() {
         traversed = traversed.saturating_add(1);
-        if traversed > MAX_TRAVERSED_NODES {
+        if traversed > MAX_NODES {
             append_diagnostic(
                 node,
                 "TypeScript syntax traversal limit reached; extraction is incomplete",

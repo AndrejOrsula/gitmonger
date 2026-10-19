@@ -1,13 +1,17 @@
-//! Shared retained commit metadata and reference inventory limits.
+//! Core's resource limits and the shared accounting that enforces them.
+//!
+//! [`limits`] defines every core limit and is re-exported as
+//! `gitmonger_core::limits`. This module also bounds retained commit metadata,
+//! administrative reference inventories and plan assignments.
+
+pub mod limits;
 
 use gitmonger_vcs::{BackendError, CommitRecord, RefValue, Signature, VcsBackend};
 
-pub(crate) const MAX_COMMIT_OBJECT_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_RETAINED_COMMIT_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_SPLIT_COMMITS: usize = 100_000;
-pub(crate) const MAX_PROVENANCE_COMMITS: usize = 4096;
-pub(crate) const MAX_PLAN_ASSIGNMENTS: usize = 1_000_000;
-pub(crate) const MAX_PLAN_PATH_BYTES: usize = 64 * 1024 * 1024;
+use self::limits::{
+    MAX_COMMIT_OBJECT_BYTES, MAX_PLAN_ASSIGNMENTS, MAX_PLAN_PATH_BYTES, MAX_PROVENANCE_COMMITS,
+    MAX_RETAINED_COMMIT_BYTES,
+};
 
 /// Read the refs under one gitmonger prefix, refusing more than
 /// [`MAX_PROVENANCE_COMMITS`] with `repo.resources` so a backlog of stale

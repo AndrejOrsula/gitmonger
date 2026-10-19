@@ -7,18 +7,15 @@
 //! applied to the commits it creates.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gitmonger_core::{Plan, Signer, Timestamps};
 use gitmonger_vcs::{Error as GitError, GitBackend};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::limits::{JJ_COMMAND_TIMEOUT, MAX_JJ_FIELD_BYTES, MAX_JJ_SCRIPT_BYTES};
 use crate::process;
 
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_SCRIPT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FIELD_BYTES: usize = 1024 * 1024;
 const METADATA_POLICY: &str = "jj configuration; gitmonger apply policies are not applied";
 const CHANGE_ID_TEMPLATE: &str = "change_id ++ \" \" ++ commit_id ++ \"\\n\"";
 
@@ -192,7 +189,7 @@ fn resolve_jj_revision(
         CHANGE_ID_TEMPLATE.to_owned(),
     ];
     let output =
-        process::run(repository, &argv, COMMAND_TIMEOUT).map_err(|error| JjError::Process {
+        process::run(repository, &argv, JJ_COMMAND_TIMEOUT).map_err(|error| JjError::Process {
             message: error.to_string(),
         })?;
     let output = String::from_utf8(output).map_err(|error| JjError::Process {
@@ -547,7 +544,7 @@ fn validate_text(value: &str, field: &'static str) -> Result<(), JjError> {
             message: "NUL bytes are not representable",
         });
     }
-    if value.len() > MAX_FIELD_BYTES {
+    if value.len() > MAX_JJ_FIELD_BYTES {
         return Err(JjError::Resources {
             message: "message or path exceeds the one-megabyte field limit",
         });
@@ -711,7 +708,7 @@ fn posix_quote(value: &str) -> Result<String, JjError> {
 }
 
 fn append_piece(script: &mut String, piece: &str) -> Result<(), JjError> {
-    if piece.len() > MAX_SCRIPT_BYTES.saturating_sub(script.len()) {
+    if piece.len() > MAX_JJ_SCRIPT_BYTES.saturating_sub(script.len()) {
         return Err(JjError::Resources {
             message: "generated script exceeds eight-megabyte limit",
         });

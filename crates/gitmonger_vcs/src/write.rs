@@ -6,15 +6,11 @@ use std::process::Command;
 
 use thiserror::Error as ThisError;
 
-use crate::inspect::{
-    Error as InspectError, GitBackend, Snapshot, TREE_DIFF_BOUNDS, TreeDiffBounds, TreeEntry,
+use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeDiffBounds, TreeEntry};
+use crate::limits::{
+    MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES, MAX_TAG_DEPTH, TREE_DIFF_BOUNDS,
 };
 use crate::{CheckoutState, Dirty, OperationLock};
-
-/// Shared object-header limit for commit metadata reads, also enforced on
-/// every commit this backend creates.
-pub(crate) const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_TAG_DEPTH: usize = 64;
 
 /// Selects whether object writes are persisted to the repository.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1219,9 +1215,7 @@ impl Writer {
             return Err(BackendError::new(
                 "repo.resources",
                 format!(
-                    "Git output exceeds the {} byte stdout or {} byte stderr limit",
-                    crate::git_command::STDOUT_LIMIT,
-                    crate::git_command::STDERR_LIMIT
+                    "Git output exceeds the {MAX_GIT_STDOUT_BYTES} byte stdout or {MAX_GIT_STDERR_BYTES} byte stderr limit"
                 ),
             ));
         }
@@ -2108,9 +2102,7 @@ impl VcsBackend for Writer {
             return Err(BackendError::new(
                 "repo.resources",
                 format!(
-                    "Git output exceeds the {} byte stdout or {} byte stderr limit",
-                    crate::git_command::STDOUT_LIMIT,
-                    crate::git_command::STDERR_LIMIT
+                    "Git output exceeds the {MAX_GIT_STDOUT_BYTES} byte stdout or {MAX_GIT_STDERR_BYTES} byte stderr limit"
                 ),
             ));
         }

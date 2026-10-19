@@ -16,9 +16,8 @@ use std::process::{Command, Stdio};
 use std::cell::RefCell;
 
 use crate::git_command;
+use crate::limits::{MAX_GIT_PATH_RECORDS, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES};
 use crate::write::{BackendError, Storage, Writer};
-
-const GIT_PATH_RECORD_LIMIT: usize = 100_000;
 
 #[cfg(test)]
 thread_local! {
@@ -187,7 +186,7 @@ impl Writer {
         let status_matches_head = self
             .checkout_state()
             .is_ok_and(|state| state.head == commit);
-        let mut scan = DirtyScan::new(GIT_PATH_RECORD_LIMIT);
+        let mut scan = DirtyScan::new(MAX_GIT_PATH_RECORDS);
         for cached in [false, true] {
             scan.diff(&self.git_bytes(&work_dir, diff_args(&commit, cached))?)?;
         }
@@ -452,7 +451,7 @@ impl Writer {
         let bytes = self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", commit])?;
         let mut paths = Vec::new();
         for path in nul_paths(&bytes) {
-            checked_path_record(paths.len(), GIT_PATH_RECORD_LIMIT)?;
+            checked_path_record(paths.len(), MAX_GIT_PATH_RECORDS)?;
             paths.try_reserve(1).map_err(|error| {
                 BackendError::new(
                     "repo.resources",
@@ -734,7 +733,7 @@ impl Writer {
         };
         let target_paths =
             self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", target])?;
-        let mut records = PathRecordBudget::new(GIT_PATH_RECORD_LIMIT);
+        let mut records = PathRecordBudget::new(MAX_GIT_PATH_RECORDS);
         find_untracked_clobber(
             &target_paths,
             std::iter::once(first).chain(untracked),
@@ -770,11 +769,7 @@ impl Writer {
 fn bounded_command_output(
     command: Command,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BackendError> {
-    bounded_command_output_with_limits(
-        command,
-        crate::git_command::STDOUT_LIMIT,
-        crate::git_command::STDERR_LIMIT,
-    )
+    bounded_command_output_with_limits(command, MAX_GIT_STDOUT_BYTES, MAX_GIT_STDERR_BYTES)
 }
 
 fn bounded_command_output_with_limits(

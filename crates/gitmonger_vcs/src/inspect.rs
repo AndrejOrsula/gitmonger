@@ -7,20 +7,11 @@ use std::path::{Path, PathBuf};
 use gix::bstr::BString;
 use thiserror::Error as ThisError;
 
-const SUBJECT_LIMIT: usize = 100;
-const OBJECT_BYTES_LIMIT: u64 = 16 * 1024 * 1024;
-const SUBJECT_BYTES_LIMIT: usize = 64 * 1024 * 1024;
-const TAG_DEPTH_LIMIT: usize = 64;
-const RANGE_COMMIT_LIMIT: usize = 10_000;
-const RANGE_MESSAGE_LIMIT: usize = 1024 * 1024;
-const RANGE_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
-const RANGE_IDENTITY_LIMIT: usize = 1024 * 1024;
-const DESCENDANT_LIMIT: usize = 4096;
-pub(crate) const TREE_DIFF_BOUNDS: TreeDiffBounds = TreeDiffBounds {
-    object_bytes: OBJECT_BYTES_LIMIT,
-    total_bytes: 256 * 1024 * 1024,
-    visits: 1_000_000,
-    path_bytes: 64 * 1024 * 1024,
+use crate::limits::{
+    MAX_DESCENDANT_COMMITS, MAX_DESCENDANT_OBJECT_BYTES, MAX_INSPECT_OBJECT_BYTES,
+    MAX_RANGE_COMMITS, MAX_RANGE_IDENTITY_BYTES, MAX_RANGE_MESSAGE_BYTES,
+    MAX_RANGE_MESSAGE_TOTAL_BYTES, MAX_SAMPLED_SUBJECT_BYTES, MAX_SAMPLED_SUBJECTS, MAX_TAG_DEPTH,
+    TREE_DIFF_BOUNDS,
 };
 
 type TreeChanges = (Vec<ChangedEntry>, Vec<(String, String)>);
@@ -396,7 +387,7 @@ impl GitBackend {
         let mut descendants = Vec::new();
         let mut object_bytes = 0_u64;
         while current != target {
-            if descendants.len() == DESCENDANT_LIMIT {
+            if descendants.len() == MAX_DESCENDANT_COMMITS {
                 return Ok(None);
             }
             let header =
@@ -407,7 +398,9 @@ impl GitBackend {
                         revision: current.to_string(),
                     })?;
             object_bytes = object_bytes.saturating_add(header.size());
-            if header.size() > 16 * 1024 * 1024 || object_bytes > 64 * 1024 * 1024 {
+            if header.size() > MAX_INSPECT_OBJECT_BYTES
+                || object_bytes > MAX_DESCENDANT_OBJECT_BYTES
+            {
                 return Ok(None);
             }
             let commit =
@@ -467,10 +460,10 @@ impl GitBackend {
                     format!("first-parent traversal repeated commit `{current}`"),
                 ));
             }
-            if commits.len() >= RANGE_COMMIT_LIMIT {
+            if commits.len() >= MAX_RANGE_COMMITS {
                 return Err(invalid_range(
                     range,
-                    format!("range exceeds the {RANGE_COMMIT_LIMIT}-commit limit"),
+                    format!("range exceeds the {MAX_RANGE_COMMITS}-commit limit"),
                 ));
             }
 
@@ -530,22 +523,22 @@ impl GitBackend {
             revision: current.to_string(),
         })?;
         let source_message: &[u8] = decoded.message.as_ref();
-        if source_message.len() > RANGE_MESSAGE_LIMIT {
+        if source_message.len() > MAX_RANGE_MESSAGE_BYTES {
             return Err(invalid_range(
                 range,
                 format!(
-                    "range commit `{current}` message exceeds the {RANGE_MESSAGE_LIMIT}-byte limit"
+                    "range commit `{current}` message exceeds the {MAX_RANGE_MESSAGE_BYTES}-byte limit"
                 ),
             ));
         }
         *message_bytes = message_bytes
             .checked_add(source_message.len())
             .ok_or_else(|| invalid_range(range, "range message size overflow"))?;
-        if *message_bytes > RANGE_MESSAGE_TOTAL_LIMIT {
+        if *message_bytes > MAX_RANGE_MESSAGE_TOTAL_BYTES {
             return Err(invalid_range(
                 range,
                 format!(
-                    "range messages exceed the {RANGE_MESSAGE_TOTAL_LIMIT}-byte aggregate limit"
+                    "range messages exceed the {MAX_RANGE_MESSAGE_TOTAL_BYTES}-byte aggregate limit"
                 ),
             ));
         }
@@ -634,11 +627,11 @@ impl GitBackend {
                 revision: revision.to_owned(),
             })?;
         let mut id = id.detach();
-        for depth in 0..=TAG_DEPTH_LIMIT {
+        for depth in 0..=MAX_TAG_DEPTH {
             let kind = self.check_object_header(id)?;
             match kind {
                 gix::objs::Kind::Commit => return Ok(id),
-                gix::objs::Kind::Tag if depth < TAG_DEPTH_LIMIT => {
+                gix::objs::Kind::Tag if depth < MAX_TAG_DEPTH => {
                     let tag =
                         self.repository
                             .find_tag(id)
@@ -676,9 +669,9 @@ impl GitBackend {
                 revision: id.to_string(),
                 message: format!("cannot inspect object `{id}` header: {source}"),
             })?;
-        if header.size() > OBJECT_BYTES_LIMIT {
+        if header.size() > MAX_INSPECT_OBJECT_BYTES {
             return Err(Error::Resources {
-                message: format!("object `{id}` exceeds {OBJECT_BYTES_LIMIT} bytes"),
+                message: format!("object `{id}` exceeds {MAX_INSPECT_OBJECT_BYTES} bytes"),
             });
         }
         Ok(header.kind())
@@ -798,10 +791,10 @@ impl GitBackend {
     }
 
     fn subjects(&self, target_id: gix::ObjectId) -> Result<Vec<String>, Error> {
-        let mut subjects = Vec::with_capacity(SUBJECT_LIMIT);
+        let mut subjects = Vec::with_capacity(MAX_SAMPLED_SUBJECTS);
         let mut next = Some(target_id);
         let mut retained_bytes = 0usize;
-        while subjects.len() < SUBJECT_LIMIT {
+        while subjects.len() < MAX_SAMPLED_SUBJECTS {
             let Some(id) = next.take() else { break };
             self.check_object_header(id)?;
             let commit =
@@ -825,7 +818,7 @@ impl GitBackend {
             })?;
             retained_bytes = retained_bytes
                 .checked_add(subject.len())
-                .filter(|bytes| *bytes <= SUBJECT_BYTES_LIMIT)
+                .filter(|bytes| *bytes <= MAX_SAMPLED_SUBJECT_BYTES)
                 .ok_or_else(|| Error::Resources {
                     message: "sampled subject text exceeds 64 MiB".into(),
                 })?;
@@ -1077,7 +1070,7 @@ fn account_range_identity(
     *retained_bytes = retained_bytes
         .checked_add(author.name.len())
         .and_then(|bytes| bytes.checked_add(author.email.len()))
-        .filter(|bytes| *bytes <= RANGE_MESSAGE_TOTAL_LIMIT)
+        .filter(|bytes| *bytes <= MAX_RANGE_MESSAGE_TOTAL_BYTES)
         .ok_or_else(|| invalid_range(range, "range messages and identities exceed 64 MiB"))?;
     Ok(())
 }
@@ -1094,10 +1087,10 @@ fn signature_from_actor(
             message: format!("author identity in `{id}` is too large"),
             revision: id.to_string(),
         })?;
-    if identity_bytes > RANGE_IDENTITY_LIMIT {
+    if identity_bytes > MAX_RANGE_IDENTITY_BYTES {
         return Err(Error::InvalidRevision {
             message: format!(
-                "author identity in `{id}` exceeds the {RANGE_IDENTITY_LIMIT}-byte limit"
+                "author identity in `{id}` exceeds the {MAX_RANGE_IDENTITY_BYTES}-byte limit"
             ),
             revision: id.to_string(),
         });
@@ -1297,7 +1290,7 @@ mod tests {
     use gitmonger_fixtures::GitRepository;
 
     use super::{
-        GitBackend, RANGE_MESSAGE_TOTAL_LIMIT, RangeSyntax, TREE_DIFF_BOUNDS, TreeChanges,
+        GitBackend, MAX_RANGE_MESSAGE_TOTAL_BYTES, RangeSyntax, TREE_DIFF_BOUNDS, TreeChanges,
         TreeDiffBounds, account_range_identity, append_tree_change, parse_range, range_syntax,
     };
 
@@ -1586,9 +1579,9 @@ mod tests {
             seconds: 0,
             offset: 0,
         };
-        let mut retained = RANGE_MESSAGE_TOTAL_LIMIT - 9;
+        let mut retained = MAX_RANGE_MESSAGE_TOTAL_BYTES - 9;
         account_range_identity("base..head", &mut retained, &author).expect("exact limit");
-        assert_eq!(retained, RANGE_MESSAGE_TOTAL_LIMIT);
+        assert_eq!(retained, MAX_RANGE_MESSAGE_TOTAL_BYTES);
         assert_eq!(
             account_range_identity("base..head", &mut retained, &author)
                 .expect_err("identity exceeds aggregate limit")

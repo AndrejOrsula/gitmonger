@@ -7,15 +7,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use gitmonger_core::limits::{MAX_PLAN_ASSIGNMENTS, MAX_PLAN_PATH_BYTES, MAX_SPLIT_COMMITS};
 use gitmonger_core::{CheckReport, Hunk, Plan, Unit};
 use gitmonger_vcs::{BackendError, Storage, VcsBackend, Writer};
 use serde::Deserialize;
 use thiserror::Error;
 
-const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_PLAN_ASSIGNMENTS: usize = 1_000_000;
-const MAX_PLAN_PATH_BYTES: usize = 64 * 1024 * 1024;
-const MAX_PLAN_UNITS: usize = 100_000;
+use crate::limits::MAX_HC_INPUT_BYTES;
 
 type HunkAssignments = BTreeMap<String, Vec<(usize, Vec<usize>)>>;
 type UnitAssignments = BTreeMap<String, BTreeMap<usize, Option<Vec<usize>>>>;
@@ -262,11 +260,11 @@ pub fn import_hc(
 }
 
 fn check_input_bound(input: &str, label: &str) -> Result<(), HcError> {
-    if input.len() > MAX_INPUT_BYTES {
+    if input.len() > MAX_HC_INPUT_BYTES {
         return Err(HcError::new(
             "hc.input_limit",
             2,
-            format!("hc {label} JSON exceeds the {MAX_INPUT_BYTES}-byte limit"),
+            format!("hc {label} JSON exceeds the {MAX_HC_INPUT_BYTES}-byte limit"),
         ));
     }
     Ok(())
@@ -384,11 +382,11 @@ fn build_units(
     commits: &[RewriteCommit],
     snapshot: &gitmonger_vcs::Snapshot,
 ) -> Result<(Vec<Unit>, HunkAssignments), HcError> {
-    if commits.len() > MAX_PLAN_UNITS {
+    if commits.len() > MAX_SPLIT_COMMITS {
         return Err(HcError::new(
             "hc.resources",
             2,
-            format!("hc rewrite exceeds {MAX_PLAN_UNITS} units"),
+            format!("hc rewrite exceeds {MAX_SPLIT_COMMITS} units"),
         ));
     }
     let mut units = Vec::new();

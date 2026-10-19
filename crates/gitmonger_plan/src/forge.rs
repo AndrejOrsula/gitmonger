@@ -10,8 +10,7 @@ use gitmonger_vcs::{Error as InspectError, GitBackend};
 use serde::Serialize;
 use thiserror::Error;
 
-const MAX_OPTION_BYTES: usize = 16 * 1024;
-const MAX_RENDERED_TEXT_BYTES: usize = 128 * 1024 * 1024;
+use crate::limits::{MAX_FORGE_OPTION_BYTES, MAX_FORGE_OUTPUT_BYTES};
 
 /// Review-provider command syntax to print.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -414,7 +413,7 @@ fn append_command(
         })?;
     *rendered_text_bytes = rendered_text_bytes
         .checked_add(command_bytes)
-        .filter(|bytes| *bytes <= MAX_RENDERED_TEXT_BYTES)
+        .filter(|bytes| *bytes <= MAX_FORGE_OUTPUT_BYTES)
         .ok_or(ForgeError::Resources {
             message: "rendered forge output exceeds 128 MiB",
         })?;
@@ -423,17 +422,17 @@ fn append_command(
 }
 
 fn validate_options(options: &ForgeOptions) -> Result<(), ForgeError> {
-    if options.remote.len() > MAX_OPTION_BYTES {
+    if options.remote.len() > MAX_FORGE_OPTION_BYTES {
         return Err(ForgeError::Resources {
             message: "remote exceeds 16 KiB",
         });
     }
-    if options.base_branch.len() > MAX_OPTION_BYTES {
+    if options.base_branch.len() > MAX_FORGE_OPTION_BYTES {
         return Err(ForgeError::Resources {
             message: "base branch exceeds 16 KiB",
         });
     }
-    if options.branch_prefix.len() > MAX_OPTION_BYTES {
+    if options.branch_prefix.len() > MAX_FORGE_OPTION_BYTES {
         return Err(ForgeError::Resources {
             message: "branch prefix exceeds 16 KiB",
         });

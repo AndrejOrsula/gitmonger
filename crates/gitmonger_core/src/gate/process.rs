@@ -15,13 +15,7 @@ use thiserror::Error;
 
 use crate::process::{self as supervisor, Options};
 
-/// Maximum number of bytes retained from either gate output stream.
-///
-/// Excess bytes are drained and discarded, and the corresponding truncation
-/// flag in [`ProcessResult`] is set.  Keeping the bound per stream prevents a
-/// compiler diagnostic or a misbehaving command from growing memory without
-/// limit while both pipes are drained concurrently.
-pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+pub use crate::limits::MAX_CAPTURE_BYTES;
 
 /// Which captured output stream encountered a process error.
 pub use crate::process::Stream as ProcessStream;

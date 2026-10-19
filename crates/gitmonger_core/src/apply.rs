@@ -10,16 +10,13 @@ use gitmonger_vcs::write::{
 };
 use serde::Serialize;
 
+use crate::limits::{
+    MAX_DESCENDANT_COMMITS, MAX_DESCENDANT_IDENTITY_BYTES, MAX_DESCENDANT_MESSAGE_BYTES,
+    MAX_DESCENDANT_MESSAGE_TOTAL_BYTES, MAX_PROVENANCE_PLAN_BYTES, MAX_SCHEDULE_FILE_BYTES,
+};
 use crate::metadata::{CommitTimes, PreparedDates, Timestamp};
 use crate::util::{is_signature_header, same_non_signature_headers};
 use crate::{CheckReport, Finding, Plan, Severity, Summary, check_with_catalog, model};
-
-const DESCENDANT_LIMIT: usize = 4096;
-const DESCENDANT_MESSAGE_LIMIT: usize = 1024 * 1024;
-const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
-const DESCENDANT_IDENTITY_LIMIT: usize = 1024 * 1024;
-const PROVENANCE_BLOB_LIMIT: usize = 64 * 1024 * 1024;
-const SCHEDULE_FILE_LIMIT: usize = crate::resource::MAX_COMMIT_OBJECT_BYTES;
 
 /// Optional provenance trailer generated during replay.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -260,13 +257,13 @@ struct Prepared {
 }
 
 fn check_split_count(count: usize) -> Result<(), ApplyError> {
-    if count > crate::resource::MAX_SPLIT_COMMITS {
+    if count > crate::limits::MAX_SPLIT_COMMITS {
         return Err(ApplyError::new(
             "plan.resources",
             2,
             format!(
                 "plan exceeds {} split units",
-                crate::resource::MAX_SPLIT_COMMITS
+                crate::limits::MAX_SPLIT_COMMITS
             ),
         ));
     }
@@ -406,7 +403,7 @@ fn validate_descendants<B: VcsBackend>(
             "target is below HEAD but no validated descendant chain is available",
         ));
     };
-    if ids.is_empty() || ids.len() > DESCENDANT_LIMIT || ids.last() != Some(&original.oid) {
+    if ids.is_empty() || ids.len() > MAX_DESCENDANT_COMMITS || ids.last() != Some(&original.oid) {
         return Err(ApplyError::new(
             "repo.descendants",
             5,
@@ -429,11 +426,11 @@ fn validate_descendants<B: VcsBackend>(
                 format!("descendant {oid} is not a single-parent continuation of {parent}"),
             ));
         }
-        if record.message.len() > DESCENDANT_MESSAGE_LIMIT {
+        if record.message.len() > MAX_DESCENDANT_MESSAGE_BYTES {
             return Err(ApplyError::new(
                 "repo.resources",
                 5,
-                format!("descendant {oid} message exceeds {DESCENDANT_MESSAGE_LIMIT} bytes"),
+                format!("descendant {oid} message exceeds {MAX_DESCENDANT_MESSAGE_BYTES} bytes"),
             ));
         }
         total_message_bytes = total_message_bytes
@@ -441,22 +438,22 @@ fn validate_descendants<B: VcsBackend>(
             .ok_or_else(|| {
                 ApplyError::new("repo.resources", 5, "descendant message size overflow")
             })?;
-        if total_message_bytes > DESCENDANT_MESSAGE_TOTAL_LIMIT {
+        if total_message_bytes > MAX_DESCENDANT_MESSAGE_TOTAL_BYTES {
             return Err(ApplyError::new(
                 "repo.resources",
                 5,
-                format!("descendant messages exceed {DESCENDANT_MESSAGE_TOTAL_LIMIT} bytes"),
+                format!("descendant messages exceed {MAX_DESCENDANT_MESSAGE_TOTAL_BYTES} bytes"),
             ));
         }
-        if record.author.name.len() > DESCENDANT_IDENTITY_LIMIT
-            || record.author.email.len() > DESCENDANT_IDENTITY_LIMIT
-            || record.committer.name.len() > DESCENDANT_IDENTITY_LIMIT
-            || record.committer.email.len() > DESCENDANT_IDENTITY_LIMIT
+        if record.author.name.len() > MAX_DESCENDANT_IDENTITY_BYTES
+            || record.author.email.len() > MAX_DESCENDANT_IDENTITY_BYTES
+            || record.committer.name.len() > MAX_DESCENDANT_IDENTITY_BYTES
+            || record.committer.email.len() > MAX_DESCENDANT_IDENTITY_BYTES
         {
             return Err(ApplyError::new(
                 "repo.resources",
                 5,
-                format!("descendant {oid} identity exceeds {DESCENDANT_IDENTITY_LIMIT} bytes"),
+                format!("descendant {oid} identity exceeds {MAX_DESCENDANT_IDENTITY_BYTES} bytes"),
             ));
         }
         let record_bytes = crate::resource::record_bytes(&record)
@@ -514,12 +511,12 @@ fn check_publication<B: VcsBackend>(
 fn canonical_plan_text(plan: &Plan) -> Result<String, ApplyError> {
     let text = model::to_toml(plan)
         .map_err(|error| ApplyError::new("plan.schema", 2, error.to_string()))?;
-    if text.len() > PROVENANCE_BLOB_LIMIT {
+    if text.len() > MAX_PROVENANCE_PLAN_BYTES {
         return Err(ApplyError::new(
             "repo.resources",
             5,
             format!(
-                "canonical plan provenance has {} bytes; limit is {PROVENANCE_BLOB_LIMIT} bytes",
+                "canonical plan provenance has {} bytes; limit is {MAX_PROVENANCE_PLAN_BYTES} bytes",
                 text.len()
             ),
         ));
@@ -570,7 +567,7 @@ fn read_schedule(path: &Path) -> Result<String, String> {
     let mut chunk = [0; 8192];
 
     loop {
-        let remaining = SCHEDULE_FILE_LIMIT + 1 - bytes.len();
+        let remaining = MAX_SCHEDULE_FILE_BYTES + 1 - bytes.len();
         let read_len = remaining.min(chunk.len());
         let count = file
             .read(&mut chunk[..read_len])
@@ -585,9 +582,9 @@ fn read_schedule(path: &Path) -> Result<String, String> {
             )
         })?;
         bytes.extend_from_slice(&chunk[..count]);
-        if bytes.len() > SCHEDULE_FILE_LIMIT {
+        if bytes.len() > MAX_SCHEDULE_FILE_BYTES {
             return Err(format!(
-                "schedule {} exceeds {SCHEDULE_FILE_LIMIT}-byte limit",
+                "schedule {} exceeds {MAX_SCHEDULE_FILE_BYTES}-byte limit",
                 path.display()
             ));
         }
@@ -1262,7 +1259,7 @@ fn ensure_plan_budget<B: VcsBackend>(
 ) -> Result<(), ApplyError> {
     let retained = retained_output_bytes(prepared, series)?;
     let mut current_oid = plan_oid.to_owned();
-    for _ in 0..crate::resource::MAX_PROVENANCE_COMMITS {
+    for _ in 0..crate::limits::MAX_PROVENANCE_COMMITS {
         let current = backend
             .read_commit(&current_oid)
             .map_err(ApplyError::backend)?;
@@ -1288,7 +1285,7 @@ fn ensure_plan_budget<B: VcsBackend>(
         5,
         format!(
             "provenance parent chain does not reach {target} within {} commits",
-            crate::resource::MAX_PROVENANCE_COMMITS
+            crate::limits::MAX_PROVENANCE_COMMITS
         ),
     ))
 }
@@ -2314,7 +2311,7 @@ mod tests {
 
     #[test]
     fn slot_reservation_fills_a_prefix_up_to_the_ref_limit() {
-        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
         let (fixture, _, result) = apply_with_run_refs("refs/gitmonger/run/main/", limit - 1, &[]);
         let repository = fixture.fixture().repository();
         let report = result.expect("apply below the ref limit");
@@ -2330,7 +2327,7 @@ mod tests {
 
     #[test]
     fn slot_reservation_refuses_a_full_prefix_across_branches() {
-        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
         for (count, symbolic) in [
             (limit, &[][..]),
             (limit - 1, &["refs/gitmonger/run/other/link"][..]),
@@ -2361,7 +2358,7 @@ mod tests {
 
     #[test]
     fn slot_reservation_refuses_more_branch_refs_than_the_limit() {
-        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
         let (fixture, source, result) =
             apply_with_run_refs("refs/gitmonger/run/main/", limit + 1, &[]);
         let repository = fixture.fixture().repository();

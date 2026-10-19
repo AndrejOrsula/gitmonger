@@ -10,6 +10,10 @@ use gitmonger_vcs::{Snapshot, Storage, VcsBackend, Writer};
 use serde::Serialize;
 
 use crate::hunks::Catalog;
+use crate::limits::{
+    MAX_ORDER_EDGE_PATH_BYTES, MAX_ORDER_GRAPH_EDGES, MAX_PLAN_ASSIGNMENTS, MAX_PLAN_PATH_BYTES,
+    MAX_SPLIT_COMMITS,
+};
 use crate::{CheckReport, Finding, Plan, Severity, Summary};
 
 /// Repository or resource failure during dependency analysis.
@@ -133,7 +137,7 @@ impl Analysis {
     /// Returns a resource error if the bounded unit graph cannot be allocated.
     pub fn report(&self, plan: &Plan) -> Result<OrderReport, OrderError> {
         check_plan_bounds(plan)?;
-        if plan.units.len() > 100_000 {
+        if plan.units.len() > MAX_SPLIT_COMMITS {
             return Err(OrderError::new(
                 "order.resources",
                 "plan exceeds 100000 units",
@@ -241,7 +245,7 @@ fn check_plan_bounds(plan: &Plan) -> Result<(), OrderError> {
                 .checked_add(path.len())
                 .ok_or_else(|| resources("assignment path text overflow"))?;
         }
-        if assignments > 1_000_000 || path_bytes > 64 * 1024 * 1024 {
+        if assignments > MAX_PLAN_ASSIGNMENTS || path_bytes > MAX_PLAN_PATH_BYTES {
             return Err(resources(
                 "plan exceeds one million assignments or 64 MiB of assignment path text",
             ));
@@ -272,7 +276,7 @@ fn unit_edges(
                 } else {
                     (*prerequisite, *consumer)
                 };
-                if edges.len() >= 1_000_000 {
+                if edges.len() >= MAX_ORDER_GRAPH_EDGES {
                     return Err(OrderError::new(
                         "order.resources",
                         "dependency graph exceeds one million edges",
@@ -282,7 +286,7 @@ fn unit_edges(
                     .checked_add(dependency.consumer.len())
                     .and_then(|bytes| bytes.checked_add(dependency.prerequisite.len()))
                     .ok_or_else(|| resources("unit edge path text overflow"))?;
-                if path_bytes > 64 * 1024 * 1024 {
+                if path_bytes > MAX_ORDER_EDGE_PATH_BYTES {
                     return Err(resources("unit edge path text exceeds 64 MiB"));
                 }
                 edges.insert(OrderEdge {

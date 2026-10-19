@@ -14,10 +14,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::check;
+use crate::limits::MAX_EXPLAIN_BLOB_BYTES;
 use crate::model::{Plan, Unit};
 use crate::{Finding, Summary};
-
-const MAX_ENDPOINT_BYTES: usize = 16 * 1024 * 1024;
 
 /// A read-only explanation of a plan and its file-level diff statistics.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -278,7 +277,7 @@ fn read_entry<B: VcsBackend>(
     entry
         .map(|entry| {
             backend
-                .read_blob_bounded(&entry.oid, MAX_ENDPOINT_BYTES)
+                .read_blob_bounded(&entry.oid, MAX_EXPLAIN_BLOB_BYTES)
                 .map_err(ExplainError::backend)
         })
         .transpose()

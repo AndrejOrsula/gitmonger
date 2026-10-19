@@ -13,8 +13,14 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::check::{Finding, Severity, Summary};
+#[cfg(test)]
+use crate::limits::MAX_COMMIT_OBJECT_BYTES;
+use crate::limits::{
+    MAX_DESCENDANT_COMMITS, MAX_OUTPUT_COMMITS, MAX_PROVENANCE_PLAN_BYTES,
+    MAX_REPEATED_TEXT_BLOB_BYTES, MAX_SPLIT_COMMITS, MAX_TREE_ENTRY_VISITS,
+    MAX_TREE_EVIDENCE_BYTES, MAX_TREE_OBJECT_BYTES,
+};
 use crate::model::{self, Plan, PlanFormat};
-use crate::resource::MAX_SPLIT_COMMITS;
 use crate::signature::{SignatureDisposition, classify_verify_signature};
 use crate::util::same_non_signature_headers;
 use gitmonger_vcs::inspect::{RangeSyntax, range_syntax};
@@ -25,19 +31,6 @@ use gitmonger_vcs::{
 mod repeated_text;
 
 const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
-const MAX_DESCENDANT_COMMITS: usize = 4096;
-const MAX_OUTPUT_COMMITS: usize = MAX_SPLIT_COMMITS + MAX_DESCENDANT_COMMITS;
-#[cfg(test)]
-const MAX_COMMIT_OBJECT_BYTES: usize = crate::resource::MAX_COMMIT_OBJECT_BYTES;
-const PROVENANCE_BLOB_LIMIT: usize = crate::resource::MAX_RETAINED_COMMIT_BYTES;
-const REPEATED_ENDPOINT_BLOB_LIMIT: usize = 16 * 1024 * 1024;
-/// Maximum uncompressed bytes admitted for one foreign tree object.
-const MAX_TREE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum tree entries visited while comparing one pair of foreign trees.
-const MAX_TREE_ENTRY_VISITS: usize = 1_000_000;
-/// Maximum estimated bytes for retained evidence or one comparison's temporary
-/// tree evidence; the combined peak is checked before materialization.
-const MAX_TREE_EVIDENCE_BYTES: usize = 256 * 1024 * 1024;
 const TREE_EVIDENCE_OVERHEAD: usize = 32;
 
 /// Options controlling foreign-history verification.
@@ -880,7 +873,7 @@ fn read_plan_from_receipt<B: VcsBackend>(
         return Err("receipt tree must contain exactly one regular plan.toml".to_owned());
     }
     let bytes = backend
-        .read_blob_bounded(&entry.oid, PROVENANCE_BLOB_LIMIT)
+        .read_blob_bounded(&entry.oid, MAX_PROVENANCE_PLAN_BYTES)
         .map_err(|error| format!("receipt plan.toml is unreadable: {error}"))?;
     let text = std::str::from_utf8(&bytes)
         .map_err(|error| format!("receipt plan.toml is not UTF-8: {error}"))?;
@@ -1783,10 +1776,10 @@ fn audit_coverage<B: VcsBackend>(
         let base_bytes = read_entry_bytes(
             backend,
             source.before.as_ref(),
-            REPEATED_ENDPOINT_BLOB_LIMIT,
+            MAX_REPEATED_TEXT_BLOB_BYTES,
         )?;
         let target_bytes =
-            read_entry_bytes(backend, source.after.as_ref(), REPEATED_ENDPOINT_BLOB_LIMIT)?;
+            read_entry_bytes(backend, source.after.as_ref(), MAX_REPEATED_TEXT_BLOB_BYTES)?;
         // A hunk subset can add target content before removing base content.
         // Bound intermediate reads by both endpoints, not either one alone.
         let intermediate_limit = base_bytes
@@ -2192,7 +2185,7 @@ fn audit_provenance<B: VcsBackend>(
         append_plan_drift(findings, drift);
         return Ok(());
     };
-    let bytes = match backend.read_blob_bounded(&plan_entry.oid, PROVENANCE_BLOB_LIMIT) {
+    let bytes = match backend.read_blob_bounded(&plan_entry.oid, MAX_PROVENANCE_PLAN_BYTES) {
         Ok(bytes) => bytes,
         Err(error) => {
             drift.push(format!("plan.toml blob is unreadable: {error}"));

@@ -16,17 +16,16 @@ use gitmonger_vcs::{OwnerState, inspect_lock, remove_stale_lock};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::limits::{
+    MAX_DESCENDANT_COMMITS, MAX_DESCENDANT_MESSAGE_BYTES, MAX_DESCENDANT_MESSAGE_TOTAL_BYTES,
+    MAX_PROVENANCE_PLAN_BYTES, MAX_PROVENANCE_TREE_BYTES,
+};
 use crate::util::same_non_signature_headers;
 use crate::{Finding, PlanFormat, Severity, check_with_catalog, model};
 
 pub(crate) const BACKUP_PREFIX: &str = "refs/gitmonger/backup/";
 pub(crate) const RUN_PREFIX: &str = "refs/gitmonger/run/";
 pub(crate) const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
-const DESCENDANT_LIMIT: usize = 4096;
-const DESCENDANT_MESSAGE_LIMIT: usize = 1024 * 1024;
-const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
-const PROVENANCE_BLOB_LIMIT: usize = 64 * 1024 * 1024;
-const PROVENANCE_TREE_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Error returned by [`undo`], [`backups`] and [`unlock`].
 #[derive(Debug, Error)]
@@ -717,7 +716,7 @@ fn completed<B: VcsBackend>(
         .tree_of(&plan_oid)
         .map_err(|error| error.to_string())?;
     let tree = backend
-        .read_tree_bounded(&plan_tree, PROVENANCE_TREE_LIMIT)
+        .read_tree_bounded(&plan_tree, MAX_PROVENANCE_TREE_BYTES)
         .map_err(|error| error.to_string())?;
     let Some((_, plan_entry)) = tree.iter().find(|(path, _)| path == "plan.toml") else {
         return Err("provenance tree has no plan.toml entry".to_owned());
@@ -726,7 +725,7 @@ fn completed<B: VcsBackend>(
         return Err("provenance tree has unexpected entries".to_owned());
     }
     let plan_text = backend
-        .read_blob_bounded(&plan_entry.oid, PROVENANCE_BLOB_LIMIT)
+        .read_blob_bounded(&plan_entry.oid, MAX_PROVENANCE_PLAN_BYTES)
         .map_err(|error| error.to_string())?;
     let plan_text = std::str::from_utf8(&plan_text)
         .map_err(|error| format!("plan provenance is not UTF-8: {error}"))?;
@@ -861,7 +860,7 @@ fn completed_reparent<B: VcsBackend>(
 
 fn read_plan_from_tree<B: VcsBackend>(backend: &B, tree_oid: &str) -> Result<crate::Plan, String> {
     let tree = backend
-        .read_tree_bounded(tree_oid, PROVENANCE_TREE_LIMIT)
+        .read_tree_bounded(tree_oid, MAX_PROVENANCE_TREE_BYTES)
         .map_err(|error| error.to_string())?;
     if tree.len() != 1 {
         return Err("provenance tree must contain exactly one entry".to_owned());
@@ -873,7 +872,7 @@ fn read_plan_from_tree<B: VcsBackend>(backend: &B, tree_oid: &str) -> Result<cra
         return Err("provenance tree must contain exactly one regular plan.toml".to_owned());
     }
     let text = backend
-        .read_blob_bounded(&entry.oid, PROVENANCE_BLOB_LIMIT)
+        .read_blob_bounded(&entry.oid, MAX_PROVENANCE_PLAN_BYTES)
         .map_err(|error| error.to_string())?;
     let text = std::str::from_utf8(&text)
         .map_err(|error| format!("plan provenance is not UTF-8: {error}"))?;
@@ -895,13 +894,13 @@ fn source_suffix<B: VcsBackend>(
         .map_err(|error| error.to_string())?;
     let mut reverse = Vec::new();
     reverse
-        .try_reserve(DESCENDANT_LIMIT)
+        .try_reserve(MAX_DESCENDANT_COMMITS)
         .map_err(|error| format!("source descendant suffix allocation failed: {error}"))?;
     let mut total_message_bytes = 0usize;
     let mut seen = BTreeSet::new();
     while current.oid != target {
         checked_record_bytes(&current)?;
-        if reverse.len() >= DESCENDANT_LIMIT {
+        if reverse.len() >= MAX_DESCENDANT_COMMITS {
             return Err("source descendant suffix exceeds safety bound".to_owned());
         }
         if !seen.insert(current.oid.clone()) {
@@ -913,18 +912,18 @@ fn source_suffix<B: VcsBackend>(
                 current.oid
             ));
         }
-        if current.message.len() > DESCENDANT_MESSAGE_LIMIT {
+        if current.message.len() > MAX_DESCENDANT_MESSAGE_BYTES {
             return Err(format!(
-                "source descendant {} message exceeds {DESCENDANT_MESSAGE_LIMIT} bytes",
+                "source descendant {} message exceeds {MAX_DESCENDANT_MESSAGE_BYTES} bytes",
                 current.oid
             ));
         }
         total_message_bytes = total_message_bytes
             .checked_add(current.message.len())
             .ok_or_else(|| "source descendant message size overflow".to_owned())?;
-        if total_message_bytes > DESCENDANT_MESSAGE_TOTAL_LIMIT {
+        if total_message_bytes > MAX_DESCENDANT_MESSAGE_TOTAL_BYTES {
             return Err(format!(
-                "source descendant messages exceed {DESCENDANT_MESSAGE_TOTAL_LIMIT} bytes"
+                "source descendant messages exceed {MAX_DESCENDANT_MESSAGE_TOTAL_BYTES} bytes"
             ));
         }
         let parent = current
@@ -1184,7 +1183,7 @@ fn commit_message(unit: &crate::Unit) -> String {
 
 fn reaches<B: VcsBackend>(backend: &B, start: &str, target: &str) -> Result<bool, String> {
     let mut current_oid = start.to_owned();
-    for _ in 0..crate::resource::MAX_PROVENANCE_COMMITS {
+    for _ in 0..crate::limits::MAX_PROVENANCE_COMMITS {
         let current = backend
             .read_commit(&current_oid)
             .map_err(|error| error.to_string())?;
@@ -1211,7 +1210,7 @@ fn reaches<B: VcsBackend>(backend: &B, start: &str, target: &str) -> Result<bool
     }
     Err(format!(
         "provenance parent chain exceeds {}-commit safety bound",
-        crate::resource::MAX_PROVENANCE_COMMITS
+        crate::limits::MAX_PROVENANCE_COMMITS
     ))
 }
 
@@ -1870,7 +1869,7 @@ mod tests {
         if !error.contains("bounded provenance read rejected") {
             return Err("bounded provenance error detail was lost".into());
         }
-        if backend.bounded_limit.get() != super::PROVENANCE_BLOB_LIMIT {
+        if backend.bounded_limit.get() != super::MAX_PROVENANCE_PLAN_BYTES {
             return Err("bounded provenance limit was not propagated".into());
         }
         let Err(error) = super::read_plan_from_tree(&backend, &provenance_tree) else {
@@ -2215,7 +2214,7 @@ mod tests {
 
     #[test]
     fn backups_and_undo_accept_exactly_the_ref_limit() -> Result {
-        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
         let (fixture, applied) = applied_with_run_refs(limit)?;
         let repository = fixture.fixture().repository();
 
@@ -2238,7 +2237,7 @@ mod tests {
 
     #[test]
     fn backups_and_undo_refuse_more_refs_than_the_limit() -> Result {
-        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
         let (fixture, applied) = applied_with_run_refs(limit + 1)?;
         let repository = fixture.fixture().repository();
         let check = |error: &super::AdminError, operation: &str| -> Result {

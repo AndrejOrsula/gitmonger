@@ -5,7 +5,7 @@ use gitmonger_fixtures::{BlobFixture, GitRepository, blob_fixture};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
-const COMMIT_LIMIT: usize = crate::resource::MAX_COMMIT_OBJECT_BYTES;
+const COMMIT_LIMIT: usize = crate::limits::MAX_COMMIT_OBJECT_BYTES;
 
 fn fixture_plan(fixture: &BlobFixture) -> Plan {
     let mut plan =
@@ -44,7 +44,7 @@ fn unit_count_limit_precedes_repository_inspection_and_replay() {
     let repository = fixture.fixture().repository();
     let mut plan = fixture_plan(&fixture);
     let unit = plan.units.first().expect("fixture unit").clone();
-    plan.units = vec![unit; crate::resource::MAX_SPLIT_COMMITS + 1];
+    plan.units = vec![unit; crate::limits::MAX_SPLIT_COMMITS + 1];
     plan.meta.target = "missing-target".to_owned();
     let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
     let Err(error) = prepare(&backend, repository.path(), &plan, &ApplyOptions::default()) else {
@@ -116,7 +116,7 @@ fn provenance_budget_requires_single_parent_ancestry_to_the_source() {
 fn provenance_depth_accepts_the_boundary_and_rejects_exhaustion() {
     let (_fixture, mut backend, prepared, series) = prepared_series();
     let mut current = prepared.snapshot.target.clone();
-    for _ in 0..crate::resource::MAX_PROVENANCE_COMMITS {
+    for _ in 0..crate::limits::MAX_PROVENANCE_COMMITS {
         current = backend
             .store_plan(&current, "plan", &prepared.runner)
             .expect("bounded provenance chain");

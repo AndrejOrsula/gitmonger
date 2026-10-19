@@ -13,9 +13,8 @@ use gitmonger_core::hunks::Catalog;
 use gitmonger_core::order::{Analysis, OrderError, PathDependency};
 use gitmonger_core::{CheckReport, Finding, Hunk, MessageStyle, Plan, Unit, check_with_catalog};
 
+use crate::limits::MAX_DEP_ATOMS;
 use crate::{BUILT_IN_COUPLES, DraftPlan, PlanContext, PlannerBackend};
-
-const MAX_ATOMS: usize = 100_000;
 
 /// A dependency strategy result containing the plan and its read-only report.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -199,7 +198,7 @@ fn push_atom(
     path_atoms: &mut BTreeMap<String, Vec<usize>>,
     atom: Atom,
 ) -> Result<(), OrderError> {
-    if atoms.len() >= MAX_ATOMS {
+    if atoms.len() >= MAX_DEP_ATOMS {
         return Err(resource("dependency atom count exceeds 100000"));
     }
     atoms.try_reserve(1).map_err(resource_display)?;
@@ -531,7 +530,7 @@ struct DisjointSets {
 
 impl DisjointSets {
     fn new(length: usize) -> Result<Self, OrderError> {
-        if length > MAX_ATOMS {
+        if length > MAX_DEP_ATOMS {
             return Err(resource("dependency atom count exceeds 100000"));
         }
         let mut parent = Vec::new();

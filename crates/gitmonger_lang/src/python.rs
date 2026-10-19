@@ -88,7 +88,7 @@ fn insert_dynamic_name(
     binding: &str,
     member: &str,
 ) -> Result<(), ExtractError> {
-    if names.len() >= crate::MAX_NODES {
+    if names.len() >= crate::limits::MAX_NODES {
         return Err(resource("too many Python dynamic import aliases"));
     }
     let length = if member.is_empty() {
@@ -100,7 +100,7 @@ fn insert_dynamic_name(
             .and_then(|length| length.checked_add(member.len()))
             .ok_or_else(|| resource("Python import alias length overflow"))?
     };
-    if length > crate::MAX_ITEM_TEXT_BYTES {
+    if length > crate::limits::MAX_ITEM_TEXT_BYTES {
         return Err(resource("Python import alias exceeds 16 KiB"));
     }
     let mut name = String::new();
@@ -121,10 +121,10 @@ fn insert_dynamic_name(
 pub(crate) fn module_scope_exports(
     bytes: &[u8],
 ) -> Result<Option<crate::PythonModuleExports>, ExtractError> {
-    if bytes.len() > crate::MAX_SOURCE_BYTES {
+    if bytes.len() > crate::limits::MAX_SOURCE_BYTES {
         return Err(ExtractError::SourceTooLarge {
             actual: bytes.len(),
-            limit: crate::MAX_SOURCE_BYTES,
+            limit: crate::limits::MAX_SOURCE_BYTES,
         });
     }
     std::str::from_utf8(bytes).map_err(|error| ExtractError::InvalidUtf8 {
@@ -233,7 +233,7 @@ fn contains_dynamic_construct(node: Node<'_>) -> bool {
     let mut visited = 0_usize;
     while let Some(current) = pending.pop() {
         visited = visited.saturating_add(1);
-        if visited > crate::MAX_NODES {
+        if visited > crate::limits::MAX_NODES {
             return true;
         }
         if current.kind() == "lambda" {
@@ -277,7 +277,7 @@ fn is_static_binding_pattern(node: Node<'_>) -> bool {
     let mut visited = 0_usize;
     while let Some(current) = pending.pop() {
         visited = visited.saturating_add(1);
-        if visited > crate::MAX_NODES {
+        if visited > crate::limits::MAX_NODES {
             return false;
         }
         match current.kind() {
@@ -404,7 +404,7 @@ fn collect_binding_pattern(
         visited = visited
             .checked_add(1)
             .ok_or_else(|| resource("Python binding pattern node count overflowed"))?;
-        if visited > crate::MAX_NODES {
+        if visited > crate::limits::MAX_NODES {
             return Err(resource("Python binding pattern exceeds one million nodes"));
         }
         match current.kind() {
@@ -442,20 +442,20 @@ fn insert_relative_submodule(
     module: Node<'_>,
     bytes: &[u8],
 ) -> Result<(), ExtractError> {
-    if submodules.len() >= crate::MAX_OUTPUT_ITEMS {
+    if submodules.len() >= crate::limits::MAX_OUTPUT_ITEMS {
         return Err(resource("too many Python package exports"));
     }
     let binding = node_text(binding, bytes)?;
     let module = node_text(module, bytes)?;
     for name in [binding, module] {
-        if name.len() > crate::MAX_ITEM_TEXT_BYTES {
+        if name.len() > crate::limits::MAX_ITEM_TEXT_BYTES {
             return Err(resource("Python package export name exceeds 16 KiB"));
         }
         *export_text_bytes = export_text_bytes
             .checked_add(name.len())
             .ok_or_else(|| resource("Python package export text overflow"))?;
     }
-    if *export_text_bytes > crate::MAX_OUTPUT_TEXT_BYTES {
+    if *export_text_bytes > crate::limits::MAX_OUTPUT_TEXT_BYTES {
         return Err(resource("Python package export text exceeds 64 MiB"));
     }
     submodules
@@ -473,16 +473,16 @@ fn insert_export_text(
     export_text_bytes: &mut usize,
     name: &str,
 ) -> Result<(), ExtractError> {
-    if name.len() > crate::MAX_ITEM_TEXT_BYTES {
+    if name.len() > crate::limits::MAX_ITEM_TEXT_BYTES {
         return Err(resource("Python package export name exceeds 16 KiB"));
     }
-    if exports.len() >= crate::MAX_OUTPUT_ITEMS {
+    if exports.len() >= crate::limits::MAX_OUTPUT_ITEMS {
         return Err(resource("too many Python package exports"));
     }
     *export_text_bytes = export_text_bytes
         .checked_add(name.len())
         .ok_or_else(|| resource("Python package export text overflow"))?;
-    if *export_text_bytes > crate::MAX_OUTPUT_TEXT_BYTES {
+    if *export_text_bytes > crate::limits::MAX_OUTPUT_TEXT_BYTES {
         return Err(resource("Python package export text exceeds 64 MiB"));
     }
     exports
@@ -541,7 +541,7 @@ fn from_import(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
             .checked_add(name.len())
             .and_then(|length| length.checked_add(1))
             .ok_or_else(|| resource("Python module name length overflow"))?;
-        if length > crate::MAX_ITEM_TEXT_BYTES {
+        if length > crate::limits::MAX_ITEM_TEXT_BYTES {
             return Err(resource("Python module name exceeds 16 KiB"));
         }
         let mut candidate = String::new();
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn import_output_uses_the_shared_item_bound() {
-        let source = "import member\n".repeat(crate::MAX_OUTPUT_ITEMS + 1);
+        let source = "import member\n".repeat(crate::limits::MAX_OUTPUT_ITEMS + 1);
         assert!(matches!(
             extract_deps("many.py", source.as_bytes()),
             Err(ExtractError::Resource { .. })

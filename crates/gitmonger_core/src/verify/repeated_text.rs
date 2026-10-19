@@ -9,9 +9,7 @@ use std::mem::size_of;
 use gitmonger_vcs::{DiffError, TextEdit, line_edits};
 
 use super::{VerifyError, allocation_error};
-
-const MAX_CANDIDATES: usize = 4096;
-const MAX_PROOF_BYTES: usize = 256 * 1024 * 1024;
+use crate::limits::{MAX_REPEATED_TEXT_CANDIDATES, MAX_REPEATED_TEXT_PROOF_BYTES};
 
 struct Piece<'a> {
     unchanged: &'a [u8],
@@ -72,7 +70,7 @@ impl<'a> CanonicalAudit<'a> {
             }
         };
         let words = edits.len().div_ceil(64);
-        let limit = candidate_limit(edits.len(), words, MAX_PROOF_BYTES)?;
+        let limit = candidate_limit(edits.len(), words, MAX_REPEATED_TEXT_PROOF_BYTES)?;
         let (pieces, tail) = pieces(before, after, &edits)?;
         drop(edits);
         let mut selected = Vec::new();
@@ -173,7 +171,7 @@ fn candidate_limit(hunks: usize, words: usize, budget: usize) -> Result<usize, V
         .ok_or_else(proof_limit_error)?;
     let candidates = budget
         .checked_sub(layout)
-        .map(|remaining| (remaining / pair).min(MAX_CANDIDATES))
+        .map(|remaining| (remaining / pair).min(MAX_REPEATED_TEXT_CANDIDATES))
         .filter(|&limit| limit > 0)
         .ok_or_else(proof_limit_error)?;
     Ok(candidates)
@@ -217,7 +215,7 @@ mod tests;
 fn proof_limit_error() -> VerifyError {
     VerifyError::Resources {
         message: format!(
-            "canonical hunk proof exceeds {MAX_CANDIDATES} candidates or {MAX_PROOF_BYTES} accounted bytes"
+            "canonical hunk proof exceeds {MAX_REPEATED_TEXT_CANDIDATES} candidates or {MAX_REPEATED_TEXT_PROOF_BYTES} accounted bytes"
         ),
     }
 }

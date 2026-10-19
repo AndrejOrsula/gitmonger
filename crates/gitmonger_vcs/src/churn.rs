@@ -13,31 +13,12 @@ use thiserror::Error as ThisError;
 
 use crate::{BackendError, ChangedEntry, Storage, VcsBackend, Writer};
 
-/// Maximum number of historical first-parent commits inspected.
-pub const MAX_HISTORY_COMMITS: usize = 128;
-/// Maximum number of net endpoint changed paths retained in evidence.
-pub const MAX_CHANGED_PATHS: usize = 1_000;
-/// Maximum number of distinct historical co-change pairs retained.
-pub const MAX_COCHANGE_PAIRS: usize = 1_000_000;
-/// Maximum number of historical path-pair observations retained.
-pub const MAX_COCHANGE_OBSERVATIONS: usize = 1_000_000;
-/// Maximum bytes of historical commit-id text retained for co-change evidence.
-pub const MAX_COCHANGE_OID_TEXT_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum bytes of source blobs read for base-side blame.
-pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum aggregate bytes of historical blobs preflight for base-side blame.
-pub const MAX_BLAME_HISTORY_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum bytes of one historical tree object examined for churn.
-pub const MAX_HISTORY_TREE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum aggregate bytes of distinct historical tree objects examined for churn.
-pub const MAX_HISTORY_TREE_TOTAL_BYTES: usize = 256 * 1024 * 1024;
-/// Maximum historical tree entries decoded while probing selected paths.
-pub const MAX_HISTORY_TREE_VISITS: usize = 1_000_000;
-/// Maximum bytes of retained repository-relative path text.
-pub const MAX_PATH_TEXT_BYTES: usize = 16 * 1024 * 1024;
-
-const MAX_ORIGINS_PER_PATH: usize = MAX_HISTORY_COMMITS;
-const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
+pub use crate::limits::{
+    MAX_BLAME_HISTORY_BYTES, MAX_CHANGED_PATHS, MAX_COCHANGE_OBSERVATIONS,
+    MAX_COCHANGE_OID_TEXT_BYTES, MAX_COCHANGE_PAIRS, MAX_HISTORY_COMMITS, MAX_HISTORY_TREE_BYTES,
+    MAX_HISTORY_TREE_TOTAL_BYTES, MAX_HISTORY_TREE_VISITS, MAX_PATH_TEXT_BYTES, MAX_SOURCE_BYTES,
+};
+use crate::limits::{MAX_COMMIT_BYTES, MAX_ORIGINS_PER_PATH};
 
 /// One bounded base-side origin set for a net changed path.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
