@@ -44,7 +44,10 @@ tempfile = "3.22"
 thiserror = "2.0"
 toml = "0.9"
 tracing = "0.1"
-tracing-subscriber = "0.3"
+# The command-line binary's stderr log subscriber. Level and `target=level`
+# filters come from `filter::Targets`, so `env-filter` and its regex stack stay
+# out; `ansi` colours terminal output.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std"] }
 # repository moves its tree-sitter runtime line, open an issue in the other in
 # the same change.
 tree-sitter = "0.27"

@@ -10,10 +10,14 @@ use std::process::{Command, Output};
 use gitmonger_fixtures::GitRepository;
 use serde_json::{Value, json};
 
+/// Run gitmonger without inherited log filters, so stderr carries findings
+/// only.
 fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_gitmonger"))
         .current_dir(repository)
         .args(args)
+        .env_remove("GITMONGER_LOG")
+        .env_remove("RUST_LOG")
         .output()
 }
 

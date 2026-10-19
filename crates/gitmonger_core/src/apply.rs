@@ -217,6 +217,10 @@ pub fn apply(
     plan: &Plan,
     options: &ApplyOptions,
 ) -> Result<ApplyReport, ApplyError> {
+    // Each phase opens an `info` span inside this one for the binary's stderr
+    // log: `prepare`, `build`, `gate`, `publish` and, after a failed
+    // persistent run, `cleanup`.
+    let _apply = tracing::info_span!("apply", write = options.write).entered();
     let storage = if options.write {
         Storage::Persistent
     } else {
@@ -274,6 +278,7 @@ fn prepare<B: VcsBackend>(
     plan: &Plan,
     options: &ApplyOptions,
 ) -> Result<Prepared, ApplyError> {
+    let _prepare = tracing::info_span!("prepare").entered();
     check_split_count(plan.units.len())?;
     if let Some(gate) = &options.gate {
         crate::gate::process::validate_argv(&gate.argv)
@@ -816,6 +821,7 @@ fn run_gate<B: VcsBackend>(
     let Some(options) = options.gate.as_ref().filter(|_| options.write) else {
         return Ok(None);
     };
+    let _gate = tracing::info_span!("gate").entered();
     let mut commits = Vec::new();
     let count = series
         .commits
@@ -1074,6 +1080,7 @@ fn build_series<B: VcsBackend>(
     clock: &mut impl FnMut() -> Result<Timestamp, String>,
     before_commit: &mut impl FnMut(usize, &mut CommitSpec),
 ) -> Result<Series, ApplyError> {
+    let _build = tracing::info_span!("build").entered();
     let (commits, parent, mut retained_commit_bytes) =
         build_split_prefix(backend, prepared, options, run_ref, clock, before_commit)?;
     let split_tree = backend.tree_of(&parent).map_err(ApplyError::backend)?;
@@ -1400,6 +1407,7 @@ fn publish_series<B: VcsBackend>(
     run_ref: Option<&str>,
     allowed_untracked: &[PathBuf],
 ) -> Result<PublishedSeries, ApplyError> {
+    let _publish = tracing::info_span!("publish").entered();
     assert_current(backend, branch, &prepared.original.oid, allowed_untracked)?;
     let plan_name = format!("refs/gitmonger/plans/{}", prepared.snapshot.target);
     let previous = backend.ref_value(&plan_name).map_err(ApplyError::backend)?;
@@ -1481,6 +1489,7 @@ fn cleanup_failed_run<B: VcsBackend>(
     run: String,
     error: &mut ApplyError,
 ) {
+    let _cleanup = tracing::info_span!("cleanup").entered();
     let run_head = match backend.ref_value(&run) {
         Ok(Some(head)) => {
             error.run_ref = Some(run);

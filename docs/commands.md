@@ -237,9 +237,10 @@ For eligible direct Cargo `check`, `test` and `build` gates, Gitmonger points
 private per-session build directory. Sequential gate stages reuse it, then
 Gitmonger removes it when the session ends. Cargo config and inherited
 directory choices are overridden for these gates, so expect cold builds and
-the added build time. If the authored argv includes `--target-dir` or
-`--config`, Gitmonger runs it unchanged and Rust source-reachability evidence
-is incomplete (`gate.unprobed`).
+the added build time. If the directory cannot be removed, Gitmonger logs a
+warning with its path on stderr; delete it by hand. If the authored argv
+includes `--target-dir` or `--config`, Gitmonger runs it unchanged and Rust
+source-reachability evidence is incomplete (`gate.unprobed`).
 
 ### Gates and signatures
 
@@ -473,3 +474,18 @@ one versioned result envelope to stdout and diagnostics to stderr. The envelope
 contains `schema`, `command`, `ok`, `findings` and `summary`; `plan` also
 contains a `plan` payload. Exit status remains authoritative. Clap help and
 version output stay plain text even with `--format json`.
+
+Diagnostic logs go to stderr only, so they never change stdout or the JSON
+envelope. `GITMONGER_LOG` sets the log filter and overrides `RUST_LOG`; when
+both are unset or empty, Gitmonger logs warnings only (`warn`). A filter is a
+comma-separated list of `level` and `target=level` directives, such as `info`
+or `warn,gitmonger_core=debug`; levels are `off`, `error`, `warn`, `info`,
+`debug` and `trace`, and a target matches by prefix. Without a bare level,
+targets that no directive names are silent. Span filters, written
+`target[span]=level` in some Rust tools, are not recognised. An invalid value
+never stops a command: the filter falls back to `warn`, without reading
+`RUST_LOG`, and one warning names the ignored variable. `info` shows the apply
+phases `prepare`, `build`, `gate`, `publish` and `cleanup`, with their
+durations when each closes; `debug` adds subprocess supervision. Log lines
+carry no timestamps and use colour only when stderr is a terminal and
+`NO_COLOR` is unset or empty.

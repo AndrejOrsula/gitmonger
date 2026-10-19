@@ -8,6 +8,7 @@ pub mod gate;
 pub mod generated;
 pub mod interop;
 mod interrupt;
+mod logging;
 pub mod output;
 
 use std::ffi::OsString;
@@ -71,7 +72,9 @@ impl Failure {
 /// Run the command-line interface and return its process status.
 #[must_use]
 pub fn run() -> std::process::ExitCode {
-    interrupt::install();
+    let unhandled = interrupt::install();
+    logging::install();
+    interrupt::report(unhandled);
     let arguments: Vec<OsString> = std::env::args_os().collect();
     let cli = match Cli::try_parse_from(&arguments) {
         Ok(cli) => cli,
