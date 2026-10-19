@@ -175,9 +175,20 @@ Plan files are limited to 8,388,608 bytes (8 MiB). Larger files fail with
 containing a repairable plan; review its findings and fix the draft before
 checking it.
 
-Hunk indices are one-based addresses in canonical zero-context hunks. Each
-address includes the eight-character fingerprint emitted by `gitmonger hunks`.
-Use that command to obtain addresses. Only unchanged-mode regular
+Version-one plans accept two untagged hunk forms. The indexed form is
+`{ path = "src/lib.rs", index = 2, fingerprint = "deadbeef" }` in TOML or
+`{"path":"src/lib.rs","index":2,"fingerprint":"deadbeef"}` in JSON.
+Its index is one-based within that path's canonical zero-context hunks, and
+its fingerprint is the eight-character lowercase hexadecimal value emitted by
+`gitmonger hunks`; use that command to obtain indexed addresses. The reserved
+line-range form is `{ path = "src/lib.rs", lines = "12-14" }` in TOML or
+`{"path":"src/lib.rs","lines":"12-14"}` in JSON. It names a positive
+inclusive new-side line range and is resolved to an index while checking.
+Each object must use exactly one form; mixed, incomplete, unknown, or invalid
+fields are rejected. These forms retain the v1 schema's `anyOf` shape and
+strict object fields.
+
+Only unchanged-mode regular
 text files support hunk assignment; additions, deletions, mode changes,
 binary files, symlinks and gitlinks require whole-path assignment. Every hunk
 of a hunk-assigned path must be assigned exactly once. See the generated
