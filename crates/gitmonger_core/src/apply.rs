@@ -688,7 +688,11 @@ fn apply_backend<B: VcsBackend>(
     // transaction, including inspection and slot reservation.  Previews are
     // memory-only and deliberately remain unlocked.
     let _operation_lock = if options.write {
-        Some(backend.acquire_gate_lock().map_err(ApplyError::backend)?)
+        Some(
+            backend
+                .acquire_operation_lock()
+                .map_err(ApplyError::backend)?,
+        )
     } else {
         None
     };

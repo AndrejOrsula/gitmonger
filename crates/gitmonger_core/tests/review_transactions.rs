@@ -19,7 +19,7 @@ fn persistent_operations_acquire_the_lock_before_snapshots() -> Result {
     plan.meta.target = "missing-target".to_owned();
 
     let writer = Writer::open(repository.path(), Storage::Persistent)?;
-    let lock = writer.acquire_gate_lock()?;
+    let lock = writer.acquire_operation_lock()?;
 
     let apply_error = apply(
         repository.path(),

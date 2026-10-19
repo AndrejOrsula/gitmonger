@@ -514,8 +514,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "repo.gate_lock",
-        "Another gate session owns the working-copy lock or its lock cannot be acquired.",
-        "Wait for the other session to finish, then retry after inspecting the lock.",
+        "Another operation holds the repository operation lock, or the lock cannot be taken, read or removed.",
+        "Wait for the other operation to finish; run `gitmonger unlock` to inspect a lock left by a killed process.",
     ),
     entry(
         "repo.hash",

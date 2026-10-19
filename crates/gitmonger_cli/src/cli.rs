@@ -195,6 +195,12 @@ pub enum Command {
         #[arg(long)]
         apply: bool,
     },
+    /// Inspect the operation lock. Removing a stale lock is a dry run unless `--apply` is supplied.
+    Unlock {
+        /// Remove the lock when its recorded owner provably exited.
+        #[arg(long)]
+        apply: bool,
+    },
     /// List or prune backup and run refs. Pruning is a dry run unless `--apply` is supplied.
     Backups {
         /// Preview or remove old backup and run refs.
@@ -375,6 +381,14 @@ mod tests {
         let error = Cli::try_parse_from(["gitmonger", "verify", "base..head"])
             .expect_err("verify requires --against");
         assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn unlock_defaults_to_a_dry_run() {
+        let cli = Cli::parse_from(["gitmonger", "unlock"]);
+        assert_eq!(cli.command, Some(Command::Unlock { apply: false }));
+        let cli = Cli::parse_from(["gitmonger", "unlock", "--apply"]);
+        assert_eq!(cli.command, Some(Command::Unlock { apply: true }));
     }
 
     #[test]

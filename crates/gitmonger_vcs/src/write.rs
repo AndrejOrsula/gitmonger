@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use thiserror::Error as ThisError;
 
 use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeEntry};
-use crate::{CheckoutState, Dirty, GateLock};
+use crate::{CheckoutState, Dirty, OperationLock};
 
 /// Shared object-header limit for commit metadata reads.
 pub(crate) const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
@@ -625,18 +625,18 @@ pub trait VcsBackend {
             message: "gate notes are unsupported by this backend".to_owned(),
         })
     }
-    /// Acquire the exclusive working-copy lock for a gate session.
+    /// Take the exclusive repository operation lock.
     ///
-    /// Backends without a persistent working copy return a typed unsupported
-    /// error by default.
+    /// Backends without persistent repository state return a typed
+    /// unsupported error by default.
     ///
     /// # Errors
     ///
     /// Always returns [`BackendError::Unsupported`] by default.
-    fn acquire_gate_lock(&self) -> Result<GateLock, BackendError> {
+    fn acquire_operation_lock(&self) -> Result<OperationLock, BackendError> {
         Err(BackendError::Unsupported {
-            operation: "acquire_gate_lock".to_owned(),
-            message: "gate locking is unsupported by this backend".to_owned(),
+            operation: "acquire_operation_lock".to_owned(),
+            message: "operation locking is unsupported by this backend".to_owned(),
         })
     }
 }
@@ -2133,8 +2133,8 @@ impl VcsBackend for Writer {
         Writer::write_gate_note(self, tree, note, committer)
     }
 
-    fn acquire_gate_lock(&self) -> Result<GateLock, BackendError> {
-        Writer::acquire_gate_lock(self)
+    fn acquire_operation_lock(&self) -> Result<OperationLock, BackendError> {
+        Writer::acquire_operation_lock(self)
     }
 }
 

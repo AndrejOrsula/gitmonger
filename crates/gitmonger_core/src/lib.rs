@@ -17,7 +17,8 @@ pub mod structural;
 pub mod verify;
 
 pub use admin::{
-    AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, UndoReport, backups, undo,
+    AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, LockOwnerReport, UndoReport,
+    UnlockReport, backups, undo, unlock,
 };
 pub use apply::{
     AppliedCommit, AppliedDescendant, ApplyError, ApplyOptions, ApplyReport, ApplyTrailer, apply,

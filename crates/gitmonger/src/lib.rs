@@ -4,8 +4,9 @@
 pub use gitmonger_core::order::Analysis;
 pub use gitmonger_core::order::{OrderEdge, OrderError, OrderReport, order};
 pub use gitmonger_core::{
-    AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, UndoReport, VerifiedCommit,
-    VerifyError, VerifyOptions, VerifyReport, backups, undo, verify,
+    AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, LockOwnerReport, UndoReport,
+    UnlockReport, VerifiedCommit, VerifyError, VerifyOptions, VerifyReport, backups, undo, unlock,
+    verify,
 };
 pub use gitmonger_core::{
     AppliedCommit, ApplyError, ApplyOptions, ApplyReport, ApplyTrailer, CheckReport, Finding,

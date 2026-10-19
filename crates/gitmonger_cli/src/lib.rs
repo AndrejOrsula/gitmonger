@@ -175,12 +175,11 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
             branch_prefix,
             independent,
         } => {
-            let provider = match provider {
-                ForgeProvider::Github => gitmonger::ForgeProvider::Github,
-                ForgeProvider::Gitlab => gitmonger::ForgeProvider::Gitlab,
-            };
             let options = gitmonger::ForgeOptions {
-                provider,
+                provider: match provider {
+                    ForgeProvider::Github => gitmonger::ForgeProvider::Github,
+                    ForgeProvider::Gitlab => gitmonger::ForgeProvider::Gitlab,
+                },
                 remote: remote.to_owned(),
                 base_branch: base.to_owned(),
                 branch_prefix: branch_prefix.to_owned(),
@@ -236,6 +235,7 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
             cli.format,
         ),
         Command::Undo { apply } => execute_undo(&directory, *apply, cli.format),
+        Command::Unlock { apply } => execute_unlock(&directory, *apply, cli.format),
         Command::Backups { prune, keep, apply } => {
             execute_backups(&directory, *prune, *keep, *apply, cli.format)
         }
@@ -257,6 +257,7 @@ fn command_name(command: &Command) -> &'static str {
         Command::Apply { .. } => "apply",
         Command::Verify { .. } => "verify",
         Command::Undo { .. } => "undo",
+        Command::Unlock { .. } => "unlock",
         Command::Backups { .. } => "backups",
         Command::ResolveJj { .. } => "resolve-jj",
         Command::PlanJj { .. } => "plan-jj",
@@ -623,6 +624,16 @@ fn execute_undo(repository_path: &Path, write: bool, format: Format) -> Result<u
         failure
     })?;
     output::write_report(&mut io::stdout().lock(), format, "undo", &report, 0)
+        .map_err(Failure::output)
+}
+
+fn execute_unlock(repository_path: &Path, write: bool, format: Format) -> Result<u8, Failure> {
+    let report = gitmonger::unlock(repository_path, write).map_err(|error| {
+        let mut failure = Failure::core(error.code(), error.exit_code(), error.to_string());
+        failure.findings = error.findings;
+        failure
+    })?;
+    output::write_report(&mut io::stdout().lock(), format, "unlock", &report, 0)
         .map_err(Failure::output)
 }
 

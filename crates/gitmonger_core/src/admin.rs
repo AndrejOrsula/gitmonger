@@ -2,7 +2,8 @@
 //!
 //! `apply` is the only operation that creates commits.  This module only
 //! inspects the backup/run protocol and, for `undo`, moves one existing branch
-//! ref after restoring its existing tree in the working copy.
+//! ref after restoring its existing tree in the working copy; `unlock` removes
+//! an operation lock whose owner provably exited.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -11,6 +12,7 @@ use std::path::Path;
 use gitmonger_vcs::write::{
     BackendError, CommitRecord, HunkEdit, RefEdit, Storage, VcsBackend, Writer,
 };
+use gitmonger_vcs::{OwnerState, inspect_lock, remove_stale_lock};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -25,7 +27,7 @@ const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const PROVENANCE_BLOB_LIMIT: usize = 64 * 1024 * 1024;
 const PROVENANCE_TREE_LIMIT: usize = 16 * 1024 * 1024;
 
-/// Error returned by [`undo`] and [`backups`].
+/// Error returned by [`undo`], [`backups`] and [`unlock`].
 #[derive(Debug, Error)]
 #[error("{message}")]
 pub struct AdminError {
@@ -196,7 +198,7 @@ pub fn backups(
     // Persistent pruning shares the operation lock with replay and undo.  A
     // preview only reads through memory storage and remains unlocked.
     let _operation_lock = if write {
-        Some(backend.acquire_gate_lock().map_err(AdminError::from)?)
+        Some(backend.acquire_operation_lock().map_err(AdminError::from)?)
     } else {
         None
     };
@@ -225,11 +227,101 @@ pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
     // Hold the lock before reading state, inventory, or provenance so an undo
     // cannot race a persistent apply or prune between its snapshots and CAS.
     let _operation_lock = if write {
-        Some(backend.acquire_gate_lock().map_err(AdminError::from)?)
+        Some(backend.acquire_operation_lock().map_err(AdminError::from)?)
     } else {
         None
     };
     undo_backend(&mut backend, write)
+}
+
+/// Recorded owner of an operation lock, as reported by [`unlock`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LockOwnerReport {
+    /// Process ID of the owner.
+    pub pid: u32,
+    /// Process start time in clock ticks since boot, when recorded.
+    pub start_ticks: Option<u64>,
+    /// Kernel boot ID of the owner's host, when recorded.
+    pub boot_id: Option<String>,
+    /// Host name of the owner, when recorded.
+    pub host: Option<String>,
+}
+
+/// Result of inspecting, and optionally removing, the operation lock.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct UnlockReport {
+    /// Path of the operation lock file.
+    pub path: String,
+    /// Whether a lock file was present.
+    pub held: bool,
+    /// Recorded owner; `null` when no lock is held or the lock records none.
+    pub owner: Option<LockOwnerReport>,
+    /// `running`, `exited` or `unknown`; `null` when no lock is held.
+    pub owner_state: Option<&'static str>,
+    /// How the owner state was established, when a lock is held.
+    pub reason: Option<String>,
+    /// Whether `--apply` may remove the lock: only a provably exited owner's.
+    pub removable: bool,
+    /// Whether the lock file was removed.
+    pub applied: bool,
+}
+
+/// Inspect the repository operation lock and, with `write`, remove it when
+/// its recorded owner provably exited.
+///
+/// The preview reads the lock file only. A write refuses to remove a lock
+/// whose owner still runs, whose liveness cannot be established (another
+/// host, an older release's empty lock file, a platform without process
+/// start times), or that changed since it was read.
+///
+/// # Errors
+///
+/// Returns a repository error when the repository cannot be opened, or
+/// `repo.gate_lock` when the lock cannot be read or a requested removal is
+/// refused or fails.
+pub fn unlock(repository: &Path, write: bool) -> Result<UnlockReport, AdminError> {
+    let backend = Writer::open(repository, Storage::Memory).map_err(AdminError::from)?;
+    let path = backend.operation_lock_path();
+    let common_dir = path
+        .parent()
+        .ok_or_else(|| AdminError::repository("repo.gate_lock", "lock path has no parent"))?;
+    let Some(inspection) = inspect_lock(common_dir).map_err(AdminError::from)? else {
+        return Ok(UnlockReport {
+            path: path.display().to_string(),
+            held: false,
+            owner: None,
+            owner_state: None,
+            reason: None,
+            removable: false,
+            applied: false,
+        });
+    };
+    let (owner_state, reason, removable) = match &inspection.state {
+        OwnerState::Running => (
+            "running",
+            "the owner process is still running".to_owned(),
+            false,
+        ),
+        OwnerState::Exited(reason) => ("exited", reason.clone(), true),
+        OwnerState::Unknown(reason) => ("unknown", reason.clone(), false),
+    };
+    if write {
+        remove_stale_lock(&inspection).map_err(AdminError::from)?;
+    }
+    Ok(UnlockReport {
+        path: inspection.path.display().to_string(),
+        held: true,
+        owner: inspection.owner.as_ref().map(|owner| LockOwnerReport {
+            pid: owner.pid,
+            start_ticks: owner.start_ticks,
+            boot_id: owner.boot_id.clone(),
+            host: owner.host.clone(),
+        }),
+        owner_state: Some(owner_state),
+        reason: Some(reason),
+        removable,
+        applied: write,
+    })
 }
 
 #[derive(Clone, Debug)]

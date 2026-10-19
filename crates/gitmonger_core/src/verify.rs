@@ -974,7 +974,9 @@ fn run_gate<B: VcsBackend>(
 ) -> Result<(), VerifyError> {
     // The caller owns this lock for the complete checkout, execution, and
     // restoration sequence.  The session coordinator assumes it is held.
-    let _lock = backend.acquire_gate_lock().map_err(VerifyError::Backend)?;
+    let _lock = backend
+        .acquire_operation_lock()
+        .map_err(VerifyError::Backend)?;
     let state = backend.state().map_err(VerifyError::Backend)?;
     if state.dirty {
         return Err(VerifyError::Backend(BackendError::new(

@@ -151,6 +151,7 @@ restore that backup.
 | `verify <base>..<head> --against <commit>` | Audit a series' tree, changed-path coverage, signatures and saved-plan drift; an explicit gate is optional. |
 | `undo` | Preview restoration of the newest completed run. |
 | `backups [--prune] [--keep N]` | List recovery refs or preview pruning; default retention is three slots per branch. |
+| `unlock` | Inspect the operation lock; `--apply` removes it only when its owner has provably exited. |
 
 ### Optional integrations
 
@@ -326,7 +327,9 @@ Apply requires a clean working copy on a branch. It reserves a backup before
 building and advances a run ref as commits are created. Publication follows
 plan validation, requested gates, final-tree proof and successful restoration.
 Previews write no objects, refs, index or files and run no gate or signer.
-Apply, undo and pruning share an operation lock; previews do not take it.
+Apply, undo, pruning and gated verify share one operation lock in the
+repository's common Git directory, so linked worktrees exclude each other;
+previews do not take it.
 
 Checkout safety caps Git stdout at 64 MiB and stderr at 1 MiB, and limits path
 records and retained dirty paths to 100,000. Exceeding a cap reports
@@ -348,10 +351,19 @@ matching slots.
 
 If apply, verify or undo fails to restore state, or reports
 `gate.restored == false`, keep backup and run refs and stop. Inspect branch,
-HEAD, working-copy state and `gitmonger backups`. Do not retry blindly, reset,
-clean, or delete a lock. A gate interruption can leave the checkout or lock
-needing manual recovery. The tool never pushes; `forge` only prints commands
-for the caller.
+HEAD, working-copy state and `gitmonger backups`. Do not retry blindly, reset
+or clean. A gate interruption can leave the checkout needing manual recovery.
+The tool never pushes; `forge` only prints commands for the caller.
+
+A killed operation can leave its lock behind; later writes then fail with
+`repo.gate_lock`. The lock records the owner's PID, process start time, boot ID
+and host. `gitmonger unlock` reports the owner as `running`, `exited` or
+`unknown`; `unlock --apply` removes the lock only when the owner is `exited`
+and the lock is unchanged since inspection, and otherwise exits 5 and keeps it.
+An owner is `unknown` when it ran on another host, when `/proc` is unavailable,
+or when the lock predates the recorded owner. Delete an `unknown` lock by hand
+only after confirming that no gitmonger process uses the repository from any
+worktree or host; the preview prints its path.
 
 ## 4 — Stored state
 
@@ -363,6 +375,9 @@ for the caller.
   and refs are outside the cache key.
 - **Recovery:** `gitmonger backups` lists backup and run refs. Preserve them
   after write or restoration failures.
+- **Operation lock:** `gitmonger-gate.lock` in the common Git directory exists
+  only while a write operation runs; inspect a leftover one with
+  `gitmonger unlock`.
 
 ## 5 — Output
 

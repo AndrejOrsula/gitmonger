@@ -192,7 +192,7 @@ fn gated_verify_restores_detached_head_and_writes_no_gate_notes() -> Result {
     )?;
     ensure(
         !repository.path().join(".git/gitmonger-gate.lock").exists(),
-        "gate lock was not released",
+        "operation lock was not released",
     )?;
     ensure(
         repository
@@ -249,7 +249,7 @@ fn gated_verify_refuses_dirty_working_copy_before_checkout() -> Result {
     )?;
     ensure(
         !repository.path().join(".git/gitmonger-gate.lock").exists(),
-        "dirty verify left a gate lock",
+        "dirty verify left an operation lock",
     )?;
     Ok(())
 }
