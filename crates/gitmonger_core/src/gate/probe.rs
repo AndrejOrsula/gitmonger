@@ -78,7 +78,7 @@ pub fn finish(
     let mut results = Vec::new();
     let python_paths: Vec<_> = paths
         .iter()
-        .filter(|path| language(path) == Some("python"))
+        .filter(|path| languages::language_of(path) == Some("python"))
         .cloned()
         .collect();
     if !python_paths.is_empty() {
@@ -92,7 +92,7 @@ pub fn finish(
     }
     if paths
         .iter()
-        .any(|path| language(path) == Some("typescript"))
+        .any(|path| languages::language_of(path) == Some("typescript"))
     {
         append_language(
             "typescript",
@@ -143,7 +143,7 @@ fn append_language(
 pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
     let mut findings = Vec::new();
     for path in paths {
-        let expected = language(path);
+        let expected = languages::language_of(path);
         let record = expected
             .and_then(|language| evidence.iter().find(|record| record.language == language));
         let (code, severity, message) = match record {
@@ -181,18 +181,6 @@ pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
         });
     }
     findings
-}
-
-fn language(path: &str) -> Option<&'static str> {
-    match Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    {
-        Some("rs") => Some("rust"),
-        Some("py") => Some("python"),
-        Some("ts" | "tsx" | "mts" | "cts") => Some("typescript"),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

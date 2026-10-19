@@ -998,20 +998,61 @@ fn append_tree_change(
     Ok(added)
 }
 
-fn parse_range(range: &str) -> Result<Option<(&str, &str)>, Error> {
-    if !range.contains("..") {
-        return Ok(None);
-    }
+/// How a revision argument reads under the strict two-dot range grammar.
+///
+/// The grammar is `base..head` with exactly one `..` separator, both sides
+/// non-empty, and no `...` form.  It is shared by inspection and history
+/// verification; each caller words its own error for the rejected shapes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeSyntax<'a> {
+    /// The argument contains no `..` separator.
+    Revision,
+    /// A strict `base..head` range.
+    TwoDot {
+        /// Text before the separator.
+        base: &'a str,
+        /// Text after the separator.
+        head: &'a str,
+    },
+    /// The argument contains `..` but is not a strict `base..head` range:
+    /// a side is empty, the separator repeats, or it uses the `...` form.
+    Malformed,
+}
+
+/// Classify `range` under the strict two-dot range grammar.
+///
+/// ```
+/// use gitmonger_vcs::inspect::{RangeSyntax, range_syntax};
+///
+/// assert_eq!(
+///     range_syntax("main..topic"),
+///     RangeSyntax::TwoDot { base: "main", head: "topic" }
+/// );
+/// assert_eq!(range_syntax("HEAD~2"), RangeSyntax::Revision);
+/// assert_eq!(range_syntax("main...topic"), RangeSyntax::Malformed);
+/// ```
+#[must_use]
+pub fn range_syntax(range: &str) -> RangeSyntax<'_> {
     let mut parts = range.split("..");
     let base = parts.next().unwrap_or_default();
-    let head = parts.next().unwrap_or_default();
+    let Some(head) = parts.next() else {
+        return RangeSyntax::Revision;
+    };
     if parts.next().is_some() || base.is_empty() || head.is_empty() || range.contains("...") {
-        return Err(invalid_range(
+        return RangeSyntax::Malformed;
+    }
+    RangeSyntax::TwoDot { base, head }
+}
+
+fn parse_range(range: &str) -> Result<Option<(&str, &str)>, Error> {
+    match range_syntax(range) {
+        RangeSyntax::Revision => Ok(None),
+        RangeSyntax::TwoDot { base, head } => Ok(Some((base, head))),
+        RangeSyntax::Malformed => Err(invalid_range(
             range,
             "expected non-empty base and head with exactly one `..` separator",
-        ));
+        )),
     }
-    Ok(Some((base, head)))
 }
 
 fn invalid_range(range: impl Into<String>, message: impl Into<String>) -> Error {
@@ -1256,11 +1297,46 @@ mod tests {
     use gitmonger_fixtures::GitRepository;
 
     use super::{
-        GitBackend, RANGE_MESSAGE_TOTAL_LIMIT, TREE_DIFF_BOUNDS, TreeChanges, TreeDiffBounds,
-        account_range_identity, append_tree_change,
+        GitBackend, RANGE_MESSAGE_TOTAL_LIMIT, RangeSyntax, TREE_DIFF_BOUNDS, TreeChanges,
+        TreeDiffBounds, account_range_identity, append_tree_change, parse_range, range_syntax,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn range_syntax_accepts_only_strict_two_dot_ranges() {
+        assert_eq!(
+            range_syntax("base..head"),
+            RangeSyntax::TwoDot {
+                base: "base",
+                head: "head"
+            }
+        );
+        for revision in ["", "base", "HEAD~2", "a.b", "refs/heads/main"] {
+            assert_eq!(range_syntax(revision), RangeSyntax::Revision, "{revision}");
+        }
+        for range in [
+            "..",
+            "..head",
+            "base..",
+            "base...head",
+            "a..b..c",
+            "a....b",
+            "...",
+        ] {
+            assert_eq!(range_syntax(range), RangeSyntax::Malformed, "{range}");
+        }
+        assert!(matches!(parse_range("base"), Ok(None)));
+        assert!(matches!(
+            parse_range("base..head"),
+            Ok(Some(("base", "head")))
+        ));
+        let error = parse_range("base...head").expect_err("three-dot range");
+        assert_eq!(
+            error.message(),
+            "expected non-empty base and head with exactly one `..` separator"
+        );
+    }
 
     #[test]
     fn dirty_status_stops_at_first_change() {

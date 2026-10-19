@@ -219,6 +219,8 @@ fn hunk_stats(
     Ok(Some((additions, deletions)))
 }
 
+/// Assigned paths in first-mention order without repeats; explanation output
+/// keeps plan order, unlike the sorted path sets compared by verification.
 fn unit_paths(unit: &Unit) -> Result<Vec<String>, ExplainError> {
     let mut paths = Vec::new();
     let capacity = unit
@@ -229,14 +231,9 @@ fn unit_paths(unit: &Unit) -> Result<Vec<String>, ExplainError> {
     paths
         .try_reserve(capacity)
         .map_err(|error| ExplainError::stats(error.to_string()))?;
-    for path in &unit.paths {
+    for path in unit.assigned_paths() {
         if !paths.iter().any(|existing| existing == path) {
-            paths.push(path.clone());
-        }
-    }
-    for hunk in &unit.hunks {
-        if !paths.iter().any(|existing| existing == &hunk.path) {
-            paths.push(hunk.path.clone());
+            paths.push(path.to_owned());
         }
     }
     Ok(paths)
@@ -316,8 +313,8 @@ mod tests {
 
     use gitmonger_fixtures::GitRepository;
 
-    use super::{ExplainPath, explain};
-    use crate::model::{Meta, Plan, Policy, Timestamps, Unit};
+    use super::{ExplainPath, explain, unit_paths};
+    use crate::model::{Hunk, Meta, Plan, Policy, Timestamps, Unit};
 
     fn plan(base: &str, target: &str, paths: &[&str]) -> Plan {
         Plan {
@@ -344,6 +341,23 @@ mod tests {
             .cloned()
             .map(|path| (path.path.clone(), path))
             .collect()
+    }
+
+    #[test]
+    fn unit_paths_keep_first_mention_order_without_repeats() {
+        let hunk = |path: &str, index| Hunk {
+            path: path.to_owned(),
+            index,
+            fingerprint: "0123abcd".to_owned(),
+            lines: None,
+        };
+        let unit = Unit {
+            message: String::from("subject"),
+            body: None,
+            paths: vec!["b".to_owned(), "a".to_owned(), "b".to_owned()],
+            hunks: vec![hunk("c", 1), hunk("a", 1), hunk("c", 2)],
+        };
+        assert_eq!(unit_paths(&unit).expect("paths"), ["b", "a", "c"]);
     }
 
     #[test]

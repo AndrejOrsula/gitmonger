@@ -16,6 +16,7 @@ use gitmonger_vcs::{OwnerState, inspect_lock, remove_stale_lock};
 use serde::Serialize;
 use thiserror::Error;
 
+use crate::util::same_non_signature_headers;
 use crate::{Finding, PlanFormat, Severity, check_with_catalog, model};
 
 pub(crate) const BACKUP_PREFIX: &str = "refs/gitmonger/backup/";
@@ -370,16 +371,8 @@ fn backups_backend<B: VcsBackend>(
     let valid = valid_targets(backend, &inventory.entries, &mut findings);
 
     let groups = group_slots(&inventory.entries);
-    let mut orphaned = 0usize;
-    for (key, members) in &groups {
-        if !is_pair(members) {
-            orphaned = orphaned.saturating_add(members.len());
-            findings.push(finding(
-                "admin.orphan_ref",
-                format!("slot {}/{} has no matching backup/run ref", key.0, key.1),
-            ));
-        }
-    }
+    append_orphan_findings(&groups, &mut findings);
+    let orphaned = orphan_count(&groups);
 
     let selected = if prune {
         select_prune(&groups, keep, &valid)
@@ -1032,16 +1025,6 @@ fn verify_rewritten_suffix<B: VcsBackend>(
     Ok(())
 }
 
-fn same_non_signature_headers(left: &[(String, Vec<u8>)], right: &[(String, Vec<u8>)]) -> bool {
-    let left = left.iter().filter(|(name, _)| {
-        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
-    });
-    let right = right.iter().filter(|(name, _)| {
-        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
-    });
-    left.eq(right)
-}
-
 fn verify_run_chain<B: VcsBackend>(
     backend: &B,
     result: &str,
@@ -1111,7 +1094,10 @@ fn verify_run_chain<B: VcsBackend>(
             .iter()
             .map(|entry| entry.path.clone())
             .collect::<BTreeSet<_>>();
-        let expected_paths = unit_paths(unit);
+        let expected_paths = unit
+            .assigned_paths()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
         if actual_paths != expected_paths {
             return Err(format!(
                 "run commit {} paths do not match published unit grouping",
@@ -1136,14 +1122,6 @@ fn verify_run_chain<B: VcsBackend>(
         parent.clone_from(&record.oid);
     }
     Ok(())
-}
-
-fn unit_paths(unit: &crate::Unit) -> BTreeSet<String> {
-    unit.paths
-        .iter()
-        .cloned()
-        .chain(unit.hunks.iter().map(|hunk| hunk.path.clone()))
-        .collect()
 }
 
 fn verify_hunk_edit<B: VcsBackend>(
@@ -1431,16 +1409,20 @@ fn append_orphan_findings(groups: &BTreeMap<SlotKey, Vec<&SlotRef>>, findings: &
     }
 }
 
+/// Refs in slots that lack a backup/run pair, saturating at `usize::MAX`.
+fn orphan_count(groups: &BTreeMap<SlotKey, Vec<&SlotRef>>) -> usize {
+    groups
+        .values()
+        .filter(|members| !is_pair(members))
+        .fold(0usize, |count, members| count.saturating_add(members.len()))
+}
+
 fn summary_for_inventory(
     inventory: &Inventory,
     groups: &BTreeMap<SlotKey, Vec<&SlotRef>>,
 ) -> AdminSummary {
     let paired = groups.values().filter(|members| is_pair(members)).count();
-    let orphaned = groups
-        .values()
-        .filter(|members| !is_pair(members))
-        .map(Vec::len)
-        .sum();
+    let orphaned = orphan_count(groups);
     AdminSummary {
         refs: inventory.all_refs,
         recognized: inventory.entries.len(),
@@ -1525,8 +1507,10 @@ mod tests {
         SignMode, Signature, Snapshot, Storage, TreeEntry, VcsBackend, Writer,
     };
 
-    use super::{BackupKind, parse_slot_ref};
-    use crate::{ApplyOptions, PlanFormat, apply, model};
+    use super::{
+        BackupKind, SlotRef, append_orphan_findings, group_slots, orphan_count, parse_slot_ref,
+    };
+    use crate::{ApplyOptions, PlanFormat, Severity, apply, model};
 
     type BackendResult<T> = std::result::Result<T, BackendError>;
 
@@ -1660,6 +1644,45 @@ mod tests {
             }
             self.writer.read_tree_bounded(tree, limit)
         }
+    }
+
+    #[test]
+    fn orphan_findings_and_count_cover_every_unpaired_slot() {
+        let slot = |branch: &str, slot, kind| SlotRef {
+            name: format!("refs/gitmonger/{kind:?}/{branch}/{slot}"),
+            oid: "abc".to_owned(),
+            branch: branch.to_owned(),
+            slot,
+            kind,
+        };
+        let entries = [
+            slot("topic", 3, BackupKind::Reparent),
+            slot("main", 1, BackupKind::Backup),
+            slot("main", 2, BackupKind::Backup),
+            slot("main", 1, BackupKind::Run),
+            slot("topic", 3, BackupKind::Run),
+        ];
+        let groups = group_slots(&entries);
+        let mut findings = Vec::new();
+        append_orphan_findings(&groups, &mut findings);
+        assert_eq!(orphan_count(&groups), 3);
+        let messages = findings
+            .iter()
+            .map(|finding| {
+                assert_eq!(finding.code, "admin.orphan_ref");
+                assert_eq!(finding.severity, Severity::Warn);
+                finding.message.as_str()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "slot main/2 has no matching backup/run ref",
+                "slot topic/3 has no matching backup/run ref",
+            ]
+        );
+        assert_eq!(orphan_count(&group_slots(&entries[1..2])), 1);
+        assert_eq!(orphan_count(&group_slots(&[])), 0);
     }
 
     #[test]

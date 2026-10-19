@@ -300,6 +300,42 @@ pub struct Unit {
     pub hunks: Vec<Hunk>,
 }
 
+impl Unit {
+    /// Every path this unit assigns, in declaration order.
+    ///
+    /// Yields each [`Unit::paths`] entry, then the path of each
+    /// [`Unit::hunks`] reference.  Nothing is deduplicated or sorted: a path
+    /// named by several hunk references, or by both lists, appears once per
+    /// mention.  Collect into a set when only membership matters.
+    ///
+    /// ```
+    /// use gitmonger_core::{Hunk, Unit};
+    ///
+    /// let hunk = |path: &str| Hunk {
+    ///     path: path.to_owned(),
+    ///     index: 1,
+    ///     fingerprint: "0123abcd".to_owned(),
+    ///     lines: None,
+    /// };
+    /// let unit = Unit {
+    ///     message: "fix: parser".to_owned(),
+    ///     body: None,
+    ///     paths: vec!["src/lib.rs".to_owned()],
+    ///     hunks: vec![hunk("src/parse.rs"), hunk("src/lib.rs")],
+    /// };
+    /// assert_eq!(
+    ///     unit.assigned_paths().collect::<Vec<_>>(),
+    ///     ["src/lib.rs", "src/parse.rs", "src/lib.rs"]
+    /// );
+    /// ```
+    pub fn assigned_paths(&self) -> impl Iterator<Item = &str> {
+        self.paths
+            .iter()
+            .map(String::as_str)
+            .chain(self.hunks.iter().map(|hunk| hunk.path.as_str()))
+    }
+}
+
 /// A stable reference to one hunk in a path's target diff.
 ///
 /// Indices are one-based within the path's diff.  The fingerprint is the
@@ -738,6 +774,32 @@ mod tests {
         )
         .expect_err("alternate hunk shape is rejected");
         assert!(bad_hunk.is_schema());
+    }
+
+    #[test]
+    fn assigned_paths_list_whole_paths_then_hunk_paths_with_repeats() {
+        let hunk = |path: &str, index| Hunk {
+            path: path.to_owned(),
+            index,
+            fingerprint: "0123abcd".to_owned(),
+            lines: None,
+        };
+        let unit = Unit {
+            message: "subject".to_owned(),
+            body: None,
+            paths: vec!["b".to_owned(), "a".to_owned(), "b".to_owned()],
+            hunks: vec![hunk("c", 1), hunk("a", 1), hunk("c", 2)],
+        };
+        assert_eq!(
+            unit.assigned_paths().collect::<Vec<_>>(),
+            ["b", "a", "b", "c", "a", "c"]
+        );
+        let empty = Unit {
+            paths: Vec::new(),
+            hunks: Vec::new(),
+            ..unit
+        };
+        assert_eq!(empty.assigned_paths().count(), 0);
     }
 
     #[test]

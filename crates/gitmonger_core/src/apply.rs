@@ -11,6 +11,7 @@ use gitmonger_vcs::write::{
 use serde::Serialize;
 
 use crate::metadata::{CommitTimes, PreparedDates, Timestamp};
+use crate::util::{is_signature_header, same_non_signature_headers};
 use crate::{CheckReport, Finding, Plan, Severity, Summary, check_with_catalog, model};
 
 const DESCENDANT_LIMIT: usize = 4096;
@@ -1237,9 +1238,7 @@ fn copy_headers(
         .try_reserve_exact(headers.len())
         .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
     for (name, value) in headers {
-        if !include_signatures
-            && (name.eq_ignore_ascii_case("gpgsig") || name.eq_ignore_ascii_case("gpgsig-sha256"))
-        {
+        if !include_signatures && is_signature_header(name) {
             continue;
         }
         let name = crate::resource::copy_text(name)
@@ -1252,16 +1251,6 @@ fn copy_headers(
         copied.push((name, bytes));
     }
     Ok(copied)
-}
-
-fn same_non_signature_headers(left: &[(String, Vec<u8>)], right: &[(String, Vec<u8>)]) -> bool {
-    let left = left.iter().filter(|(name, _)| {
-        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
-    });
-    let right = right.iter().filter(|(name, _)| {
-        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
-    });
-    left.eq(right)
 }
 
 fn ensure_plan_budget<B: VcsBackend>(

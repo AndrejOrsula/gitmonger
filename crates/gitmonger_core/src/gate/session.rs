@@ -11,7 +11,7 @@ use serde::Serialize;
 
 use crate::{Finding, Severity};
 
-use super::{CacheMode, GateOptions, GateStage, cache, probe, process};
+use super::{CacheMode, GateOptions, GateStage, cache, languages, probe, process};
 
 static TARGET_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -742,7 +742,7 @@ fn cached_run(commit: &GateCommit, entry: cache::CacheEntry, report: &mut GateRe
 
 fn cache_covers_paths(evidence: &[cache::SourceEvidence], paths: &[String]) -> bool {
     paths.iter().all(|path| {
-        let Some(language) = path_language(path) else {
+        let Some(language) = languages::language_of(path) else {
             return true;
         };
         let Some(entry) = evidence.iter().find(|entry| entry.language == language) else {
@@ -755,18 +755,6 @@ fn cache_covers_paths(evidence: &[cache::SourceEvidence], paths: &[String]) -> b
             _ => false,
         }
     })
-}
-
-fn path_language(path: &str) -> Option<&'static str> {
-    match Path::new(path)
-        .extension()
-        .and_then(|extension| extension.to_str())
-    {
-        Some("rs") => Some("rust"),
-        Some("py") => Some("python"),
-        Some("ts" | "tsx" | "mts" | "cts") => Some("typescript"),
-        _ => None,
-    }
 }
 
 fn write_pending_cache<B: VcsBackend>(

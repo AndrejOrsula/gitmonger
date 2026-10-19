@@ -15,6 +15,7 @@ pub mod range;
 mod resource;
 pub mod signature;
 pub mod structural;
+mod util;
 pub mod verify;
 
 pub use admin::{

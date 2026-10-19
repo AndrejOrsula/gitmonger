@@ -510,6 +510,20 @@ fn output_suffix(bytes: &[u8]) -> String {
     }
 }
 
+/// The gate language whose reachability evidence covers `path`, chosen by its
+/// case-sensitive file extension: `rust`, `python` or `typescript`.
+pub(crate) fn language_of(path: &str) -> Option<&'static str> {
+    match Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        Some("rs") => Some("rust"),
+        Some("py") => Some("python"),
+        Some("ts" | "tsx" | "mts" | "cts") => Some("typescript"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -518,7 +532,7 @@ mod tests {
     use gitmonger_fixtures::skip_without_host_tool;
     use tempfile::tempdir;
 
-    use super::{probe_python, probe_typescript};
+    use super::{language_of, probe_python, probe_typescript};
 
     /// Skip a Python probe test on a host without an interpreter the probe
     /// falls back to.
@@ -531,6 +545,26 @@ mod tests {
             fs::create_dir_all(parent).expect("test directory");
         }
         fs::write(path, contents).expect("test source");
+    }
+
+    #[test]
+    fn language_of_maps_gate_extensions_case_sensitively() {
+        assert_eq!(language_of("src/lib.rs"), Some("rust"));
+        assert_eq!(language_of("pkg/module.py"), Some("python"));
+        for path in ["a.ts", "web/b.tsx", "c.mts", "d.cts", "types.d.ts"] {
+            assert_eq!(language_of(path), Some("typescript"), "{path}");
+        }
+        for path in [
+            "",
+            "README.md",
+            "Makefile",
+            "src/LIB.RS",
+            "x.PY",
+            ".rs",
+            "dir.rs/file",
+        ] {
+            assert_eq!(language_of(path), None, "{path}");
+        }
     }
 
     #[test]

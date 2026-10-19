@@ -13,20 +13,9 @@ use gitmonger_core::hunks::Catalog;
 use gitmonger_core::order::{Analysis, OrderError, PathDependency};
 use gitmonger_core::{CheckReport, Finding, Hunk, MessageStyle, Plan, Unit, check_with_catalog};
 
-use crate::{DraftPlan, PlanContext, PlannerBackend};
+use crate::{BUILT_IN_COUPLES, DraftPlan, PlanContext, PlannerBackend};
 
 const MAX_ATOMS: usize = 100_000;
-
-const BUILT_IN_COUPLES: &[&[&str]] = &[
-    &["Cargo.toml", "Cargo.lock"],
-    &[
-        "package.json",
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-    ],
-    &["pyproject.toml", "uv.lock", "poetry.lock"],
-];
 
 /// A dependency strategy result containing the plan and its read-only report.
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -19,18 +19,7 @@ use gitmonger_vcs::churn::{
 };
 use thiserror::Error;
 
-use crate::{DraftPlan, PlanContext, PlannerBackend};
-
-const BUILT_IN_COUPLES: &[&[&str]] = &[
-    &["Cargo.toml", "Cargo.lock"],
-    &[
-        "package.json",
-        "package-lock.json",
-        "yarn.lock",
-        "pnpm-lock.yaml",
-    ],
-    &["pyproject.toml", "uv.lock", "poetry.lock"],
-];
+use crate::{BUILT_IN_COUPLES, DraftPlan, PlanContext, PlannerBackend};
 
 /// A churn proposal, semantic report, and the evidence that produced it.
 #[derive(Clone, Debug, Eq, PartialEq)]

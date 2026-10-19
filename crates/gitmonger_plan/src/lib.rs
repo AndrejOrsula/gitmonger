@@ -62,6 +62,20 @@ impl PlannerBackend for Directory {
     }
 }
 
+/// Manifest and lockfile groups that the dependency and churn planners keep
+/// in one unit when members share a directory.  Members are bare file names,
+/// matched against a path's final component.
+const BUILT_IN_COUPLES: &[&[&str]] = &[
+    &["Cargo.toml", "Cargo.lock"],
+    &[
+        "package.json",
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+    ],
+    &["pyproject.toml", "uv.lock", "poetry.lock"],
+];
+
 fn directory_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(directory, _)| directory)
 }
@@ -216,6 +230,18 @@ mod tests {
                 .collect(),
             renames: Vec::new(),
             subjects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn built_in_couple_members_are_distinct_file_names() {
+        let mut seen = BTreeSet::new();
+        for group in BUILT_IN_COUPLES {
+            assert!(group.len() >= 2, "{group:?}");
+            for member in *group {
+                assert!(!member.is_empty() && !member.contains('/'), "{member}");
+                assert!(seen.insert(*member), "{member}");
+            }
         }
     }
 

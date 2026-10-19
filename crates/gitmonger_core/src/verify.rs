@@ -16,6 +16,8 @@ use crate::check::{Finding, Severity, Summary};
 use crate::model::{self, Plan, PlanFormat};
 use crate::resource::MAX_SPLIT_COMMITS;
 use crate::signature::{SignatureDisposition, classify_verify_signature};
+use crate::util::same_non_signature_headers;
+use gitmonger_vcs::inspect::{RangeSyntax, range_syntax};
 use gitmonger_vcs::{
     BackendError, ChangedEntry, HunkEdit, Storage, TextEdit, TreeEntry, VcsBackend, Writer,
 };
@@ -965,16 +967,6 @@ fn compare_reparent_suffix<B: VcsBackend>(
     Ok(())
 }
 
-fn same_non_signature_headers(left: &[(String, Vec<u8>)], right: &[(String, Vec<u8>)]) -> bool {
-    let left = left.iter().filter(|(name, _)| {
-        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
-    });
-    let right = right.iter().filter(|(name, _)| {
-        !name.eq_ignore_ascii_case("gpgsig") && !name.eq_ignore_ascii_case("gpgsig-sha256")
-    });
-    left.eq(right)
-}
-
 fn run_gate<B: VcsBackend>(
     backend: &mut B,
     report: &mut VerifyReport,
@@ -1270,20 +1262,14 @@ fn audit_records<B: VcsBackend>(
 }
 
 fn parse_range(range: &str) -> Result<(&str, &str), VerifyError> {
-    let mut parts = range.split("..");
-    let Some(base) = parts.next() else {
-        return Err(invalid_range(range, "range is empty"));
-    };
-    let Some(head) = parts.next() else {
-        return Err(invalid_range(range, "expected exactly one separator"));
-    };
-    if parts.next().is_some() || base.is_empty() || head.is_empty() || range.contains("...") {
-        return Err(invalid_range(
+    match range_syntax(range) {
+        RangeSyntax::TwoDot { base, head } => Ok((base, head)),
+        RangeSyntax::Revision => Err(invalid_range(range, "expected exactly one separator")),
+        RangeSyntax::Malformed => Err(invalid_range(
             range,
             "expected non-empty base and head with exactly one separator",
-        ));
+        )),
     }
-    Ok((base, head))
 }
 
 fn invalid_range(range: &str, message: &str) -> VerifyError {
@@ -2374,7 +2360,10 @@ fn compare_plan<B: VcsBackend>(
                 record.oid
             ));
         }
-        let expected = unit_paths(unit);
+        let expected = unit
+            .assigned_paths()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
         let actual = per_commit_changes
             .get(index)
             .into_iter()
@@ -2458,14 +2447,6 @@ fn compare_hunk_edit<B: VcsBackend>(
             }
         }
     }
-}
-
-fn unit_paths(unit: &crate::model::Unit) -> BTreeSet<String> {
-    unit.paths
-        .iter()
-        .cloned()
-        .chain(unit.hunks.iter().map(|hunk| hunk.path.clone()))
-        .collect()
 }
 
 fn canonical_commit_message_matches(unit: &crate::model::Unit, actual: &str) -> bool {
@@ -2931,6 +2912,15 @@ mod tests {
         for range in ["", "base", "..head", "base..", "base...head", "a..b..c"] {
             assert!(parse_range(range).is_err(), "{range}");
         }
+        let message = |range| match parse_range(range) {
+            Err(super::VerifyError::InvalidRange { message, .. }) => message,
+            other => panic!("{range}: {other:?}"),
+        };
+        assert_eq!(message("base"), "expected exactly one separator");
+        assert_eq!(
+            message("a..b..c"),
+            "expected non-empty base and head with exactly one separator"
+        );
     }
 
     #[test]
