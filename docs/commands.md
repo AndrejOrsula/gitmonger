@@ -349,13 +349,14 @@ previews do not take it.
 Git subprocesses run with untranslated messages (`LC_ALL=C`, `LANGUAGE=C`), no
 terminal prompt and no repository redirects such as `GIT_DIR` or
 `GIT_INDEX_FILE`, in their own process group like gates. Their stdout is capped
-at 64 MiB and stderr at 1 MiB; checkout also limits path records and retained
-dirty paths to 100,000. Exceeding a cap reports `repo.resources`. Gitmonger and
-its Git subprocesses read the same configuration: system, global
-(`~/.gitconfig` or XDG), repository and `GIT_CONFIG_COUNT` entries.
-`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and
-`GIT_CONFIG_PARAMETERS` (`git -c`) are ignored, so the signing default, the
-signer and verification agree.
+at 64 MiB and stderr at 1 MiB. Each checkout or restoration scan of the
+working copy or a target tree collects at most 100,000 path records in total
+across its Git outputs and retains at most 100,000 dirty paths. Exceeding a cap
+reports `repo.resources`. Gitmonger and its Git subprocesses read the same
+configuration: system, global (`~/.gitconfig` or XDG), repository and
+`GIT_CONFIG_COUNT` entries. `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+`GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_PARAMETERS` (`git -c`) are ignored, so the
+signing default, the signer and verification agree.
 
 Gates run serially in the working copy after baselines. Each gate runs in its
 own process group on Unix. When the gate exits, processes that still hold its

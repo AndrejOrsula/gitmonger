@@ -187,17 +187,10 @@ impl Writer {
         let status_matches_head = self
             .checkout_state()
             .is_ok_and(|state| state.head == commit);
-        let mut tracked = BTreeSet::new();
+        let mut scan = DirtyScan::new(GIT_PATH_RECORD_LIMIT);
         for cached in [false, true] {
-            let args = diff_args(&commit, cached);
-            let mut records = 0;
-            for path in nul_paths(&self.git_bytes(&work_dir, args)?) {
-                records = checked_path_record(records, GIT_PATH_RECORD_LIMIT)?;
-                insert_dirty_path(&mut tracked, path, 0)?;
-            }
+            scan.diff(&self.git_bytes(&work_dir, diff_args(&commit, cached))?)?;
         }
-
-        let mut untracked = BTreeSet::new();
         let status = self.git_bytes(
             &work_dir,
             [
@@ -209,23 +202,8 @@ impl Writer {
                 "-z",
             ],
         )?;
-        let mut records = 0;
-        for (kind, path) in status_entries(&status) {
-            records = checked_path_record(records, GIT_PATH_RECORD_LIMIT)?;
-            match kind {
-                StatusKind::Tracked if status_matches_head => {
-                    insert_dirty_path(&mut tracked, path, untracked.len())?;
-                }
-                StatusKind::Untracked | StatusKind::Ignored => {
-                    insert_dirty_path(&mut untracked, path, tracked.len())?;
-                }
-                StatusKind::Tracked => {}
-            }
-        }
-        Ok(Dirty {
-            tracked: tracked.into_iter().collect(),
-            untracked: untracked.into_iter().collect(),
-        })
+        scan.status(&status, status_matches_head)?;
+        Ok(scan.finish())
     }
 
     /// Restore selected tracked paths to `commit` in both index and work-tree.
@@ -756,31 +734,12 @@ impl Writer {
         };
         let target_paths =
             self.git_bytes(work_dir, ["ls-tree", "-r", "--name-only", "-z", target])?;
-        let mut indexed_target_paths = Vec::new();
-        let mut records = 0;
-        for path in nul_paths(&target_paths) {
-            records = checked_path_record(records, GIT_PATH_RECORD_LIMIT)?;
-            indexed_target_paths.try_reserve(1).map_err(|error| {
-                BackendError::new(
-                    "repo.resources",
-                    format!("cannot allocate target path index: {error}"),
-                )
-            })?;
-            indexed_target_paths.push(path);
-        }
-        indexed_target_paths.sort_unstable();
-        let mut untracked_records = 0;
-        for path in std::iter::once(first).chain(untracked) {
-            untracked_records = checked_path_record(untracked_records, GIT_PATH_RECORD_LIMIT)?;
-            if sorted_paths_conflict(&indexed_target_paths, path) {
-                let path = String::from_utf8_lossy(path);
-                return Err(BackendError::new(
-                    "repo.untracked_clobber",
-                    format!("untracked path `{path}` would be overwritten by checkout"),
-                ));
-            }
-        }
-        Ok(())
+        let mut records = PathRecordBudget::new(GIT_PATH_RECORD_LIMIT);
+        find_untracked_clobber(
+            &target_paths,
+            std::iter::once(first).chain(untracked),
+            &mut records,
+        )
     }
 
     fn bound_git(&self, work_dir: &Path) -> Command {
@@ -891,6 +850,119 @@ fn status_entries(bytes: &[u8]) -> impl Iterator<Item = (StatusKind, &[u8])> {
         })
 }
 
+/// Path records read by one working-copy or tree scan.
+///
+/// A scan may parse several Git outputs. Every record of every output is
+/// charged to the same budget, so the limit bounds the scan's total rather
+/// than each output separately.
+#[derive(Debug)]
+struct PathRecordBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl PathRecordBudget {
+    const fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    fn charge(&mut self) -> Result<(), BackendError> {
+        self.used = checked_path_record(self.used, self.limit)?;
+        Ok(())
+    }
+}
+
+/// Dirty paths accumulated from the diff and status outputs of one scan.
+#[derive(Debug)]
+struct DirtyScan {
+    records: PathRecordBudget,
+    tracked: BTreeSet<PathBuf>,
+    untracked: BTreeSet<PathBuf>,
+}
+
+impl DirtyScan {
+    const fn new(limit: usize) -> Self {
+        Self {
+            records: PathRecordBudget::new(limit),
+            tracked: BTreeSet::new(),
+            untracked: BTreeSet::new(),
+        }
+    }
+
+    /// Add the NUL-separated paths of one `git diff --name-only -z` output.
+    fn diff(&mut self, output: &[u8]) -> Result<(), BackendError> {
+        let limit = self.records.limit();
+        for path in nul_paths(output) {
+            self.records.charge()?;
+            insert_dirty_path(&mut self.tracked, path, 0, limit)?;
+        }
+        Ok(())
+    }
+
+    /// Add the entries of one `git status --porcelain=v1 -z` output.
+    fn status(&mut self, output: &[u8], status_matches_head: bool) -> Result<(), BackendError> {
+        let limit = self.records.limit();
+        for (kind, path) in status_entries(output) {
+            self.records.charge()?;
+            match kind {
+                StatusKind::Tracked if status_matches_head => {
+                    insert_dirty_path(&mut self.tracked, path, self.untracked.len(), limit)?;
+                }
+                StatusKind::Untracked | StatusKind::Ignored => {
+                    insert_dirty_path(&mut self.untracked, path, self.tracked.len(), limit)?;
+                }
+                StatusKind::Tracked => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Dirty {
+        Dirty {
+            tracked: self.tracked.into_iter().collect(),
+            untracked: self.untracked.into_iter().collect(),
+        }
+    }
+}
+
+/// Refuse when an untracked or ignored path conflicts with a target listing.
+///
+/// `target_paths` is one `git ls-tree -r --name-only -z` output. Its records
+/// and the untracked records share `records`.
+fn find_untracked_clobber<'u>(
+    target_paths: &[u8],
+    untracked: impl Iterator<Item = &'u [u8]>,
+    records: &mut PathRecordBudget,
+) -> Result<(), BackendError> {
+    let mut indexed_target_paths = Vec::new();
+    for path in nul_paths(target_paths) {
+        records.charge()?;
+        indexed_target_paths.try_reserve(1).map_err(|error| {
+            BackendError::new(
+                "repo.resources",
+                format!("cannot allocate target path index: {error}"),
+            )
+        })?;
+        indexed_target_paths.push(path);
+    }
+    indexed_target_paths.sort_unstable();
+    for path in untracked {
+        records.charge()?;
+        if sorted_paths_conflict(&indexed_target_paths, path) {
+            let path = String::from_utf8_lossy(path);
+            return Err(BackendError::new(
+                "repo.untracked_clobber",
+                format!("untracked path `{path}` would be overwritten by checkout"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn checked_path_record(records: usize, limit: usize) -> Result<usize, BackendError> {
     records
         .checked_add(1)
@@ -909,12 +981,11 @@ fn insert_dirty_path(
     paths: &mut BTreeSet<PathBuf>,
     path: &[u8],
     other_path_count: usize,
+    limit: usize,
 ) -> Result<(), BackendError> {
     let path = path_from_bytes(path)?;
-    if !paths.contains(&path)
-        && paths.len().saturating_add(other_path_count) >= GIT_PATH_RECORD_LIMIT
-    {
-        return Err(path_record_limit(GIT_PATH_RECORD_LIMIT));
+    if !paths.contains(&path) && paths.len().saturating_add(other_path_count) >= limit {
+        return Err(path_record_limit(limit));
     }
     paths.insert(path);
     Ok(())
@@ -1014,8 +1085,9 @@ mod tests {
     use gitmonger_fixtures::GitRepository;
 
     use super::{
-        CheckoutState, bounded_command_output_with_limits, checked_path_record,
-        install_restore_checkout_hook, sorted_paths_conflict, status_paths,
+        CheckoutState, DirtyScan, PathRecordBudget, bounded_command_output_with_limits,
+        checked_path_record, find_untracked_clobber, install_restore_checkout_hook,
+        sorted_paths_conflict, status_paths,
     };
     use crate::write::{Storage, Writer};
 
@@ -1069,6 +1141,85 @@ mod tests {
                 .code(),
             "repo.resources"
         );
+    }
+
+    #[test]
+    fn dirty_scan_shares_one_record_limit_across_git_outputs() {
+        let unstaged: &[u8] = b"a.txt\0b.txt\0";
+        let staged: &[u8] = b"a.txt\0b.txt\0";
+        let status: &[u8] = b" M a.txt\0?? u.txt\0";
+
+        let mut alone = DirtyScan::new(3);
+        alone
+            .diff(unstaged)
+            .expect("unstaged diff alone is under the cap");
+        let mut alone = DirtyScan::new(3);
+        alone
+            .diff(staged)
+            .expect("staged diff alone is under the cap");
+        let mut alone = DirtyScan::new(3);
+        alone
+            .status(status, true)
+            .expect("status alone is under the cap");
+
+        let mut diffs = DirtyScan::new(3);
+        diffs.diff(unstaged).expect("first diff is under the cap");
+        let error = diffs
+            .diff(staged)
+            .expect_err("both diffs together exceed the cap");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(error.message(), "Git output exceeds 3 path records");
+
+        let mut diff_and_status = DirtyScan::new(3);
+        diff_and_status
+            .diff(unstaged)
+            .expect("diff is under the cap");
+        let error = diff_and_status
+            .status(status, true)
+            .expect_err("diff and status together exceed the cap");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(error.message(), "Git output exceeds 3 path records");
+
+        let mut within = DirtyScan::new(4);
+        within.diff(unstaged).expect("first diff fits the cap");
+        within.diff(staged).expect("second diff fits the cap");
+        let dirty = within.finish();
+        assert_eq!(
+            dirty.tracked,
+            [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
+        );
+        assert!(dirty.untracked.is_empty());
+    }
+
+    #[test]
+    fn untracked_clobber_check_shares_one_record_limit_across_git_outputs() {
+        let target: &[u8] = b"x.txt\0y.txt\0";
+        let untracked: [&[u8]; 2] = [b"u.txt", b"v.txt"];
+
+        find_untracked_clobber(target, std::iter::empty(), &mut PathRecordBudget::new(3))
+            .expect("target listing alone is under the cap");
+        find_untracked_clobber(
+            b"",
+            untracked.iter().copied(),
+            &mut PathRecordBudget::new(3),
+        )
+        .expect("untracked status alone is under the cap");
+
+        let error = find_untracked_clobber(
+            target,
+            untracked.iter().copied(),
+            &mut PathRecordBudget::new(3),
+        )
+        .expect_err("target listing and status together exceed the cap");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(error.message(), "Git output exceeds 3 path records");
+
+        find_untracked_clobber(
+            target,
+            untracked.iter().copied(),
+            &mut PathRecordBudget::new(4),
+        )
+        .expect("both outputs fit the cap");
     }
 
     #[test]
