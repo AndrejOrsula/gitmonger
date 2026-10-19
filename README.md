@@ -64,6 +64,7 @@ check or preview reports a finding, see
 | Split one commit by hand | [User guide and command reference](docs/commands.md#preview-your-first-split) |
 | Automate planning and series checks | [Automation guide](docs/automation.md#1--json-output) |
 | Integrate JSON output | [Automation guide](docs/automation.md#1--json-output) |
+| See what changed and how versions are numbered | [Changelog](CHANGELOG.md) |
 
 ## License
 

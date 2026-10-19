@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 pub use crate::limits::{MAX_DOCS_DEPTH, MAX_MARKDOWN_BYTES, MAX_MARKDOWN_FILES};
 
 /// Markdown files checked before and after the `docs/` tree.
-const LEADING_FILES: [&str; 1] = ["README.md"];
+const LEADING_FILES: [&str; 2] = ["CHANGELOG.md", "README.md"];
 const TRAILING_FILES: [&str; 0] = [];
 const DOCS_DIRECTORY: &str = "docs";
 const EXTERNAL_SCHEMES: [&str; 3] = ["http://", "https://", "mailto:"];
@@ -119,9 +119,9 @@ pub fn check_workspace() -> Result<LinkReport, LinkError> {
     check_files(root, &files)
 }
 
-/// List the checked Markdown files, relative to `root`: `README.md`
-/// and every `*.md` file below `docs/` in path order. Symbolic links below
-/// `docs/` are not followed.
+/// List the checked Markdown files, relative to `root`: `CHANGELOG.md`,
+/// `README.md`, and every `*.md` file below `docs/` in path order.
+/// Symbolic links below `docs/` are not followed.
 ///
 /// # Errors
 ///
@@ -1106,6 +1106,7 @@ mod tests {
         assert_eq!(
             workspace_markdown_files(root.path()).expect("file list"),
             [
+                "CHANGELOG.md",
                 "README.md",
                 "docs/a.md",
                 "docs/b.md",

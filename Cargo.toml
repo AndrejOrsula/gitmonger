@@ -16,6 +16,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.92.0"
 license = "Apache-2.0 OR MIT"
+# Nothing is published to a registry; every crate inherits this. See the
+# versioning policy in CHANGELOG.md before changing it.
+publish = false
 
 [workspace.dependencies]
 gitmonger = { path = "crates/gitmonger", version = "0.1.0" }

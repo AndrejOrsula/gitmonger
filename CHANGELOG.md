@@ -1,0 +1,71 @@
+# Changelog
+
+This file records the user-visible changes to gitmonger, newest first, in the
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. Add an entry
+under [Unreleased](#unreleased) with each change that a user or integrator
+could notice.
+
+## Unreleased
+
+### Added
+
+- `gitmonger import-hc <rewrite> --evidence <log>` converts one hc v0.12.2
+  rewrite and its matching `hc log --json` evidence into a checked plan, and
+  plans may assign hunks of eligible unchanged-mode regular text files by
+  index or line range.
+- `gitmonger unlock` reports the operation lock's owner; with `--apply` it
+  removes the lock only when that owner has provably exited. The lock now
+  covers linked worktrees through their shared Git directory.
+- `--gate-timeout <SECONDS>` limits each gate invocation and reports a timeout
+  as `gate.timeout`.
+- `verify --allow-unsigned` audits unsigned history, warning on each unsigned
+  commit; it conflicts with `--require-good-signature`.
+- Diagnostics go to stderr under `GITMONGER_LOG` or `RUST_LOG`, with warnings
+  by default and apply timings at `info`; stdout is unchanged.
+- `--explain` describes emitted finding codes.
+- The README gains install and quick-start instructions.
+
+### Changed
+
+- Gate-cache notes are scoped to the Rust host, toolchain, build flags and
+  Cargo configuration files, so a mismatch becomes a cache miss and the gate
+  reruns.
+- `check` reports repository state before plan resource-limit findings.
+- Planning, `explain`, `import-todo`, backup pruning and tree-edit validation
+  use indexed lookups instead of repeated linear scans.
+
+### Fixed
+
+- Verification accepts valid canonical hunk subsets across repeated lines and
+  bounds intermediate-blob checks by the combined endpoint sizes.
+- A failed apply or undo publication preserves external branch selections,
+  and malformed or exhausted replay provenance is rejected before
+  publication.
+- `verify.descendant_mismatch` reports a rewritten descendant that does not
+  preserve its source tree, identities, message or headers, and states that
+  the branch was not moved.
+- `check` flags file and directory replacements split across plan units, and
+  range message-wrap checks include inherited co-author trailers.
+- Inspection snapshots stay on one `HEAD` state and fail if `HEAD` moves while
+  revisions resolve.
+- TypeScript string line continuations decode and open escapes are rejected;
+  Python import aliases are followed to dynamic importers; Python relative
+  imports keep their dependency-root boundary and absolute C and C++ includes
+  are ignored.
+- Signature checks parse exactly one status for the audited commit, with
+  replacement objects and signature display output disabled.
+- The `--format` pre-scan no longer takes an option as its value.
+- Resource bounds now cover snapshot tree comparison, created commit objects,
+  checkout-scan path records (100,000 per scan), administrative ref
+  inventories (4,096 per prefix, symbolic refs included), gate-cache notes
+  before decompression and repeated-text verification storage.
+
+### Security
+
+- `faster-hex` moves to 0.10.1, clearing the unsound AVX2 read advisory
+  RUSTSEC-2026-0306.
+
+## 0.1.0 - 2026-09-20
+
+First version. Output is human-readable or one
+`gitmonger.result.v1` JSON envelope per command.
