@@ -173,9 +173,12 @@ restore that backup.
 ### Planning and assignment
 
 Plan files are limited to 8,388,608 bytes (8 MiB). Larger files fail with
-`plan.resources` before parsing. A `plan` draft can exit 2 while still
-containing a repairable plan; review its findings and fix the draft before
-checking it.
+`plan.resources` before parsing. TOML plans follow TOML 1.1, so inline tables
+may span lines and end with a trailing comma, and strings accept `\e` and `\xHH`
+escapes. Malformed TOML or JSON is a usage error; a well-formed plan with a
+missing, unknown or wrongly typed field fails with `plan.schema`. A `plan` draft
+can exit 2 while still containing a repairable plan; review its findings and fix
+the draft before checking it.
 
 Version-one plans accept two untagged hunk forms. The indexed form is
 `{ path = "src/lib.rs", index = 2, fingerprint = "deadbeef" }` in TOML or

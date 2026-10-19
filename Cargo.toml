@@ -42,7 +42,7 @@ sigpipe = "0.1"
 signal-hook = { version = "0.4", default-features = false }
 tempfile = "3.22"
 thiserror = "2.0"
-toml = "0.9"
+toml = "1.1"
 tracing = "0.1"
 # The command-line binary's stderr log subscriber. Level and `target=level`
 # filters come from `filter::Targets`, so `env-filter` and its regex stack stay
