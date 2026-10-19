@@ -9,7 +9,7 @@ use std::fs;
 use gitmonger_fixtures::GitRepository;
 use gitmonger_vcs::{BackendError, Storage, VcsBackend, Writer};
 
-type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
+type Result<T = ()> = std::result::Result<T, Box<dyn StdError + Send + Sync>>;
 
 fn colliding_commits(repository: &GitRepository) -> Result<(String, String, String)> {
     let initial = repository.head_oid()?;

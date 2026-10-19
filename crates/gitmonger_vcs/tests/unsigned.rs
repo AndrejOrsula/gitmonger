@@ -8,7 +8,7 @@ use std::process::Command;
 
 use gitmonger_fixtures::GitRepository;
 
-type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 // Test-only seam: no production commit-writing API exists during P0.
 trait VcsBackend {

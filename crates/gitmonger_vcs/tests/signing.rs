@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 use gitmonger_fixtures::GitRepository;
 use tempfile::{TempDir, tempdir};
 
-type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type ObjectId = gix::ObjectId;
 
 const AUTHOR_NAME: &str = "gitmonger fixture";

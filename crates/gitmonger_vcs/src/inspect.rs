@@ -714,7 +714,7 @@ impl GitBackend {
             &mut cache,
             &mut gix::diff::tree::State::default(),
             &objects,
-            |change| -> Result<_, std::convert::Infallible> {
+            |change| {
                 if let Some(bytes) = path_bytes
                     .checked_add(change.location().len())
                     .filter(|bytes| *bytes <= bounds.path_bytes)
@@ -753,7 +753,7 @@ impl GitBackend {
             &mut cache,
             &mut gix::diff::tree::State::default(),
             &objects,
-            |change| -> Result<_, std::convert::Infallible> {
+            |change| {
                 let retained = append_tree_change(change.into_owned(), &mut entries, &mut renames)
                     .and_then(|added| {
                         path_bytes = path_bytes
@@ -1217,9 +1217,9 @@ impl<'repo> BoundedObjects<'repo> {
         }
     }
 
-    fn exhaust(&self, message: String) -> gix::objs::find::Error {
+    fn exhaust(&self, message: String) -> gix::Error {
         self.exhausted.set(Some(message.clone()));
-        message.into()
+        gix::Error::from_error(gix::error::Message::new(message))
     }
 }
 
@@ -1228,7 +1228,7 @@ impl gix::objs::Find for BoundedObjects<'_> {
         &self,
         id: &gix::oid,
         buffer: &'a mut Vec<u8>,
-    ) -> Result<Option<gix::objs::Data<'a>>, gix::objs::find::Error> {
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
         let Some(header) = gix::objs::FindHeader::try_header(self.objects, id)? else {
             return Ok(None);
         };
@@ -1273,10 +1273,7 @@ impl gix::objs::Find for BoundedObjects<'_> {
 }
 
 impl gix::objs::FindHeader for BoundedObjects<'_> {
-    fn try_header(
-        &self,
-        id: &gix::oid,
-    ) -> Result<Option<gix::objs::Header>, gix::objs::find::Error> {
+    fn try_header(&self, id: &gix::oid) -> gix::Result<Option<gix::objs::Header>> {
         self.objects.try_header(id)
     }
 }

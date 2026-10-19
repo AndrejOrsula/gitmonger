@@ -27,7 +27,7 @@ gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.1.0" }
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "=4.6.11"
 clap_mangen = "=0.3.3"
-gix = { version = "0.87", features = ["sha256"] }
+gix = { version = "0.89", features = ["sha256"] }
 # Unix-only: gitmonger_vcs::process kills a child's process group, waits
 # without reaping and wakes blocked pipe readers through these safe wrappers,
 # so `unsafe_code = "forbid"` holds. Already in the lockfile through tempfile.

@@ -28,9 +28,9 @@ impl Writer {
     pub fn gate_note(&self, tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
         let tree = self.exact_tree_id(tree)?;
         let snapshot = self.notes_snapshot()?;
-        let Some(note_blob) =
-            gix::note::plumbing::get(snapshot.root_tree, tree.as_ref(), &self.repo)
-                .map_err(|source| notes_error("could not read gate notes", source))?
+        let Some(note_blob) = gix::note::plumbing::State::new(snapshot.root_tree, &self.repo)
+            .and_then(|mut notes| notes.get(tree.as_ref(), &self.repo))
+            .map_err(|source| notes_error("could not read gate notes", source))?
         else {
             return Ok(None);
         };
@@ -182,7 +182,8 @@ impl Writer {
             .write_blob(note)
             .map_err(|source| notes_error("could not write gate note blob", source))?
             .detach();
-        let edit = gix::note::plumbing::replace(snapshot.root_tree, tree, note_blob, &self.repo)
+        let edit = gix::note::plumbing::State::new(snapshot.root_tree, &self.repo)
+            .and_then(|mut notes| notes.replace(tree, note_blob, &self.repo))
             .map_err(|source| notes_error("could not edit gate notes tree", source))?;
 
         let commit_id = {
