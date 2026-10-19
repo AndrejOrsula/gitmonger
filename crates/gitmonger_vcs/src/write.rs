@@ -1,6 +1,7 @@
 //! Object and reference writing for replay.
 
 use std::collections::BTreeSet;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -1439,6 +1440,9 @@ impl Writer {
         path.match_indices('/').map(|(index, _)| &path[..index])
     }
 
+    /// Whether one path equals or contains the other; the scan-free
+    /// [`Self::overlaps_any`] is checked against this definition.
+    #[cfg(test)]
     fn paths_overlap(left: &str, right: &str) -> bool {
         left == right
             || left
@@ -1447,6 +1451,27 @@ impl Writer {
             || right
                 .strip_prefix(left)
                 .is_some_and(|suffix| suffix.starts_with('/'))
+    }
+
+    /// Whether `path` equals, lies inside or contains any member of `paths`,
+    /// without a scan: each ancestor of `path` is looked up directly, and
+    /// every descendant sorts in the contiguous range that starts at `path/`.
+    fn overlaps_any(paths: &BTreeSet<String>, path: &str) -> bool {
+        if paths.contains(path) {
+            return true;
+        }
+        if path
+            .match_indices('/')
+            .filter_map(|(index, _)| path.get(..index))
+            .any(|ancestor| paths.contains(ancestor))
+        {
+            return true;
+        }
+        let children = format!("{path}/");
+        paths
+            .range::<str, _>((Bound::Included(children.as_str()), Bound::Unbounded))
+            .next()
+            .is_some_and(|next| next.starts_with(&children))
     }
 
     fn hunk_kind(path: &str, mode: u32) -> Result<gix::objs::tree::EntryKind, BackendError> {
@@ -1469,10 +1494,7 @@ impl Writer {
         let mut hunk_paths = BTreeSet::<String>::new();
         for hunk in hunks {
             Self::validate_path(&hunk.path)?;
-            if hunk_paths
-                .iter()
-                .any(|path| Self::paths_overlap(path, &hunk.path))
-            {
+            if Self::overlaps_any(&hunk_paths, &hunk.path) {
                 return Err(Self::path_conflict(
                     &hunk.path,
                     format!("hunk path `{}` overlaps another hunk edit", hunk.path),
@@ -1480,10 +1502,7 @@ impl Writer {
             }
             hunk_paths.insert(hunk.path.clone());
             let _ = Self::hunk_kind(&hunk.path, hunk.mode)?;
-            if full_paths
-                .iter()
-                .any(|path| Self::paths_overlap(path, &hunk.path))
-            {
+            if Self::overlaps_any(full_paths, &hunk.path) {
                 return Err(Self::path_conflict(
                     &hunk.path,
                     format!("hunk path `{}` overlaps a whole-path edit", hunk.path),
@@ -2377,10 +2396,55 @@ mod tests {
         parse_signature_status, serialized_tree_entry_bytes,
     };
     use gitmonger_fixtures::GitRepository;
+    use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
     use std::process::Command;
     use tempfile::tempdir;
+
+    #[test]
+    fn indexed_overlap_matches_the_pairwise_definition() {
+        let universe = [
+            "a", "a/b", "a/b/c", "a/bc", "a-b", "a.b", "a0", "ab", "ab/c", "b", "b/a", "a/b-c",
+        ];
+        let mut members = BTreeSet::new();
+        for mask in 0u32..(1 << 6) {
+            members.clear();
+            for (bit, path) in universe.iter().enumerate().take(6) {
+                if mask & (1 << bit) != 0 {
+                    members.insert((*path).to_owned());
+                }
+            }
+            for probe in universe {
+                let expected = members
+                    .iter()
+                    .any(|member| Writer::paths_overlap(member, probe));
+                assert_eq!(
+                    Writer::overlaps_any(&members, probe),
+                    expected,
+                    "{probe} against {members:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_overlap_handles_the_plan_assignment_cap() {
+        // Core caps one plan at 1,000,000 path and hunk assignments.
+        let limit = 1_000_000;
+        let members = (0..limit)
+            .map(|index| format!("dir{}/file{index}", index % 997))
+            .collect::<BTreeSet<_>>();
+        let mut overlapping = 0usize;
+        for index in 0..limit {
+            let probe = format!("dir{}/file{index}/inner", index % 997);
+            overlapping += usize::from(Writer::overlaps_any(&members, &probe));
+        }
+        assert_eq!(overlapping, limit);
+        assert!(Writer::overlaps_any(&members, "dir5"));
+        assert!(!Writer::overlaps_any(&members, "dir5/file"));
+        assert!(!Writer::overlaps_any(&members, "dir997"));
+    }
 
     #[test]
     fn gix_and_git_subprocesses_read_the_same_config_sources() {

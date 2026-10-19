@@ -4,7 +4,7 @@
 //! validation.  It reads objects through the memory-backed VCS writer and
 //! never creates persistent objects, references, or working-copy changes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use gitmonger_vcs::diff::{DiffError, TextEdit, line_edits};
@@ -136,17 +136,23 @@ fn explain_backend<B: VcsBackend>(backend: &B, plan: &Plan) -> Result<ExplainRep
         .collect::<BTreeMap<_, _>>();
     let mut stats = BTreeMap::new();
     let mut units = Vec::new();
+    let mut whole_paths = HashSet::new();
     units
         .try_reserve(plan.units.len())
         .map_err(|error| ExplainError::stats(error.to_string()))?;
 
     for (unit_offset, unit) in plan.units.iter().enumerate() {
+        whole_paths.clear();
+        whole_paths
+            .try_reserve(unit.paths.len())
+            .map_err(|error| ExplainError::stats(error.to_string()))?;
+        whole_paths.extend(unit.paths.iter().map(String::as_str));
         let number = unit_offset
             .checked_add(1)
             .ok_or_else(|| ExplainError::stats("plan unit number overflow"))?;
         let mut paths = Vec::new();
         for path in unit_paths(unit)? {
-            let diff = if !unit.paths.contains(&path) {
+            let diff = if !whole_paths.contains(path.as_str()) {
                 hunk_stats(&catalog, unit, &path)?
             } else if let Some(cached) = stats.get(path.as_str()) {
                 *cached
@@ -222,6 +228,7 @@ fn hunk_stats(
 /// keeps plan order, unlike the sorted path sets compared by verification.
 fn unit_paths(unit: &Unit) -> Result<Vec<String>, ExplainError> {
     let mut paths = Vec::new();
+    let mut seen = HashSet::new();
     let capacity = unit
         .paths
         .len()
@@ -230,8 +237,10 @@ fn unit_paths(unit: &Unit) -> Result<Vec<String>, ExplainError> {
     paths
         .try_reserve(capacity)
         .map_err(|error| ExplainError::stats(error.to_string()))?;
+    seen.try_reserve(capacity)
+        .map_err(|error| ExplainError::stats(error.to_string()))?;
     for path in unit.assigned_paths() {
-        if !paths.iter().any(|existing| existing == path) {
+        if seen.insert(path) {
             paths.push(path.to_owned());
         }
     }
@@ -313,6 +322,7 @@ mod tests {
     use gitmonger_fixtures::GitRepository;
 
     use super::{ExplainPath, explain, unit_paths};
+    use crate::limits::MAX_CATALOG_PATHS;
     use crate::model::{Hunk, Meta, Plan, Policy, Timestamps, Unit};
 
     fn plan(base: &str, target: &str, paths: &[&str]) -> Plan {
@@ -357,6 +367,24 @@ mod tests {
             hunks: vec![hunk("c", 1), hunk("a", 1), hunk("c", 2)],
         };
         assert_eq!(unit_paths(&unit).expect("paths"), ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn unit_paths_deduplicate_catalog_path_cap_in_order() {
+        let unit = Unit {
+            message: String::from("subject"),
+            body: None,
+            paths: (0..MAX_CATALOG_PATHS)
+                .map(|index| format!("path-{index}"))
+                .collect(),
+            hunks: Vec::new(),
+        };
+
+        let paths = unit_paths(&unit).expect("bounded path collection");
+        assert_eq!(paths.len(), MAX_CATALOG_PATHS);
+        assert_eq!(paths.first().map(String::as_str), Some("path-0"));
+        let last_path = format!("path-{}", MAX_CATALOG_PATHS - 1);
+        assert_eq!(paths.last().map(String::as_str), Some(last_path.as_str()));
     }
 
     #[test]

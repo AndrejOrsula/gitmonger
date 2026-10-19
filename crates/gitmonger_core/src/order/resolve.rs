@@ -65,15 +65,34 @@ struct Reader<'a, B> {
     python_exports: BTreeMap<String, Option<PythonModuleExports>>,
 }
 
+struct ResolutionIndex<'a> {
+    paths: BTreeSet<&'a str>,
+    modules: BTreeMap<String, String>,
+    go_by_directory: BTreeMap<&'a str, Vec<&'a str>>,
+}
+
 impl<B: VcsBackend> Reader<'_, B> {
     fn endpoint(&mut self, tree: &str, deletion: bool) -> Result<(), OrderError> {
         self.python_exports.clear();
         let entries = endpoint_entries(self.backend, tree)?;
         let paths: BTreeSet<_> = entries.keys().map(String::as_str).collect();
+        let mut go_by_directory = BTreeMap::<&str, Vec<&str>>::new();
+        for path in &paths {
+            if std::path::Path::new(path).extension() == Some(std::ffi::OsStr::new("go")) {
+                let files = go_by_directory.entry(parent(path)).or_default();
+                files.try_reserve(1).map_err(super::resources)?;
+                files.push(path);
+            }
+        }
         let modules = go_modules(self.backend, &entries, &mut self.total_bytes)?;
+        let index = ResolutionIndex {
+            paths,
+            modules,
+            go_by_directory,
+        };
         for (path, entry) in &entries {
             if self.changed.contains(path.as_str()) && matches!(entry.mode, 0o100_644 | 0o100_755) {
-                self.source(path, entry, &paths, &modules, &entries, deletion)?;
+                self.source(path, entry, &index, &entries, deletion)?;
             }
         }
         Ok(())
@@ -177,8 +196,7 @@ impl<B: VcsBackend> Reader<'_, B> {
         &mut self,
         path: &str,
         entry: &TreeEntry,
-        paths: &BTreeSet<&str>,
-        modules: &BTreeMap<String, String>,
+        index: &ResolutionIndex<'_>,
         entries: &BTreeMap<String, TreeEntry>,
         deletion: bool,
     ) -> Result<(), OrderError> {
@@ -209,7 +227,7 @@ impl<B: VcsBackend> Reader<'_, B> {
         self.extraction_findings(
             path,
             language,
-            modules.is_empty(),
+            index.modules.is_empty(),
             &references,
             &diagnostics,
         )?;
@@ -217,14 +235,14 @@ impl<B: VcsBackend> Reader<'_, B> {
             let (resolved, local) =
                 if language == Language::Python && reference.kind == ReferenceKind::Member {
                     let (resolved, ambiguity) =
-                        self.python_member(path, &reference.module, paths, entries)?;
+                        self.python_member(path, &reference.module, &index.paths, entries)?;
                     if let Some(message) = ambiguity {
                         push_finding(&mut self.findings, path, message)?;
                         continue;
                     }
                     (resolved, false)
                 } else {
-                    candidates(language, path, &reference, paths, modules)
+                    candidates(language, path, &reference, index)
                 };
             if resolved.len() > 1 && language != Language::Go {
                 push_finding(
@@ -429,19 +447,23 @@ fn candidates(
     language: Language,
     path: &str,
     reference: &ModuleRef,
-    paths: &BTreeSet<&str>,
-    modules: &BTreeMap<String, String>,
+    index: &ResolutionIndex<'_>,
 ) -> (BTreeSet<String>, bool) {
     match language {
-        Language::Rust => rust(path, reference, paths),
+        Language::Rust => rust(path, reference, &index.paths),
         Language::Python => {
             let (resolved, local) =
-                python_for_importer(path, &reference.module, python_is_stub(path), paths);
+                python_for_importer(path, &reference.module, python_is_stub(path), &index.paths);
             (resolved, local && reference.kind != ReferenceKind::Member)
         }
-        Language::TypeScript => typescript(path, &reference.module, paths),
-        Language::Go => go(path, &reference.module, paths, modules),
-        Language::C | Language::Cpp => include(path, &reference.module, paths),
+        Language::TypeScript => typescript(path, &reference.module, &index.paths),
+        Language::Go => go(
+            path,
+            &reference.module,
+            &index.modules,
+            &index.go_by_directory,
+        ),
+        Language::C | Language::Cpp => include(path, &reference.module, &index.paths),
     }
 }
 
@@ -716,8 +738,8 @@ fn typescript(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<Str
 fn go(
     path: &str,
     module: &str,
-    paths: &BTreeSet<&str>,
     modules: &BTreeMap<String, String>,
+    go_by_directory: &BTreeMap<&str, Vec<&str>>,
 ) -> (BTreeSet<String>, bool) {
     let owner = modules
         .iter()
@@ -745,13 +767,11 @@ fn go(
     let Some(directory) = join(root, suffix) else {
         return (BTreeSet::new(), true);
     };
-    let found = paths
-        .iter()
-        .filter(|candidate| {
-            parent(candidate) == directory
-                && std::path::Path::new(candidate).extension() == Some(std::ffi::OsStr::new("go"))
-                && !candidate.ends_with("_test.go")
-        })
+    let found = go_by_directory
+        .get(directory.as_str())
+        .into_iter()
+        .flatten()
+        .filter(|candidate| !candidate.ends_with("_test.go"))
         .map(|path| (*path).to_owned())
         .collect();
     (found, true)
@@ -781,6 +801,7 @@ fn include(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limits::MAX_ORDER_PATHS;
 
     fn reference(module: &str) -> ModuleRef {
         ModuleRef {
@@ -853,22 +874,27 @@ mod tests {
 
     #[test]
     fn go_uses_nearest_module_and_collects_package_files_excluding_tests() {
-        let paths = BTreeSet::from([
-            "nested/model/a.go",
-            "nested/model/b.go",
-            "nested/model/a_test.go",
-            "model/a.go",
-        ]);
         let modules = BTreeMap::from([
             (String::new(), "example.test/root".into()),
             ("nested".into(), "example.test/nested".into()),
+        ]);
+        let by_directory = BTreeMap::from([
+            (
+                "nested/model",
+                vec![
+                    "nested/model/a.go",
+                    "nested/model/b.go",
+                    "nested/model/a_test.go",
+                ],
+            ),
+            ("model", vec!["model/a.go"]),
         ]);
         assert_eq!(
             go(
                 "nested/service/main.go",
                 "example.test/nested/model",
-                &paths,
-                &modules
+                &modules,
+                &by_directory,
             )
             .0,
             BTreeSet::from(["nested/model/a.go".into(), "nested/model/b.go".into()])
@@ -877,11 +903,31 @@ mod tests {
             go(
                 "nested/service/main.go",
                 "example.test/root/model",
-                &paths,
-                &modules
+                &modules,
+                &by_directory,
             ),
             (BTreeSet::new(), false)
         );
+    }
+
+    #[test]
+    fn go_package_directory_index_handles_path_cap() {
+        let files = (0..MAX_ORDER_PATHS)
+            .map(|index| format!("nested/model/file-{index}.go"))
+            .collect::<Vec<_>>();
+        let candidates = files.iter().map(String::as_str).collect::<Vec<_>>();
+        let modules = BTreeMap::from([("nested".into(), "example.test/nested".into())]);
+        let by_directory = BTreeMap::from([("nested/model", candidates)]);
+
+        let (resolved, local) = go(
+            "nested/service/main.go",
+            "example.test/nested/model",
+            &modules,
+            &by_directory,
+        );
+        assert!(local);
+        assert_eq!(resolved.len(), MAX_ORDER_PATHS);
+        assert!(resolved.contains(&format!("nested/model/file-{}.go", MAX_ORDER_PATHS - 1)));
     }
 
     #[test]

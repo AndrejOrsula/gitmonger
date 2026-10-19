@@ -107,7 +107,8 @@ pub fn import_todo(repository: &Path, target: &str, todo: &str) -> Result<TodoPl
         )
     })?;
 
-    let entries = parse_todo(todo, range)?;
+    let oid_index = source_oid_index(range)?;
+    let entries = parse_todo(todo, range, &oid_index)?;
     let source_changes = source_change_paths(&backend, &snapshot, range)?;
     let mut plan = crate::directory(&snapshot);
     plan.units = project_units(&entries, range, &source_changes, &snapshot)?;
@@ -157,7 +158,11 @@ fn require_explicit_range(target: &str) -> Result<(), TodoError> {
     Ok(())
 }
 
-fn parse_todo(todo: &str, range: &RangeInput) -> Result<Vec<TodoEntry>, TodoError> {
+fn parse_todo(
+    todo: &str,
+    range: &RangeInput,
+    oid_index: &BTreeMap<String, Vec<usize>>,
+) -> Result<Vec<TodoEntry>, TodoError> {
     let mut entries = Vec::new();
     entries
         .try_reserve(range.commits.len())
@@ -171,6 +176,7 @@ fn parse_todo(todo: &str, range: &RangeInput) -> Result<Vec<TodoEntry>, TodoErro
             line,
             line_number,
             range,
+            oid_index,
             &mut seen,
             &mut have_previous_retained,
         )? {
@@ -202,6 +208,7 @@ fn parse_todo_line(
     line: &str,
     line_number: usize,
     range: &RangeInput,
+    oid_index: &BTreeMap<String, Vec<usize>>,
     seen: &mut BTreeSet<usize>,
     have_previous_retained: &mut bool,
 ) -> Result<Option<TodoEntry>, TodoError> {
@@ -244,7 +251,7 @@ fn parse_todo_line(
     // Git writes the commit subject after the object id. It is display text,
     // not another todo command or an argument to execute.
 
-    let source = resolve_todo_source(range, oid, line_number)?;
+    let source = resolve_todo_source(range, oid_index, oid, line_number)?;
     if !seen.insert(source) {
         return Err(todo_line_error(
             "todo.duplicate_commit",
@@ -304,50 +311,82 @@ fn parse_todo_command(command: &str, line: usize) -> Result<TodoCommand, TodoErr
     }
 }
 
-fn resolve_todo_source(range: &RangeInput, oid: &str, line: usize) -> Result<usize, TodoError> {
-    let matches = matching_sources(range, oid);
-    if matches.len() == 1 {
-        return matches
-            .first()
-            .copied()
-            .ok_or_else(|| TodoError::new("todo.mapping", 2, "source match disappeared"));
-    }
-    let (code, message) = if matches.len() > 1 {
-        (
+fn resolve_todo_source(
+    range: &RangeInput,
+    oid_index: &BTreeMap<String, Vec<usize>>,
+    oid: &str,
+    line: usize,
+) -> Result<usize, TodoError> {
+    match indexed_matching_source(oid_index, oid) {
+        OidMatch::Unique(index) => range.commits.get(index).map_or_else(
+            || {
+                Err(TodoError::new(
+                    "todo.mapping",
+                    2,
+                    "source match disappeared",
+                ))
+            },
+            |_| Ok(index),
+        ),
+        OidMatch::Ambiguous => Err(todo_line_error(
             "todo.ambiguous_commit",
+            line,
             format!("todo commit `{oid}` is ambiguous in the selected range"),
-        )
-    } else {
-        (
+        )),
+        OidMatch::Missing => Err(todo_line_error(
             "todo.unknown_commit",
+            line,
             format!("todo commit `{oid}` is not present in the selected range"),
-        )
-    };
-    Err(todo_line_error(code, line, message))
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OidMatch {
+    Missing,
+    Unique(usize),
+    Ambiguous,
 }
 
 fn todo_line_error(code: impl Into<String>, line: usize, message: impl Into<String>) -> TodoError {
     TodoError::new(code, 2, format!("line {line}: {}", message.into()))
 }
 
-fn matching_sources(range: &RangeInput, oid: &str) -> Vec<usize> {
-    if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Vec::new();
+fn source_oid_index(range: &RangeInput) -> Result<BTreeMap<String, Vec<usize>>, TodoError> {
+    let mut index = BTreeMap::new();
+    for (position, source) in range.commits.iter().enumerate() {
+        if source.oid.is_empty() || !source.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
+        }
+        let key = source.oid.to_ascii_lowercase();
+        let positions = index.entry(key).or_insert_with(Vec::new);
+        positions
+            .try_reserve(1)
+            .map_err(|error| TodoError::new("todo.resources", 2, error.to_string()))?;
+        positions.push(position);
     }
-    range
-        .commits
-        .iter()
-        .enumerate()
-        .filter_map(|(index, source)| source_oid_matches(&source.oid, oid).then_some(index))
-        .collect()
+    Ok(index)
 }
 
-fn source_oid_matches(source: &str, prefix: &str) -> bool {
-    source.len() >= prefix.len()
-        && source
-            .bytes()
-            .zip(prefix.bytes())
-            .all(|(source, prefix)| source.eq_ignore_ascii_case(&prefix))
+fn indexed_matching_source(index: &BTreeMap<String, Vec<usize>>, oid: &str) -> OidMatch {
+    if oid.is_empty() || !oid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return OidMatch::Missing;
+    }
+    let prefix = oid.to_ascii_lowercase();
+    let mut matched = None;
+    for (candidate, positions) in index.range(prefix.clone()..) {
+        if !candidate.starts_with(&prefix) {
+            break;
+        }
+        let Some(position) = positions.first().copied() else {
+            continue;
+        };
+        if positions.len() > 1 || matched.is_some() {
+            return OidMatch::Ambiguous;
+        }
+        matched = Some(position);
+    }
+    matched.map_or(OidMatch::Missing, OidMatch::Unique)
 }
 
 fn source_change_paths(
@@ -623,7 +662,10 @@ fn append_squashed_message(
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::{import_todo, matching_sources, require_explicit_range};
+    use super::{
+        OidMatch, import_todo, indexed_matching_source, require_explicit_range, source_oid_index,
+    };
+    use crate::limits::MAX_TODO_LINES;
     use gitmonger_fixtures::ranges::range_fixture;
     use gitmonger_vcs::{RangeInput, RangeSource, Signature};
 
@@ -669,10 +711,41 @@ mod tests {
             .expect("second source commit")
             .oid
             .clone();
-        assert_eq!(matching_sources(&source, &second), vec![1]);
+        let index = source_oid_index(&source).expect("OID index");
         assert_eq!(
-            matching_sources(&source, "not-a-revision"),
-            [] as [usize; 0]
+            indexed_matching_source(&index, &second),
+            OidMatch::Unique(1)
+        );
+        assert_eq!(
+            indexed_matching_source(&index, "AAAAAAAA"),
+            OidMatch::Ambiguous
+        );
+        assert_eq!(
+            indexed_matching_source(&index, &second[..33]),
+            OidMatch::Unique(1)
+        );
+        assert_eq!(
+            indexed_matching_source(&index, "not-a-revision"),
+            OidMatch::Missing
+        );
+    }
+
+    #[test]
+    fn source_oid_index_handles_the_todo_line_cap() {
+        let mut source = range();
+        let template = source.commits.first().expect("template source").clone();
+        source.commits.clear();
+        for index in 0..MAX_TODO_LINES {
+            let mut commit = template.clone();
+            commit.oid = format!("{index:040x}");
+            source.commits.push(commit);
+        }
+
+        let index = source_oid_index(&source).expect("bounded OID index");
+        assert_eq!(index.len(), MAX_TODO_LINES);
+        assert_eq!(
+            indexed_matching_source(&index, "000000000000000000000000000000000000270f"),
+            OidMatch::Unique(MAX_TODO_LINES - 1)
         );
     }
 

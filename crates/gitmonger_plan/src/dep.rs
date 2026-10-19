@@ -6,7 +6,8 @@
 //! content: every path and hunk in the returned plan comes from the endpoint
 //! snapshot or catalogue.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 use gitmonger_core::hunks::Catalog;
@@ -286,6 +287,11 @@ fn join_module_declarations(
     snapshot: &gitmonger_core::Snapshot,
     dependencies: &[PathDependency],
 ) -> Result<(), OrderError> {
+    let mut changed_paths = std::collections::HashSet::new();
+    changed_paths
+        .try_reserve(snapshot.changes.len())
+        .map_err(resource_display)?;
+    changed_paths.extend(snapshot.changes.iter().map(|change| change.path.as_str()));
     for dependency in dependencies {
         if !dependency.declaration {
             continue;
@@ -296,7 +302,7 @@ fn join_module_declarations(
         let added = module.before.is_none() && module.after.is_some();
         let removed = module.before.is_some() && module.after.is_none();
         let expected_transition = if dependency.deletion { removed } else { added };
-        if !expected_transition || !changed_path(snapshot, &dependency.prerequisite) {
+        if !expected_transition || !changed_paths.contains(dependency.prerequisite.as_str()) {
             continue;
         }
         let Some(module_atoms) = path_atoms.get(&dependency.prerequisite) else {
@@ -363,10 +369,6 @@ fn join_declaration_span(
         );
     }
     Ok(())
-}
-
-fn changed_path(snapshot: &gitmonger_core::Snapshot, path: &str) -> bool {
-    snapshot.changes.iter().any(|change| change.path == path)
 }
 
 fn grouped_units(dsu: &mut DisjointSets, atoms: &[Atom]) -> Result<Vec<Unit>, OrderError> {
@@ -448,12 +450,49 @@ fn append_unique(target: &mut Vec<Finding>, additions: &[Finding]) -> Result<(),
     target
         .try_reserve(additions.len())
         .map_err(resource_display)?;
+    let capacity = target
+        .len()
+        .checked_add(additions.len())
+        .ok_or_else(|| resource("finding index capacity overflow"))?;
+    let mut index = HashMap::<u64, Vec<usize>>::new();
+    index.try_reserve(capacity).map_err(resource_display)?;
+    for (position, finding) in target.iter().enumerate() {
+        let bucket = index.entry(finding_hash(finding)).or_default();
+        bucket.try_reserve(1).map_err(resource_display)?;
+        bucket.push(position);
+    }
     for finding in additions {
-        if !target.contains(finding) {
-            target.push(finding.clone());
+        let hash = finding_hash(finding);
+        if index.get(&hash).is_some_and(|bucket| {
+            bucket.iter().any(|position| {
+                target
+                    .get(*position)
+                    .is_some_and(|existing| existing == finding)
+            })
+        }) {
+            continue;
         }
+        let bucket = index.entry(hash).or_default();
+        bucket.try_reserve(1).map_err(resource_display)?;
+        let position = target.len();
+        target.push(finding.clone());
+        bucket.push(position);
     }
     Ok(())
+}
+
+fn finding_hash(finding: &Finding) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    finding.code.hash(&mut hasher);
+    match &finding.severity {
+        gitmonger_core::Severity::Error => 0_u8,
+        gitmonger_core::Severity::Warn => 1_u8,
+    }
+    .hash(&mut hasher);
+    finding.path.hash(&mut hasher);
+    finding.unit.hash(&mut hasher);
+    finding.message.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn union_paths<'a, I>(
@@ -601,6 +640,32 @@ mod tests {
     use super::*;
     use gitmonger_core::{ApplyOptions, CacheMode, GateOptions, apply};
     use gitmonger_fixtures::{import_dag_fixture, rust_crate_fixture};
+
+    #[test]
+    fn finding_union_handles_order_path_cap_without_duplicates() {
+        let additions = (0..MAX_DEP_ATOMS)
+            .map(|index| Finding {
+                code: format!("finding.{index}"),
+                severity: gitmonger_core::Severity::Warn,
+                path: Some(format!("path-{index}")),
+                unit: None,
+                message: String::from("diagnostic"),
+            })
+            .collect::<Vec<_>>();
+        let mut target = Vec::new();
+
+        append_unique(&mut target, &additions).expect("bounded finding union");
+        assert_eq!(target.len(), MAX_DEP_ATOMS);
+        assert_eq!(
+            target.first().map(|finding| finding.code.as_str()),
+            Some("finding.0")
+        );
+        let last_code = format!("finding.{}", MAX_DEP_ATOMS - 1);
+        assert_eq!(
+            target.last().map(|finding| finding.code.as_str()),
+            Some(last_code.as_str())
+        );
+    }
 
     #[test]
     fn dsu_is_bounded_and_deterministic() {

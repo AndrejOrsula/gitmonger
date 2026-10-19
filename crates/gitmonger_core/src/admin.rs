@@ -5,7 +5,7 @@
 //! ref after restoring its existing tree in the working copy; `unlock` removes
 //! an operation lock whose owner provably exited.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -378,12 +378,20 @@ fn backups_backend<B: VcsBackend>(
     } else {
         Vec::new()
     };
+    let selected_index = if write {
+        Some(selected_ref_index(&selected)?)
+    } else {
+        None
+    };
     let paired = groups.values().filter(|members| is_pair(members)).count();
     let mut removed = Vec::new();
     if write {
         let runner = backend.runner().map_err(AdminError::from)?;
         for entry in &inventory.entries {
-            if !selected.iter().any(|name| name == &entry.name) {
+            if !selected_index
+                .as_ref()
+                .is_some_and(|names| names.contains(entry.name.as_str()))
+            {
                 continue;
             }
             if let Err(failure) = backend.edit_refs(
@@ -1372,13 +1380,13 @@ fn select_prune(
         slots.sort_unstable_by(|left, right| right.cmp(left));
         slots.dedup();
     }
+    let retained = by_branch
+        .iter()
+        .flat_map(|(branch, slots)| slots.iter().take(keep).map(|slot| (*branch, *slot)))
+        .collect::<BTreeSet<_>>();
     let mut selected = Vec::new();
     for ((branch, slot), members) in groups {
-        let slots = by_branch
-            .get(branch.as_str())
-            .map_or(&[][..], Vec::as_slice);
-        let retained = keep != 0 && slots.iter().take(keep).any(|item| item == slot);
-        if retained {
+        if retained.contains(&(branch.as_str(), *slot)) {
             continue;
         }
         let paired = is_pair(members);
@@ -1395,6 +1403,18 @@ fn select_prune(
     }
     selected.sort();
     selected
+}
+
+fn selected_ref_index(selected: &[String]) -> Result<HashSet<&str>, AdminError> {
+    let mut index = HashSet::new();
+    index.try_reserve(selected.len()).map_err(|error| {
+        AdminError::repository(
+            "repo.resources",
+            format!("could not index selected administrative refs: {error}"),
+        )
+    })?;
+    index.extend(selected.iter().map(String::as_str));
+    Ok(index)
 }
 
 fn append_orphan_findings(groups: &BTreeMap<SlotKey, Vec<&SlotRef>>, findings: &mut Vec<Finding>) {
@@ -1508,7 +1528,9 @@ mod tests {
 
     use super::{
         BackupKind, SlotRef, append_orphan_findings, group_slots, orphan_count, parse_slot_ref,
+        selected_ref_index,
     };
+    use crate::limits::MAX_PROVENANCE_COMMITS;
     use crate::{ApplyOptions, PlanFormat, Severity, apply, model};
 
     type BackendResult<T> = std::result::Result<T, BackendError>;
@@ -1704,6 +1726,23 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn selected_ref_index_handles_all_administrative_prefix_caps() {
+        let selected = (0..MAX_PROVENANCE_COMMITS * 3)
+            .map(|index| format!("refs/gitmonger/backup/topic/{index}"))
+            .collect::<Vec<_>>();
+        let index = selected_ref_index(&selected).expect("bounded selected refs");
+
+        assert_eq!(index.len(), MAX_PROVENANCE_COMMITS * 3);
+        assert!(index.contains("refs/gitmonger/backup/topic/0"));
+        let last = format!(
+            "refs/gitmonger/backup/topic/{}",
+            MAX_PROVENANCE_COMMITS * 3 - 1
+        );
+        assert!(index.contains(last.as_str()));
+        assert!(!index.contains("refs/gitmonger/backup/topic/not-selected"));
     }
 
     #[test]
