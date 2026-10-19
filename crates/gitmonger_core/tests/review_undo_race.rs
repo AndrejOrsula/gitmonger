@@ -4,8 +4,6 @@
 
 use std::env;
 use std::error::Error as StdError;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -104,10 +102,7 @@ fn run_wrapped_child(test_name: &str, target: &str) -> Result {
     let wrapper_root = tempdir()?;
     let wrapper = wrapper_root.path().join("git");
     let marker = wrapper_root.path().join("moved");
-    fs::write(&wrapper, GIT_WRAPPER)?;
-    let mut permissions = fs::metadata(&wrapper)?.permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&wrapper, permissions)?;
+    gitmonger_fixtures::write_executable(&wrapper, GIT_WRAPPER.as_bytes())?;
 
     let real_git =
         env::split_paths(&env::var_os("PATH").ok_or("PATH is unavailable while locating Git")?)

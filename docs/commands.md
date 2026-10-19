@@ -230,8 +230,8 @@ is incomplete (`gate.unprobed`).
 
 ### Gates and signatures
 
-Gate options include `--gate [<cmd>]`, `--gate-from cargo-check|cargo-test|pytest|npm-build`, `--keep-going` and
-`--no-gate-cache`. Command strings are split into argv and executed directly,
+Gate options include `--gate [<cmd>]`, `--gate-from cargo-check|cargo-test|pytest|npm-build`, `--keep-going`,
+`--no-gate-cache` and `--gate-timeout <SECONDS>`. Command strings are split into argv and executed directly,
 without a shell or wrapper, from the repository root. Bare `--gate` selects
 `[policy] gate`; an explicit command or preset overrides it. A saved gate is
 inert unless selected by an apply flag. Apply previews run no gate. Gated
@@ -294,6 +294,7 @@ marked as warnings; warnings alone exit 0. Exit codes classify the CLI:
 | `3` | Gate failed on a split unit |
 | `4` | Verification failed: tree, signature or descendant audit |
 | `5` | Repository state unsuitable, including base or target gate failure |
+| `129`, `130`, `143` | Interrupted by `SIGHUP`, `SIGINT` or `SIGTERM` (128 plus the signal) |
 
 Common findings:
 
@@ -311,7 +312,8 @@ Common findings:
 | `repo.provenance`, `repo.branch_moved`, `repo.undo_stale`, `repo.head_changed` | Ref or stored evidence changed; stop and inspect state. |
 | `gate.base_failed`, `gate.target_failed` | Baseline failed; exit 5, no unit is blamed. |
 | `gate.failed`, `gate.vacuous`, `gate.dirtied_working_copy` | Unit gate failed, source reachability was absent, or tracked files changed; exit 3. |
-| `gate.unprobed`, `gate.untracked_output`, `gate.cache_read`, `gate.cache_write` | Warnings; review missing evidence, output or cache status. Untracked output is listed and kept. |
+| `gate.unprobed`, `gate.untracked_output`, `gate.orphaned_output`, `gate.timeout`, `gate.cache_read`, `gate.cache_write` | Warnings; review missing evidence, output, leftover processes, the timeout or cache status. Untracked output is listed and kept. |
+| `gate.interrupted` | A signal stopped the gate after restoration; exit 128 plus the signal. |
 | `verify.tree_mismatch`, `verify.reparent` | Audited history failed its tree or descendant check; exit 4. |
 | `verify.signature` | `N`, `B` and unknown statuses fail; `E/U/X/Y/R` warn by default and fail in strict mode. |
 | `todo.*`, `hc.*`, `churn.*`, `jj.*`, `forge.*`, `admin.*` | Command-specific finding; run `gitmonger --explain <code>`. |
@@ -331,15 +333,34 @@ Apply, undo, pruning and gated verify share one operation lock in the
 repository's common Git directory, so linked worktrees exclude each other;
 previews do not take it.
 
-Checkout safety caps Git stdout at 64 MiB and stderr at 1 MiB, and limits path
-records and retained dirty paths to 100,000. Exceeding a cap reports
-`repo.resources`.
+Git subprocesses run with untranslated messages (`LC_ALL=C`, `LANGUAGE=C`), no
+terminal prompt and no repository redirects such as `GIT_DIR` or
+`GIT_INDEX_FILE`, in their own process group like gates. Their stdout is capped
+at 64 MiB and stderr at 1 MiB; checkout also limits path records and retained
+dirty paths to 100,000. Exceeding a cap reports `repo.resources`. Gitmonger and
+its Git subprocesses read the same configuration: system, global
+(`~/.gitconfig` or XDG), repository and `GIT_CONFIG_COUNT` entries.
+`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and
+`GIT_CONFIG_PARAMETERS` (`git -c`) are ignored, so the signing default, the
+signer and verification agree.
 
-Gates run serially in the working copy after baselines. Tracked changes are
+Gates run serially in the working copy after baselines. Each gate runs in its
+own process group on Unix. When the gate exits, processes that still hold its
+output get two seconds to finish (`gate.orphaned_output` if they do not), and
+then the whole group is killed, so watchers and servers a gate leaves in its
+group do not outlive it. Tracked changes are
 reported and restored, together with the original HEAD where safe. Untracked
 and ignored output is listed but never removed or snapshotted; gate changes to
-pre-existing untracked or ignored files are not restored. There is no managed
-gate timeout or cancellation. `gate.restored == true` means the gate checkout
+pre-existing untracked or ignored files are not restored. `--gate-timeout`
+bounds each gate invocation: a gate still running when it elapses has its
+process group killed, and its stage fails with the stage's usual failure code
+and exit status plus a `gate.timeout` warning. Without it a gate may run
+indefinitely.
+
+On Unix, `SIGINT`, `SIGTERM` and `SIGHUP` are managed. A signal during the last gate still
+fails the session, so the series is not published. A second signal, or a first one outside
+those phases, exits at once like the default action and can leave the
+recovery state described below. `gate.restored == true` means the gate checkout
 was restored; it does not mean undo ran or was applied. Successful
 `undo --apply` instead reports `applied == true` in its undo result.
 
@@ -352,7 +373,8 @@ matching slots.
 If apply, verify or undo fails to restore state, or reports
 `gate.restored == false`, keep backup and run refs and stop. Inspect branch,
 HEAD, working-copy state and `gitmonger backups`. Do not retry blindly, reset
-or clean. A gate interruption can leave the checkout needing manual recovery.
+or clean. A forced exit during a gate, such as a second interrupt, can leave
+the checkout needing manual recovery.
 The tool never pushes; `forge` only prints commands for the caller.
 
 A killed operation can leave its lock behind; later writes then fail with

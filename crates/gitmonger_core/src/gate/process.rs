@@ -5,18 +5,15 @@
 //! child's raw status together with bounded byte captures of both output
 //! streams.  Rendering those bytes is the caller's responsibility.
 
-use std::fmt;
-use std::io::{self, Read};
-use std::panic::AssertUnwindSafe;
+use std::io;
 use std::path::Path;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::process::{self as supervisor, Options};
 
 /// Maximum number of bytes retained from either gate output stream.
 ///
@@ -26,26 +23,8 @@ use thiserror::Error;
 /// limit while both pipes are drained concurrently.
 pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 
-const READ_CHUNK_BYTES: usize = 8192;
-const WAIT_POLL: Duration = Duration::from_millis(20);
-
 /// Which captured output stream encountered a process error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ProcessStream {
-    /// The child's standard output.
-    Stdout,
-    /// The child's standard error.
-    Stderr,
-}
-
-impl fmt::Display for ProcessStream {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Stdout => formatter.write_str("stdout"),
-            Self::Stderr => formatter.write_str("stderr"),
-        }
-    }
-}
+pub use crate::process::Stream as ProcessStream;
 
 /// The raw status returned by a completed gate child.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -149,8 +128,8 @@ pub enum ProcessError {
         #[source]
         source: io::Error,
     },
-    /// The child could not be stopped after a capture failure.
-    #[error("could not stop gate after a capture failure: {source}")]
+    /// The child could not be stopped.
+    #[error("could not stop gate: {source}")]
     Kill {
         /// Operating-system kill error.
         #[source]
@@ -235,19 +214,36 @@ pub fn validate_argv(argv: &[String]) -> Result<(), ProcessError> {
 /// Returns an error when argv validation, process creation, waiting, output
 /// capture, or bounded-resource handling fails.
 pub fn run(repository: &Path, argv: &[String]) -> Result<ProcessResult, ProcessError> {
-    run_with_target_dir(repository, argv, None)
+    run_with_target_dir(repository, argv, None, None).map(|supervised| supervised.result)
+}
+
+/// A gate result together with supervision facts that are not part of the
+/// cached result.
+#[derive(Debug)]
+pub(super) struct Supervised {
+    /// Raw status and bounded output.
+    pub(super) result: ProcessResult,
+    /// Whether a descendant held an output stream open after the gate exited.
+    pub(super) orphaned: bool,
+    /// Whether the timeout elapsed and the gate's process group was killed.
+    pub(super) timed_out: bool,
+    /// Whether an interrupt request stopped the gate.
+    pub(super) interrupted: bool,
 }
 
 /// Run a gate while directing Cargo builds to an owned target directory.
 ///
 /// The argument vector remains literal. The override is applied only through
 /// the child environment, which Cargo gives precedence over configuration
-/// files.
+/// files. The gate runs in its own process group, which is killed once the
+/// gate exits, `timeout` elapses or an interrupt is requested; see
+/// [`crate::process`].
 pub(super) fn run_with_target_dir(
     repository: &Path,
     argv: &[String],
     target_dir: Option<&Path>,
-) -> Result<ProcessResult, ProcessError> {
+    timeout: Option<Duration>,
+) -> Result<Supervised, ProcessError> {
     validate_argv(argv)?;
     let Some((executable, arguments)) = argv.split_first() else {
         return Err(ProcessError::EmptyArgv);
@@ -257,206 +253,53 @@ pub(super) fn run_with_target_dir(
     command
         .args(arguments)
         .current_dir(repository)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
     if let Some(target_dir) = target_dir {
         command
             .env("CARGO_TARGET_DIR", target_dir)
             .env("CARGO_BUILD_TARGET_DIR", target_dir)
             .env("CARGO_BUILD_BUILD_DIR", target_dir);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|source| ProcessError::Spawn { source })?;
-
-    let Some(stdout) = child.stdout.take() else {
-        stop_child(&mut child);
-        return Err(ProcessError::MissingPipe {
-            stream: ProcessStream::Stdout,
-        });
+    let options = Options {
+        deadline: timeout,
+        interruptible: true,
+        ..Options::new(MAX_CAPTURE_BYTES, MAX_CAPTURE_BYTES)
     };
-    let Some(stderr) = child.stderr.take() else {
-        stop_child(&mut child);
-        return Err(ProcessError::MissingPipe {
-            stream: ProcessStream::Stderr,
-        });
-    };
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stdout_reader = match spawn_reader(stdout, ProcessStream::Stdout, Arc::clone(&stop)) {
-        Ok(reader) => reader,
-        Err(error) => {
-            stop.store(true, Ordering::Release);
-            stop_child(&mut child);
-            return Err(error);
-        }
-    };
-    let stderr_reader = match spawn_reader(stderr, ProcessStream::Stderr, Arc::clone(&stop)) {
-        Ok(reader) => reader,
-        Err(error) => {
-            stop.store(true, Ordering::Release);
-            stop_child(&mut child);
-            let _ = stdout_reader.join();
-            return Err(error);
-        }
-    };
-
-    let wait_result = wait_for_child(&mut child, &stop);
-    let stdout_result = join_reader(stdout_reader, ProcessStream::Stdout);
-    let stderr_result = join_reader(stderr_reader, ProcessStream::Stderr);
-
-    let stdout = stdout_result?;
-    let stderr = stderr_result?;
-    let status = wait_result?;
-
-    Ok(ProcessResult {
-        status: ProcessStatus::from_exit_status(status),
-        stdout: stdout.bytes,
-        stderr: stderr.bytes,
-        stdout_truncated: stdout.truncated,
-        stderr_truncated: stderr.truncated,
+    let outcome = supervisor::run(command, &options).map_err(ProcessError::from)?;
+    Ok(Supervised {
+        result: ProcessResult {
+            status: ProcessStatus::from_exit_status(outcome.status),
+            stdout: outcome.stdout.bytes,
+            stderr: outcome.stderr.bytes,
+            stdout_truncated: outcome.stdout.truncated,
+            stderr_truncated: outcome.stderr.truncated,
+        },
+        orphaned: outcome.orphaned,
+        timed_out: outcome.timed_out,
+        interrupted: outcome.interrupted,
     })
 }
 
-fn spawn_reader(
-    reader: impl Read + Send + 'static,
-    stream: ProcessStream,
-    stop: Arc<AtomicBool>,
-) -> Result<JoinHandle<Result<CapturedOutput, CaptureFailure>>, ProcessError> {
-    let capture_stop = Arc::clone(&stop);
-    thread::Builder::new()
-        .name(format!("gitmonger-gate-{stream}"))
-        .spawn(move || {
-            if let Ok(result) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                capture(reader, stream, &capture_stop)
-            })) {
-                result
-            } else {
-                stop.store(true, Ordering::Release);
-                Err(CaptureFailure::Panic { stream })
+impl From<supervisor::Error> for ProcessError {
+    fn from(error: supervisor::Error) -> Self {
+        match error {
+            supervisor::Error::Spawn { source } => Self::Spawn { source },
+            supervisor::Error::MissingPipe { stream } => Self::MissingPipe { stream },
+            supervisor::Error::ReaderSpawn { stream, source } => {
+                Self::ReaderSpawn { stream, source }
             }
-        })
-        .map_err(|source| ProcessError::ReaderSpawn { stream, source })
-}
-
-fn capture(
-    mut reader: impl Read,
-    stream: ProcessStream,
-    stop: &AtomicBool,
-) -> Result<CapturedOutput, CaptureFailure> {
-    let mut output = Vec::new();
-    let mut truncated = false;
-    let mut buffer = [0_u8; READ_CHUNK_BYTES];
-    loop {
-        let read = loop {
-            match reader.read(&mut buffer) {
-                Ok(read) => break read,
-                Err(source) if source.kind() == io::ErrorKind::Interrupted => {}
-                Err(source) => {
-                    stop.store(true, Ordering::Release);
-                    return Err(CaptureFailure::Io { stream, source });
-                }
-            }
-        };
-        if read == 0 {
-            return Ok(CapturedOutput {
-                bytes: output,
-                truncated,
-            });
-        }
-        let remaining = MAX_CAPTURE_BYTES.saturating_sub(output.len());
-        let retained = remaining.min(read);
-        if retained < read {
-            truncated = true;
-        }
-        if retained != 0 {
-            output.try_reserve_exact(retained).map_err(|_| {
-                stop.store(true, Ordering::Release);
-                CaptureFailure::Resources { stream }
-            })?;
-            output.extend(buffer.iter().copied().take(retained));
+            supervisor::Error::Wait { source } => Self::Wait { source },
+            supervisor::Error::Kill { source } => Self::Kill { source },
+            supervisor::Error::Capture { stream, source } => Self::Capture { stream, source },
+            supervisor::Error::CaptureResources { stream } => Self::CaptureResources { stream },
+            supervisor::Error::ReaderPanic { stream } => Self::ReaderPanic { stream },
         }
     }
-}
-
-fn wait_for_child(child: &mut Child, stop: &AtomicBool) -> Result<ExitStatus, ProcessError> {
-    let mut wait_error = None;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => thread::sleep(WAIT_POLL),
-            Err(source) => {
-                wait_error = Some(ProcessError::Wait { source });
-                break;
-            }
-        }
-    }
-
-    let kill_error = child
-        .kill()
-        .err()
-        .filter(|error| error.kind() != io::ErrorKind::NotFound);
-    let status = child
-        .wait()
-        .map_err(|source| ProcessError::Wait { source })?;
-    if let Some(error) = wait_error {
-        return Err(error);
-    }
-    if let Some(source) = kill_error {
-        return Err(ProcessError::Kill { source });
-    }
-    Ok(status)
-}
-
-fn stop_child(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-fn join_reader(
-    reader: JoinHandle<Result<CapturedOutput, CaptureFailure>>,
-    stream: ProcessStream,
-) -> Result<CapturedOutput, ProcessError> {
-    match reader.join() {
-        Ok(Ok(output)) => Ok(output),
-        Ok(Err(CaptureFailure::Io { stream, source })) => {
-            Err(ProcessError::Capture { stream, source })
-        }
-        Ok(Err(CaptureFailure::Resources { stream })) => {
-            Err(ProcessError::CaptureResources { stream })
-        }
-        Ok(Err(CaptureFailure::Panic { stream })) => Err(ProcessError::ReaderPanic { stream }),
-        Err(_) => Err(ProcessError::ReaderPanic { stream }),
-    }
-}
-
-#[derive(Debug)]
-struct CapturedOutput {
-    bytes: Vec<u8>,
-    truncated: bool,
-}
-
-#[derive(Debug)]
-enum CaptureFailure {
-    Io {
-        stream: ProcessStream,
-        source: io::Error,
-    },
-    Resources {
-        stream: ProcessStream,
-    },
-    Panic {
-        stream: ProcessStream,
-    },
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_CAPTURE_BYTES, ProcessError, run, validate_argv};
+    use super::{MAX_CAPTURE_BYTES, ProcessError, run, run_with_target_dir, validate_argv};
     use std::path::Path;
 
     #[test]
@@ -508,6 +351,52 @@ mod tests {
         assert_ne!(output.stderr, b"");
         assert!(!output.stdout_truncated);
         assert!(!output.stderr_truncated);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemonising_gate_returns_and_reports_orphaned_output() {
+        let repository = tempfile::tempdir().expect("temporary repository path");
+        let started = std::time::Instant::now();
+        let supervised = run_with_target_dir(
+            repository.path(),
+            &[
+                String::from("sh"),
+                String::from("-c"),
+                String::from("sleep 30 & echo built"),
+            ],
+            None,
+            None,
+        )
+        .expect("daemonising gate");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(supervised.orphaned);
+        assert!(!supervised.timed_out);
+        assert!(supervised.result.status.success);
+        assert_eq!(supervised.result.stdout, b"built\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_past_its_timeout_is_killed_with_its_output_so_far() {
+        let repository = tempfile::tempdir().expect("temporary repository path");
+        let started = std::time::Instant::now();
+        let supervised = run_with_target_dir(
+            repository.path(),
+            &[
+                String::from("sh"),
+                String::from("-c"),
+                String::from("echo started; sleep 30"),
+            ],
+            None,
+            Some(std::time::Duration::from_millis(500)),
+        )
+        .expect("timed-out gate");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert!(supervised.timed_out);
+        assert!(!supervised.result.status.success);
+        assert_eq!(supervised.result.status.signal(), Some(9));
+        assert_eq!(supervised.result.stdout, b"started\n");
     }
 
     #[cfg(unix)]

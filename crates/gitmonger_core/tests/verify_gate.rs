@@ -71,6 +71,7 @@ fn gate_options() -> VerifyOptions {
             ],
             keep_going: false,
             cache: CacheMode::Use,
+            timeout: None,
         }),
     }
 }

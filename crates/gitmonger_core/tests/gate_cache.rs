@@ -46,6 +46,7 @@ counter.write_text(str(value + 1))
                 ],
                 keep_going: false,
                 cache,
+                timeout: None,
             }),
             ..ApplyOptions::default()
         }

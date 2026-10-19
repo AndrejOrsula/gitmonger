@@ -28,11 +28,18 @@ clap = { version = "4.5", features = ["derive"] }
 clap_complete = "=4.6.11"
 clap_mangen = "=0.3.3"
 gix = { version = "0.87", features = ["sha256"] }
+# Unix-only: gitmonger_vcs::process kills a child's process group, waits
+# without reaping and wakes blocked pipe readers through these safe wrappers,
+# so `unsafe_code = "forbid"` holds. Already in the lockfile through tempfile.
+rustix = { version = "1", default-features = false, features = ["event", "process", "std"] }
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 shell-words = "1.1"
 sigpipe = "0.1"
+# Unix signal routing for managed interruption; already in the lockfile
+# through gix.
+signal-hook = { version = "0.4", default-features = false }
 tempfile = "3.22"
 thiserror = "2.0"
 toml = "0.9"

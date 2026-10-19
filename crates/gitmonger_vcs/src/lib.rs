@@ -5,11 +5,13 @@ pub mod checkout;
 pub mod churn;
 pub mod date;
 pub mod diff;
+mod git_command;
 pub mod hash;
 pub mod hunks;
 pub mod inspect;
 pub mod notes;
 pub mod operation_lock;
+pub mod process;
 pub mod write;
 
 pub use checkout::{CheckoutState, Dirty};

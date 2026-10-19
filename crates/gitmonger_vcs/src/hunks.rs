@@ -435,7 +435,6 @@ mod tests {
     use super::{HunkRecord, NO_NEWLINE_MARKER, sha256, text_hunks};
     use std::collections::BTreeSet;
     use std::fs;
-    use std::process::Command;
 
     fn set(indices: &[usize]) -> BTreeSet<usize> {
         indices.iter().copied().collect()
@@ -619,7 +618,7 @@ mod tests {
         }
         let before_arg = before_path.to_string_lossy().into_owned();
         let after_arg = after_path.to_string_lossy().into_owned();
-        let output = match Command::new("git")
+        let output = match crate::git_command::new()
             .args([
                 "diff",
                 "--no-index",
@@ -632,7 +631,6 @@ mod tests {
             ])
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("LC_ALL", "C")
             .output()
         {
             Ok(value) => value,

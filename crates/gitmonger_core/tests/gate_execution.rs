@@ -8,7 +8,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use gitmonger_core::{
-        ApplyError, ApplyOptions, CacheMode, GateOptions, GateStage, Plan, apply, model,
+        ApplyError, ApplyOptions, CacheMode, GateOptions, GateStage, Plan, Severity, apply, model,
     };
     use gitmonger_fixtures::GitRepository;
     use tempfile::{TempDir, tempdir};
@@ -196,6 +196,7 @@ if stage in fail:
             argv,
             keep_going: config.keep_going,
             cache: CacheMode::Bypass,
+            timeout: None,
         }
     }
 
@@ -581,6 +582,154 @@ if stage in fail:
         assert_eq!(log.stages(), vec![0, 4, 1, 2, 3]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_gate_that_leaves_a_process_holding_its_output_cannot_hang_apply() {
+        let fixture = three_unit_fixture();
+        let started = std::time::Instant::now();
+        let report = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(GateOptions {
+                    argv: vec![
+                        "sh".to_owned(),
+                        "-c".to_owned(),
+                        "sleep 60 & echo gate passed".to_owned(),
+                    ],
+                    keep_going: false,
+                    cache: CacheMode::Bypass,
+                    timeout: None,
+                }),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect("daemonising gate");
+
+        // Five gate runs (base, target, three units), each bounded by the
+        // drain grace rather than by the sleeping grandchild.
+        assert!(started.elapsed() < std::time::Duration::from_secs(45));
+        assert!(report.applied);
+        let gate = report.gate.expect("gate report");
+        assert!(gate.restored);
+        let orphaned = report
+            .findings
+            .iter()
+            .filter(|finding| finding.code == "gate.orphaned_output")
+            .count();
+        assert_eq!(orphaned, 5, "{:?}", report.findings);
+        assert!(
+            !fixture
+                .repository
+                .path()
+                .join(".git/gitmonger-gate.lock")
+                .exists()
+        );
+    }
+
+    fn timed_gate(script: &str, timeout: std::time::Duration) -> GateOptions {
+        GateOptions {
+            argv: vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+            keep_going: false,
+            cache: CacheMode::Bypass,
+            timeout: Some(timeout),
+        }
+    }
+
+    #[test]
+    fn a_unit_gate_past_its_timeout_fails_the_unit_and_restores_the_branch() {
+        let fixture = three_unit_fixture();
+        let before_head = fixture.repository.head_oid().expect("head before apply");
+        let started = std::time::Instant::now();
+        // Only unit 1 has the target `a.txt` beside the base `b.txt`.
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(timed_gate(
+                    "if grep -q target-a a.txt && grep -q base-b b.txt; then sleep 60; fi",
+                    std::time::Duration::from_secs(2),
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("a timed-out unit must fail apply");
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert_eq!(error.code(), "gate.failed");
+        assert_eq!(error.exit_code(), 3);
+        let timeout = error
+            .findings
+            .iter()
+            .find(|finding| finding.code == "gate.timeout")
+            .expect("gate.timeout finding");
+        assert_eq!(timeout.severity, Severity::Warn);
+        assert_eq!(timeout.unit, Some(1));
+        let failure = error
+            .findings
+            .iter()
+            .find(|finding| finding.code == "gate.failed")
+            .expect("gate.failed finding");
+        assert_eq!(failure.unit, Some(1));
+        assert!(
+            failure.message.contains("timed out after 2 s"),
+            "{failure:?}"
+        );
+        assert!(
+            !error
+                .findings
+                .iter()
+                .any(|finding| finding.code == "gate.repair_hint"),
+            "{:?}",
+            error.findings
+        );
+        let gate = error.gate.as_ref().expect("gate report");
+        assert!(gate.restored);
+        assert_eq!(
+            fixture.repository.head_oid().expect("head after apply"),
+            before_head
+        );
+        assert!(
+            !fixture
+                .repository
+                .path()
+                .join(".git/gitmonger-gate.lock")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn a_baseline_gate_past_its_timeout_exits_as_a_baseline_failure() {
+        let fixture = three_unit_fixture();
+        let error = apply(
+            fixture.repository.path(),
+            &plan(&fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(timed_gate(
+                    "sleep 60",
+                    std::time::Duration::from_millis(500),
+                )),
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("a timed-out baseline must fail apply");
+
+        assert_eq!(error.code(), "gate.base_failed");
+        assert_eq!(error.exit_code(), 5);
+        let timeout = error
+            .findings
+            .iter()
+            .find(|finding| finding.code == "gate.timeout")
+            .expect("gate.timeout finding");
+        assert_eq!(timeout.unit, None);
+        assert!(timeout.message.contains("500 ms"), "{timeout:?}");
+        let runs = &error.gate.as_ref().expect("gate report").runs;
+        assert_eq!(runs.len(), 1, "no gate may run after a failed baseline");
+    }
+
     #[test]
     fn dirty_working_copy_is_rejected_before_persistent_gate_writes() {
         let fixture = three_unit_fixture();
@@ -667,6 +816,7 @@ if stage in fail:
                     argv: Vec::new(),
                     keep_going: false,
                     cache: CacheMode::Bypass,
+                    timeout: None,
                 }),
                 ..ApplyOptions::default()
             },

@@ -10,6 +10,7 @@ pub mod hunks;
 pub mod metadata;
 pub mod model;
 pub mod order;
+pub use gitmonger_vcs::process;
 pub mod range;
 mod resource;
 pub mod signature;

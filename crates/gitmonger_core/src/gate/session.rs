@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gitmonger_vcs::{BackendError, CheckoutState, Signature, VcsBackend};
 use serde::Serialize;
@@ -87,6 +87,8 @@ pub fn execute<B: VcsBackend>(
     options: &GateOptions,
     cache_actor: Option<&Signature>,
 ) -> GateReport {
+    // A first interrupt stops the running gate; restoration still completes.
+    let _section = crate::process::interrupt::Section::enter();
     let mut report = GateReport::default();
     if !reserve_report(&mut report, commits) {
         return report;
@@ -195,6 +197,17 @@ impl<B: VcsBackend> Coordinator<'_, B> {
                 break;
             }
         }
+        // An interrupt after the last gate passed still keeps the caller from
+        // publishing the series.
+        if crate::process::interrupt::requested().is_some()
+            && !self
+                .report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "gate.interrupted")
+        {
+            push_interrupted_finding(&mut self.report, None, "interrupted after the gates ran");
+        }
         if self.unsafe_restore {
             self.report.restored = false;
         } else {
@@ -211,6 +224,14 @@ impl<B: VcsBackend> Coordinator<'_, B> {
 
     fn run_commit(&mut self, commit: &GateCommit, cache_actor: Option<&Signature>) -> bool {
         let findings_start = self.report.findings.len();
+        if crate::process::interrupt::requested().is_some() {
+            push_interrupted_finding(
+                &mut self.report,
+                commit.stage.unit(),
+                "interrupted before this gate ran",
+            );
+            return false;
+        }
         if let Err(error) = check_branch(self.backend, &self.original) {
             push_backend_finding(&mut self.report, &error);
             return false;
@@ -248,11 +269,17 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             stopped = true;
         }
 
-        let unit_failed = self
-            .report
-            .findings
-            .get(findings_start..)
-            .is_some_and(|findings| report_has_stage_error(findings, &commit.stage));
+        let stage_findings = self.report.findings.get(findings_start..);
+        let unit_failed =
+            stage_findings.is_some_and(|findings| report_has_stage_error(findings, &commit.stage));
+        // Reordering units cannot shorten a gate that ran out of time or was
+        // interrupted, and an interrupt stops the series even with keep-going.
+        let has_code = |code: &str| {
+            stage_findings
+                .is_some_and(|findings| findings.iter().any(|finding| finding.code == code))
+        };
+        let timed_out = has_code("gate.timeout");
+        let interrupted = has_code("gate.interrupted");
         if self.report.resource_failure {
             stopped = true;
         }
@@ -265,7 +292,7 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             &mut stopped,
         );
         push_run(&mut self.report, run);
-        if stopped {
+        if stopped || interrupted {
             return false;
         }
         if is_baseline(&commit.stage) {
@@ -273,16 +300,18 @@ impl<B: VcsBackend> Coordinator<'_, B> {
                 return false;
             }
         } else if unit_failed {
-            push_finding(
-                &mut self.report,
-                Finding {
-                    code: "gate.repair_hint".into(),
-                    severity: Severity::Warn,
-                    path: None,
-                    unit: commit.stage.unit(),
-                    message: repair_hint(&commit.stage).into(),
-                },
-            );
+            if !timed_out && !interrupted {
+                push_finding(
+                    &mut self.report,
+                    Finding {
+                        code: "gate.repair_hint".into(),
+                        severity: Severity::Warn,
+                        path: None,
+                        unit: commit.stage.unit(),
+                        message: repair_hint(&commit.stage).into(),
+                    },
+                );
+            }
             if !self.options.keep_going {
                 return false;
             }
@@ -378,9 +407,15 @@ fn run_process(
         target_dir,
         target_dir_error,
     );
-    match process::run_with_target_dir(work_dir, &options.argv, target_dir) {
-        Ok(result) => {
-            let success = result.status.success;
+    match process::run_with_target_dir(work_dir, &options.argv, target_dir, options.timeout) {
+        Ok(supervised) => {
+            if supervised.orphaned {
+                push_orphaned_output_warning(report, &commit.stage);
+            }
+            let result = supervised.result;
+            // A gate that exits in the instant its deadline is enforced still
+            // ran past the limit; never let that race read as a pass.
+            let success = result.status.success && !supervised.timed_out && !supervised.interrupted;
             let mut evidence = Vec::new();
             let mut probe_results = Vec::new();
             if success {
@@ -390,6 +425,14 @@ fn run_process(
                 let mut findings = outcome.findings;
                 attach_unit(&mut findings, commit.stage.unit());
                 append_findings(report, findings);
+            } else if supervised.interrupted {
+                push_interrupted_finding(
+                    report,
+                    commit.stage.unit(),
+                    "the gate was interrupted; its process group was killed",
+                );
+            } else if supervised.timed_out {
+                push_timeout_findings(report, &commit.stage, options.timeout);
             } else {
                 push_failure_finding(report, &commit.stage, &result);
             }
@@ -692,6 +735,21 @@ fn write_pending_cache<B: VcsBackend>(
     }
 }
 
+fn push_orphaned_output_warning(report: &mut GateReport, stage: &GateStage) {
+    push_finding(
+        report,
+        Finding {
+            code: "gate.orphaned_output".into(),
+            severity: Severity::Warn,
+            path: None,
+            unit: stage.unit(),
+            message: "a process started by the gate kept its output open after the gate exited; \
+                      the gate's process group was killed"
+                .to_owned(),
+        },
+    );
+}
+
 fn push_cache_write_warning(report: &mut GateReport, message: impl Into<String>) {
     push_finding(
         report,
@@ -757,6 +815,65 @@ fn push_failure_finding(
             message,
         },
     );
+}
+
+/// Fail the session because an interrupt was requested: during a gate, before
+/// one started, or after the last one passed.
+fn push_interrupted_finding(report: &mut GateReport, unit: Option<usize>, message: &str) {
+    push_finding(
+        report,
+        Finding {
+            code: "gate.interrupted".into(),
+            severity: Severity::Error,
+            path: None,
+            unit,
+            message: message.to_owned(),
+        },
+    );
+}
+
+/// Fail a stage whose gate outlived its timeout, then name the cause with a
+/// `gate.timeout` warning so the stage's failure code keeps its exit status.
+fn push_timeout_findings(report: &mut GateReport, stage: &GateStage, timeout: Option<Duration>) {
+    let limit = timeout.map_or_else(|| "its timeout".to_owned(), display_duration);
+    let message = match stage {
+        GateStage::Descendant { descendant } => {
+            format!("descendant {descendant} gate timed out after {limit}")
+        }
+        GateStage::Base | GateStage::Target | GateStage::Unit { .. } => {
+            format!("gate timed out after {limit}")
+        }
+    };
+    push_finding(
+        report,
+        Finding {
+            code: stage.failure_code().into(),
+            severity: Severity::Error,
+            path: None,
+            unit: stage.unit(),
+            message,
+        },
+    );
+    push_finding(
+        report,
+        Finding {
+            code: "gate.timeout".into(),
+            severity: Severity::Warn,
+            path: None,
+            unit: stage.unit(),
+            message: format!(
+                "the gate was still running after {limit}; its process group was killed"
+            ),
+        },
+    );
+}
+
+fn display_duration(duration: Duration) -> String {
+    if duration.subsec_nanos() == 0 {
+        format!("{} s", duration.as_secs())
+    } else {
+        format!("{} ms", duration.as_millis())
+    }
 }
 
 fn push_process_error(report: &mut GateReport, stage: &GateStage, error: &process::ProcessError) {

@@ -9,35 +9,15 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
 
 #[cfg(test)]
 use std::cell::RefCell;
 
+use crate::git_command;
 use crate::write::{BackendError, Storage, Writer};
 
-/// Redirect-like Git environment variables that must not choose a repository
-/// or index different from the one opened by [`Writer`].
-pub(crate) const REDIRECT_ENV: &[&str] = &[
-    "GIT_DIR",
-    "GIT_COMMON_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_QUARANTINE_PATH",
-    "GIT_NAMESPACE",
-    "GIT_CEILING_DIRECTORIES",
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
-    "GIT_GRAFT_FILE",
-    "GIT_SHALLOW_FILE",
-];
-
-const GIT_STDOUT_LIMIT: usize = 64 * 1024 * 1024;
-const GIT_STDERR_LIMIT: usize = 1024 * 1024;
 const GIT_PATH_RECORD_LIMIT: usize = 100_000;
 
 #[cfg(test)]
@@ -385,13 +365,8 @@ impl Writer {
         let to = self.resolve_tree_oid(to)?;
         self.refuse_untracked_clobber(&to, work_dir)?;
 
-        let git_dir = self.repo.git_dir().to_owned();
-        let mut command = Command::new("git");
+        let mut command = git_command::repository(self.repo.git_dir(), Some(work_dir));
         command
-            .arg("--git-dir")
-            .arg(&git_dir)
-            .arg("--work-tree")
-            .arg(work_dir)
             .arg("read-tree")
             .arg("-u")
             .arg("-m")
@@ -399,31 +374,15 @@ impl Writer {
             .arg(&to)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .current_dir(work_dir);
-        for variable in REDIRECT_ENV {
-            command.env_remove(variable);
-        }
+            .stderr(Stdio::piped());
 
-        let (status, stdout, stderr) = bounded_command_output(&mut command)?;
+        let (status, stdout, stderr) = bounded_command_output(command)?;
         if status.success() {
             return Ok(());
         }
 
         let detail = command_output(&stderr, &stdout);
-        let code = if detail.contains("local changes")
-            || detail.contains("not uptodate")
-            || detail.contains("not up-to-date")
-        {
-            "repo.dirty"
-        } else if detail.contains("would be overwritten by checkout")
-            || detail.contains("would be overwritten by merge")
-            || detail.contains("would be overwritten")
-        {
-            "repo.untracked_clobber"
-        } else {
-            "repo.checkout"
-        };
+        let code = git_command::checkout_error(&detail);
         Err(BackendError::new(
             code,
             format!("Git read-tree {from} -> {to} failed: {detail}"),
@@ -499,21 +458,12 @@ impl Writer {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (status, stdout, stderr) = bounded_command_output(&mut command)?;
+        let (status, stdout, stderr) = bounded_command_output(command)?;
         if status.success() {
             return Ok(());
         }
         let detail = command_output(&stderr, &stdout);
-        let code = if detail.contains("local changes")
-            || detail.contains("not uptodate")
-            || detail.contains("not up-to-date")
-        {
-            "repo.dirty"
-        } else if detail.contains("would be overwritten") {
-            "repo.untracked_clobber"
-        } else {
-            "repo.checkout"
-        };
+        let code = git_command::checkout_error(&detail);
         Err(BackendError::new(
             code,
             format!("Git checkout to {commit} failed: {detail}"),
@@ -834,17 +784,7 @@ impl Writer {
     }
 
     fn bound_git(&self, work_dir: &Path) -> Command {
-        let mut command = Command::new("git");
-        command
-            .arg("--git-dir")
-            .arg(self.repo.git_dir())
-            .arg("--work-tree")
-            .arg(work_dir)
-            .current_dir(work_dir);
-        for variable in REDIRECT_ENV {
-            command.env_remove(variable);
-        }
-        command
+        git_command::repository(self.repo.git_dir(), Some(work_dir))
     }
 
     fn git_bytes<I, S>(&self, work_dir: &Path, args: I) -> Result<Vec<u8>, BackendError>
@@ -856,7 +796,7 @@ impl Writer {
         for arg in args {
             command.arg(arg.as_ref());
         }
-        let (status, stdout, stderr) = bounded_command_output(&mut command)?;
+        let (status, stdout, stderr) = bounded_command_output(command)?;
         if !status.success() {
             let detail = command_output(&stderr, &stdout);
             return Err(BackendError::new(
@@ -869,65 +809,25 @@ impl Writer {
 }
 
 fn bounded_command_output(
-    command: &mut Command,
+    command: Command,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BackendError> {
-    bounded_command_output_with_limits(command, GIT_STDOUT_LIMIT, GIT_STDERR_LIMIT)
+    bounded_command_output_with_limits(
+        command,
+        crate::git_command::STDOUT_LIMIT,
+        crate::git_command::STDERR_LIMIT,
+    )
 }
 
 fn bounded_command_output_with_limits(
-    command: &mut Command,
+    command: Command,
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BackendError> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| {
-        BackendError::new("repo.checkout", format!("could not invoke Git: {error}"))
-    })?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| BackendError::new("repo.checkout", "Git stdout pipe was not available"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| BackendError::new("repo.checkout", "Git stderr pipe was not available"))?;
-    let stderr_reader = thread::Builder::new()
-        .name("gitmonger-git-stderr".to_owned())
-        .spawn(move || read_limited(stderr, stderr_limit))
+    let output = crate::git_command::output_with_limits(command, None, stdout_limit, stderr_limit)
         .map_err(|error| {
-            let _ = child.kill();
-            let _ = child.wait();
-            BackendError::new(
-                "repo.checkout",
-                format!("could not read Git stderr: {error}"),
-            )
+            BackendError::new("repo.checkout", format!("could not run Git: {error}"))
         })?;
-    let stdout_result = read_limited(stdout, stdout_limit);
-    if stdout_result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child.wait().map_err(|error| {
-        BackendError::new("repo.checkout", format!("could not wait for Git: {error}"))
-    })?;
-    let (stderr, stderr_exceeded) = stderr_reader
-        .join()
-        .map_err(|_| BackendError::new("repo.checkout", "Git stderr reader panicked"))?
-        .map_err(|error| {
-            BackendError::new(
-                "repo.checkout",
-                format!("could not read Git stderr: {error}"),
-            )
-        })?;
-    let (stdout, stdout_exceeded) = stdout_result.map_err(|error| {
-        BackendError::new(
-            "repo.checkout",
-            format!("could not read Git stdout: {error}"),
-        )
-    })?;
-    if stdout_exceeded || stderr_exceeded {
+    if output.exceeded {
         return Err(BackendError::new(
             "repo.resources",
             format!(
@@ -935,7 +835,7 @@ fn bounded_command_output_with_limits(
             ),
         ));
     }
-    Ok((status, stdout, stderr))
+    Ok((output.status, output.stdout, output.stderr))
 }
 
 fn diff_args(commit: &str, cached: bool) -> Vec<String> {
@@ -1050,26 +950,6 @@ fn sorted_paths_conflict(target_paths: &[&[u8]], path: &[u8]) -> bool {
         })
 }
 
-fn read_limited(mut reader: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut bytes = Vec::new();
-    let mut exceeded = false;
-    let mut chunk = [0_u8; 8192];
-    loop {
-        let count = reader.read(&mut chunk)?;
-        if count == 0 {
-            break;
-        }
-        let remaining = limit.saturating_add(1).saturating_sub(bytes.len());
-        let retained = count.min(remaining);
-        if retained > 0 {
-            bytes.try_reserve(retained).map_err(std::io::Error::other)?;
-            bytes.extend_from_slice(&chunk[..retained]);
-        }
-        exceeded |= bytes.len() > limit || retained < count;
-    }
-    Ok((bytes, exceeded))
-}
-
 fn path_from_bytes(path: &[u8]) -> Result<PathBuf, BackendError> {
     let path = std::str::from_utf8(path).map_err(|source| {
         BackendError::new(
@@ -1135,7 +1015,7 @@ mod tests {
 
     use super::{
         CheckoutState, bounded_command_output_with_limits, checked_path_record,
-        install_restore_checkout_hook, read_limited, sorted_paths_conflict, status_paths,
+        install_restore_checkout_hook, sorted_paths_conflict, status_paths,
     };
     use crate::write::{Storage, Writer};
 
@@ -1192,23 +1072,10 @@ mod tests {
     }
 
     #[test]
-    fn output_reader_retains_only_limit_plus_one_bytes() -> Result {
-        let (bytes, exceeded) = read_limited(&b"12345"[..], 3)?;
-        if bytes != b"1234" || !exceeded {
-            return Err("reader did not retain an overflow sentinel".into());
-        }
-        let (bytes, exceeded) = read_limited(&b"123"[..], 3)?;
-        if bytes != b"123" || exceeded {
-            return Err("reader rejected output at the exact limit".into());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn command_output_limit_returns_a_resource_error() -> Result {
         let mut command = Command::new("git");
         command.arg("--version");
-        let Err(error) = bounded_command_output_with_limits(&mut command, 1, 1) else {
+        let Err(error) = bounded_command_output_with_limits(command, 1, 1) else {
             return Err("Git version output exceeded no limit".into());
         };
         if error.code() != "repo.resources" || !error.message().contains("1 byte stdout") {

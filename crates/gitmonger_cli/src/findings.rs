@@ -223,9 +223,19 @@ const CATALOG: &[CodeExplanation] = &[
         "Read the gate output and repair the unit or its prerequisites.",
     ),
     entry(
+        "gate.interrupted",
+        "An interrupt stopped the gate's process group, or arrived before the gate ran; the series stopped and the original checkout was restored.",
+        "Rerun the command when ready; check gate.restored before doing anything else.",
+    ),
+    entry(
         "gate.kill",
-        "The gate process could not be stopped after a capture failure.",
+        "The gate process could not be stopped.",
         "Inspect the process state and rerun after the failed process has exited.",
+    ),
+    entry(
+        "gate.orphaned_output",
+        "A process the gate started kept the gate's output open after the gate exited; gitmonger killed the gate's process group after a short grace.",
+        "Make the gate wait for or stop the processes it starts, such as watchers and servers.",
     ),
     entry(
         "gate.repair_hint",
@@ -241,6 +251,11 @@ const CATALOG: &[CodeExplanation] = &[
         "gate.target_failed",
         "The gate failed on the original target commit.",
         "Fix the target baseline before changing the plan; no unit is blamed.",
+    ),
+    entry(
+        "gate.timeout",
+        "A gate was still running when --gate-timeout elapsed; gitmonger killed its process group and failed the stage.",
+        "Raise --gate-timeout or find what keeps the gate from finishing, then rerun.",
     ),
     entry(
         "gate.unprobed",

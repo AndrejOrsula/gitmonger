@@ -128,6 +128,7 @@ mod tests {
                     .into(),
                 keep_going: false,
                 cache: CacheMode::Bypass,
+                timeout: None,
             }),
             ..ApplyOptions::default()
         }

@@ -594,11 +594,11 @@ fn cargo_metadata(
         Ok(argv) => argv,
         Err(reason) => return (None, Some(reason.to_owned())),
     };
-    let output = match process::run_with_target_dir(repository, &metadata_argv, target_dir_override)
-    {
-        Ok(output) => output,
-        Err(error) => return (None, Some(format!("Cargo metadata probe failed: {error}"))),
-    };
+    let output =
+        match process::run_with_target_dir(repository, &metadata_argv, target_dir_override, None) {
+            Ok(supervised) => supervised.result,
+            Err(error) => return (None, Some(format!("Cargo metadata probe failed: {error}"))),
+        };
     if !output.status.success {
         return (
             None,

@@ -133,6 +133,7 @@ fn explicit_shared_target_keeps_rust_evidence_incomplete() -> TestResult {
                     argv: argv.into(),
                     keep_going: false,
                     cache: CacheMode::Bypass,
+                    timeout: None,
                 }),
                 ..ApplyOptions::default()
             },
@@ -191,6 +192,7 @@ fn config_selected_external_build_dir_is_overridden_for_valid_and_vacuous_eviden
                     .into(),
                 keep_going: false,
                 cache: CacheMode::Bypass,
+                timeout: None,
             }),
             ..ApplyOptions::default()
         },
@@ -229,6 +231,7 @@ fn config_selected_external_build_dir_is_overridden_for_valid_and_vacuous_eviden
                     .into(),
                 keep_going: false,
                 cache: CacheMode::Bypass,
+                timeout: None,
             }),
             ..ApplyOptions::default()
         },
@@ -269,6 +272,7 @@ fn inherited_external_build_dir_is_overridden_for_reachability() -> TestResult {
                         .into(),
                     keep_going: false,
                     cache: CacheMode::Bypass,
+                    timeout: None,
                 }),
                 ..ApplyOptions::default()
             },

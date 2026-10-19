@@ -132,7 +132,13 @@ fn check_impl(
     snapshot: &Snapshot,
     catalog: Option<&crate::hunks::Catalog>,
 ) -> CheckReport {
-    if let Some(report) = check_plan_resources(plan, snapshot) {
+    // Repository state comes first so an oversized plan in an unsuitable
+    // repository still reports `repo.*` and exits 5.
+    let mut findings = Vec::new();
+    check_repository_state(snapshot, &mut findings);
+    if let Some(mut report) = check_plan_resources(plan, snapshot) {
+        findings.append(&mut report.findings);
+        report.findings = findings;
         return report;
     }
 
@@ -143,8 +149,6 @@ fn check_impl(
         .map(|entry| entry.path.clone())
         .collect::<BTreeSet<_>>();
 
-    let mut findings = Vec::new();
-    check_repository_state(snapshot, &mut findings);
     check_authorship(snapshot, plan, &mut findings);
 
     if plan.units.is_empty() {
@@ -1304,6 +1308,28 @@ mod tests {
         assert!(report.findings.iter().any(|finding| {
             finding.code == "coverage.split_pair" && finding.severity == Severity::Warn
         }));
+    }
+
+    #[test]
+    fn repository_error_precedes_plan_resource_error() {
+        let mut state = snapshot(&["a"]);
+        state.dirty = true;
+        let units = (0..=crate::resource::MAX_SPLIT_COMMITS)
+            .map(|_| unit(&["a"]))
+            .collect();
+        let report = check(&plan(units), &state);
+
+        assert_eq!(report.exit_code(), 5);
+        assert_eq!(
+            report.findings.first().map(|finding| finding.code.as_str()),
+            Some("repo.dirty")
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "plan.resources")
+        );
     }
 
     #[test]

@@ -209,6 +209,7 @@ fn gated_options() -> ApplyOptions {
                 .into(),
             keep_going: false,
             cache: CacheMode::Bypass,
+            timeout: None,
         }),
         ..ApplyOptions::default()
     }

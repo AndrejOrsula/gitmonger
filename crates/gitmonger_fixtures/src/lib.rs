@@ -59,6 +59,47 @@ pub enum Error {
 /// Result type used by this crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Create an executable file at `path` without this process ever holding a
+/// writable descriptor to it.
+///
+/// Test binaries run tests on many threads, and a child forked by one thread
+/// holds a copy of every descriptor open at that instant until it execs.
+/// Executing a file while such a copy is still open for writing fails with
+/// `ETXTBSY` ("Text file busy"), so a fake tool written by this process with
+/// `fs::write` can intermittently fail to start under load. Here a `sh` child
+/// creates and writes the file; only the mode change, which needs no
+/// descriptor, happens in this process.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] if the shell cannot be started or fed, cannot write a
+/// new file at `path`, or the mode cannot be changed.
+#[cfg(unix)]
+pub fn write_executable(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    // `set -C` refuses to replace an existing file, like `File::create_new`.
+    let mut child = Command::new("sh")
+        .args(["-c", "set -C && cat > \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("shell stdin is unavailable"))
+        .and_then(|mut stdin| stdin.write_all(contents));
+    let status = child.wait()?;
+    written?;
+    if !status.success() {
+        let message = format!("could not write {}: shell {status}", path.display());
+        return Err(io::Error::other(message).into());
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    Ok(())
+}
+
 /// A temporary Git repository with isolated configuration.
 ///
 /// The directory is removed when the value is dropped.  It is intentionally

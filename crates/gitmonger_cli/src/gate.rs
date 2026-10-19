@@ -1,5 +1,7 @@
 //! Command-line gate selection and policy resolution.
 
+use std::time::Duration;
+
 use clap::{ArgGroup, Args, ValueEnum};
 
 /// A built-in command used by `--gate-from`.
@@ -49,7 +51,7 @@ impl GatePreset {
     ),
     group(
         ArgGroup::new("gate-modifiers")
-            .args(["keep_going", "no_gate_cache"])
+            .args(["keep_going", "no_gate_cache", "gate_timeout"])
             .multiple(true)
             .requires("gate-source")
     )
@@ -68,6 +70,10 @@ pub struct GateArgs {
     /// Bypass the repository-local gate cache.
     #[arg(long)]
     pub no_gate_cache: bool,
+    /// Kill each gate invocation still running after this many seconds and
+    /// fail its stage.
+    #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    pub gate_timeout: Option<u64>,
 }
 
 impl GateArgs {
@@ -87,9 +93,11 @@ impl GateArgs {
             (Some(None), None) => policy.to_vec(),
             (None, Some(preset)) => preset.argv(),
             (None, None) => {
-                if self.keep_going || self.no_gate_cache {
+                if self.keep_going || self.no_gate_cache || self.gate_timeout.is_some() {
                     return Err(
-                        "--keep-going and --no-gate-cache require --gate or --gate-from".to_owned(),
+                        "--keep-going, --no-gate-cache and --gate-timeout require --gate or \
+                         --gate-from"
+                            .to_owned(),
                     );
                 }
                 return Ok(None);
@@ -114,6 +122,7 @@ impl GateArgs {
             } else {
                 gitmonger::CacheMode::Use
             },
+            timeout: self.gate_timeout.map(Duration::from_secs),
         }))
     }
 }
@@ -204,6 +213,7 @@ mod tests {
                 gate_from: Some(preset),
                 keep_going: false,
                 no_gate_cache: false,
+                gate_timeout: None,
             };
             let options = args.resolve(&[]).expect("preset should resolve").unwrap();
             assert_eq!(options.argv, expected);
@@ -222,6 +232,38 @@ mod tests {
         let options = args.resolve(&[]).expect("preset should resolve").unwrap();
         assert!(options.keep_going);
         assert_eq!(options.cache, gitmonger::CacheMode::Bypass);
+        assert_eq!(options.timeout, None);
+    }
+
+    #[test]
+    fn gate_timeout_is_forwarded_in_whole_seconds() {
+        let args = parse(["test", "--gate-from", "cargo-test", "--gate-timeout", "90"]);
+        let options = args.resolve(&[]).expect("preset should resolve").unwrap();
+        assert_eq!(options.timeout, Some(std::time::Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn gate_timeout_must_be_a_positive_whole_number() {
+        for value in ["0", "-1", "1.5", "soon"] {
+            let error = TestCli::try_parse_from([
+                "test",
+                "--gate-from",
+                "cargo-test",
+                "--gate-timeout",
+                value,
+            ])
+            .expect_err("an invalid timeout must fail");
+            assert!(
+                matches!(
+                    error.kind(),
+                    ErrorKind::ValueValidation
+                        | ErrorKind::InvalidValue
+                        | ErrorKind::UnknownArgument
+                ),
+                "{value}: {:?}",
+                error.kind()
+            );
+        }
     }
 
     #[test]
@@ -239,9 +281,14 @@ mod tests {
 
     #[test]
     fn modifiers_require_a_gate_source() {
-        for flag in ["--keep-going", "--no-gate-cache"] {
-            let error = TestCli::try_parse_from(["test", flag])
-                .expect_err("a modifier without a source must fail");
+        for flag in [
+            &["--keep-going"][..],
+            &["--no-gate-cache"],
+            &["--gate-timeout", "5"],
+        ] {
+            let error =
+                TestCli::try_parse_from(std::iter::once("test").chain(flag.iter().copied()))
+                    .expect_err("a modifier without a source must fail");
             assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
         }
     }

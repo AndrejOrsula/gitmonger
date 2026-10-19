@@ -5,7 +5,6 @@
 #[cfg(unix)]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
 
     use gitmonger_core::{Meta, Plan, Policy, Timestamps, Unit};
     use gitmonger_fixtures::GitRepository;
@@ -51,10 +50,7 @@ mod tests {
         let directory = tempdir().expect("fake executable directory");
         let path = directory.path().join("jj");
         let script = format!("#!/bin/sh\nprintf '%b' {output:?}\n");
-        fs::write(&path, script).expect("fake script");
-        let mut permissions = fs::metadata(&path).expect("fake metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("fake permissions");
+        gitmonger_fixtures::write_executable(&path, script.as_bytes()).expect("fake script");
         (directory, path)
     }
 

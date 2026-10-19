@@ -1,9 +1,8 @@
 //! Object and reference writing for replay.
 
 use std::collections::BTreeSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use thiserror::Error as ThisError;
 
@@ -899,20 +898,7 @@ impl Writer {
 
     /// Return a Git command bound to this repository and protected from Git env redirects.
     pub(crate) fn git_command(&self) -> Command {
-        let mut command = Command::new("git");
-        command.arg("--git-dir").arg(self.repo.git_dir());
-        for key in crate::checkout::REDIRECT_ENV {
-            command.env_remove(key);
-        }
-        if let Some(work_tree) = self.repo.workdir() {
-            command
-                .arg("--work-tree")
-                .arg(work_tree)
-                .current_dir(work_tree);
-        } else {
-            command.current_dir(self.repo.git_dir());
-        }
-        command
+        crate::git_command::repository(self.repo.git_dir(), self.repo.workdir())
     }
 
     fn reject_memory(&self, operation: &str) -> Result<(), BackendError> {
@@ -1145,38 +1131,25 @@ impl Writer {
             .env("GIT_AUTHOR_DATE", raw_date(&spec.author))
             .env("GIT_COMMITTER_NAME", &spec.committer.name)
             .env("GIT_COMMITTER_EMAIL", &spec.committer.email)
-            .env("GIT_COMMITTER_DATE", raw_date(&spec.committer))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("GIT_COMMITTER_DATE", raw_date(&spec.committer));
         for parent in &spec.parents {
             command.arg("-p").arg(Self::object_id(parent)?.to_string());
         }
         let display = format!("{command:?}");
-        let mut child = command.spawn().map_err(|source| BackendError::Process {
-            message: format!("could not start {display}: {source}"),
-        })?;
-        let Some(mut stdin) = child.stdin.take() else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(BackendError::Process {
-                message: format!("{display}: child stdin was unavailable"),
-            });
-        };
-        if let Err(source) = stdin.write_all(spec.message.as_bytes()) {
-            drop(stdin);
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(BackendError::Process {
-                message: format!("could not write commit message to {display}: {source}"),
-            });
-        }
-        drop(stdin);
-        let output = child
-            .wait_with_output()
+        let output = crate::git_command::output_with_input(command, spec.message.as_bytes())
             .map_err(|source| BackendError::Process {
-                message: format!("could not wait for {display}: {source}"),
+                message: format!("could not run {display}: {source}"),
             })?;
+        if output.exceeded {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "Git output exceeds the {} byte stdout or {} byte stderr limit",
+                    crate::git_command::STDOUT_LIMIT,
+                    crate::git_command::STDERR_LIMIT
+                ),
+            ));
+        }
         if !output.status.success() {
             return Err(BackendError::Process {
                 message: format!(
@@ -1946,9 +1919,20 @@ impl VcsBackend for Writer {
             "--",
         ]);
         let display = format!("{command:?}");
-        let output = command.output().map_err(|source| BackendError::Process {
-            message: format!("could not run {display}: {source}"),
-        })?;
+        let output =
+            crate::git_command::output(command).map_err(|source| BackendError::Process {
+                message: format!("could not run {display}: {source}"),
+            })?;
+        if output.exceeded {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "Git output exceeds the {} byte stdout or {} byte stderr limit",
+                    crate::git_command::STDOUT_LIMIT,
+                    crate::git_command::STDERR_LIMIT
+                ),
+            ));
+        }
         if !output.status.success() {
             return Err(BackendError::Process {
                 message: format!(
@@ -2211,7 +2195,234 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
 
 #[cfg(test)]
 mod tests {
-    use super::{TreeEntry, parse_signature_status, serialized_tree_entry_bytes};
+    use super::{
+        CommitSpec, SignMode, Storage, TreeEntry, VcsBackend, Writer, parse_signature_status,
+        serialized_tree_entry_bytes,
+    };
+    use gitmonger_fixtures::GitRepository;
+    use std::error::Error;
+    use std::fs;
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    #[test]
+    fn gix_and_git_subprocesses_read_the_same_config_sources() {
+        if std::env::var_os("GITMONGER_SIGNING_CHILD").is_some() {
+            let result = signing_config_child();
+            assert!(result.is_ok(), "{result:?}");
+            return;
+        }
+
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let repository = GitRepository::new()?;
+            repository.write_file("file.txt", b"base\n")?;
+            repository.add_all()?;
+            let source = repository.commit_at("source", 1_700_000_000)?;
+
+            let home = tempdir()?;
+            let key = home.path().join("signing-key");
+            let generated = match Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&key)
+                .output()
+            {
+                Ok(output) => output,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!(
+                        "skipped custom config signing regression: ssh-keygen is unavailable"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if !generated.status.success() {
+                return Err(format!(
+                    "ssh-keygen failed: {}",
+                    String::from_utf8_lossy(&generated.stderr)
+                )
+                .into());
+            }
+            let public_key = fs::read_to_string(key.with_extension("pub"))?;
+            let allowed = home.path().join("allowed-signers");
+            fs::write(
+                &allowed,
+                format!("fixture@gitmonger.invalid namespaces=\"git\" {public_key}"),
+            )?;
+            let global_config = home.path().join("global.gitconfig");
+            for (key_name, value) in [
+                ("gitmonger.probe", "global"),
+                ("commit.gpgSign", "true"),
+                ("gpg.format", "ssh"),
+                (
+                    "user.signingKey",
+                    key.to_str().ok_or("key path is not UTF-8")?,
+                ),
+                (
+                    "gpg.ssh.allowedSignersFile",
+                    allowed
+                        .to_str()
+                        .ok_or("allowed-signers path is not UTF-8")?,
+                ),
+            ] {
+                let configured = Command::new("git")
+                    .args(["config", "--file"])
+                    .arg(&global_config)
+                    .arg(key_name)
+                    .arg(value)
+                    .output()?;
+                if !configured.status.success() {
+                    return Err(format!(
+                        "git config failed: {}",
+                        String::from_utf8_lossy(&configured.stderr)
+                    )
+                    .into());
+                }
+            }
+            let repository_path = repository
+                .path()
+                .to_str()
+                .ok_or("repository path is not UTF-8")?;
+            let source = source.as_str();
+            run_signing_config_child(repository_path, source, home.path(), &key, &allowed, None)?;
+            run_signing_config_child(
+                repository_path,
+                source,
+                home.path(),
+                &key,
+                &allowed,
+                Some(&global_config),
+            )?;
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    fn run_signing_config_child(
+        repository: &str,
+        source: &str,
+        home: &std::path::Path,
+        key: &std::path::Path,
+        allowed: &std::path::Path,
+        global_config: Option<&std::path::Path>,
+    ) -> Result<(), Box<dyn Error>> {
+        let key_path = key.to_str().ok_or("key path is not UTF-8")?;
+        let allowed_path = allowed
+            .to_str()
+            .ok_or("allowed-signers path is not UTF-8")?;
+        let mut command = Command::new(std::env::current_exe()?);
+        command
+            .args([
+                "--exact",
+                "write::tests::gix_and_git_subprocesses_read_the_same_config_sources",
+                "--nocapture",
+            ])
+            .env("GITMONGER_SIGNING_CHILD", "1")
+            .env("GITMONGER_SIGNING_REPOSITORY", repository)
+            .env("GITMONGER_SIGNING_SOURCE", source)
+            .env(
+                "GITMONGER_SIGNING_SOURCE_KIND",
+                if global_config.is_some() {
+                    "global"
+                } else {
+                    "indexed"
+                },
+            )
+            // No user configuration file: HOME and XDG hold none.
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("xdg"))
+            .env_remove("GIT_CONFIG_PARAMETERS");
+        if let Some(global_config) = global_config {
+            command
+                .env("GIT_CONFIG_GLOBAL", global_config)
+                .env("GIT_CONFIG_COUNT", "0");
+            for index in 0..5 {
+                command
+                    .env_remove(format!("GIT_CONFIG_KEY_{index}"))
+                    .env_remove(format!("GIT_CONFIG_VALUE_{index}"));
+            }
+        } else {
+            command
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env("GIT_CONFIG_COUNT", "5")
+                .env("GIT_CONFIG_KEY_0", "commit.gpgSign")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .env("GIT_CONFIG_KEY_1", "gpg.format")
+                .env("GIT_CONFIG_VALUE_1", "ssh")
+                .env("GIT_CONFIG_KEY_2", "user.signingKey")
+                .env("GIT_CONFIG_VALUE_2", key_path)
+                .env("GIT_CONFIG_KEY_3", "gpg.ssh.allowedSignersFile")
+                .env("GIT_CONFIG_VALUE_3", allowed_path)
+                .env("GIT_CONFIG_KEY_4", "gitmonger.probe")
+                .env("GIT_CONFIG_VALUE_4", "indexed");
+        }
+        let child = command.output()?;
+        if !child.status.success() || !child.stdout.windows(8).any(|line| line == b"1 passed") {
+            return Err(format!(
+                "signing child did not run exactly one passing test: {}{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn signing_config_child() -> Result<(), Box<dyn Error>> {
+        let path = std::env::var("GITMONGER_SIGNING_REPOSITORY")?;
+        let source_oid = std::env::var("GITMONGER_SIGNING_SOURCE")?;
+        let mut writer = Writer::open(std::path::Path::new(&path), Storage::Persistent)?;
+        let source_kind = std::env::var("GITMONGER_SIGNING_SOURCE_KIND")?;
+        // `gitmonger.probe` is set only by the configuration source under test,
+        // so it shows which sources each reader honored.
+        let library_view = writer
+            .repo
+            .config_snapshot()
+            .string("gitmonger.probe")
+            .map(|value| value.to_string());
+        let subprocess_view = writer
+            .git_command()
+            .args(["config", "--get", "gitmonger.probe"])
+            .output()?;
+        let subprocess_view = subprocess_view.status.success().then(|| {
+            String::from_utf8_lossy(&subprocess_view.stdout)
+                .trim_end()
+                .to_owned()
+        });
+        if library_view != subprocess_view {
+            return Err(
+                format!("gix read {library_view:?} but Git read {subprocess_view:?}").into(),
+            );
+        }
+        let signing_default = writer.signing_default()?;
+        if source_kind == "global" {
+            // gix ignores GIT_CONFIG_GLOBAL under the redirect isolation, and
+            // Git subprocesses no longer see it either.
+            if library_view.is_some() || signing_default {
+                return Err("GIT_CONFIG_GLOBAL was honored".into());
+            }
+            return Ok(());
+        }
+        if library_view.as_deref() != Some("indexed") || !signing_default {
+            return Err("indexed commit.gpgSign config was ignored".into());
+        }
+        let source = writer.read_commit(&source_oid)?;
+        for mode in [SignMode::Native, SignMode::GitBinary] {
+            let oid = writer.commit(&CommitSpec {
+                tree: source.tree.clone(),
+                parents: vec![source.oid.clone()],
+                author: source.author.clone(),
+                committer: source.committer.clone(),
+                message: "custom config source signing test\n".to_owned(),
+                extra_headers: Vec::new(),
+                sign: mode,
+            })?;
+            let status = writer.signature_state(&oid)?;
+            if status != 'G' {
+                return Err(format!("signed commit verification returned {status:?}").into());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn signature_status_accepts_only_one_documented_code_with_a_line_terminator() {

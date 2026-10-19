@@ -12,9 +12,6 @@ mod tests {
     use gitmonger_fixtures::ranges::range_fixture;
     use serde_json::Value;
 
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
         Command::new(env!("CARGO_BIN_EXE_gitmonger"))
             .current_dir(repository)
@@ -56,18 +53,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fake_jj(output: &str) -> tempfile::TempPath {
-        let file = tempfile::NamedTempFile::new().expect("jj adapter");
+    fn fake_jj(output: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().expect("jj adapter directory");
+        let path = directory.path().join("jj");
         let script = format!("#!/bin/sh\nprintf '%b' {output:?}\n");
-        fs::write(file.path(), script).expect("jj adapter source");
-        let mut permissions = file
-            .as_file()
-            .metadata()
-            .expect("jj adapter metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(file.path(), permissions).expect("jj adapter permissions");
-        file.into_temp_path()
+        gitmonger_fixtures::write_executable(&path, script.as_bytes()).expect("jj adapter");
+        (directory, path)
     }
 
     #[test]
@@ -258,10 +249,8 @@ mod tests {
         let root = fixture.fixture().repository().path();
         let before = state(root).expect("repository state");
         let target = fixture.fixture().target_oid();
-        let jj = fake_jj(&format!("jjchange {target}\\n"));
-        let jj_path = <tempfile::TempPath as AsRef<Path>>::as_ref(&jj)
-            .to_str()
-            .expect("UTF-8 jj path");
+        let (_jj_directory, jj) = fake_jj(&format!("jjchange {target}\\n"));
+        let jj_path = jj.to_str().expect("UTF-8 jj path");
 
         let resolved = cli(
             root,

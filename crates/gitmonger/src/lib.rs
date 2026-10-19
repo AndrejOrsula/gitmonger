@@ -3,6 +3,7 @@
 
 pub use gitmonger_core::order::Analysis;
 pub use gitmonger_core::order::{OrderEdge, OrderError, OrderReport, order};
+pub use gitmonger_core::process::interrupt;
 pub use gitmonger_core::{
     AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, LockOwnerReport, UndoReport,
     UnlockReport, VerifiedCommit, VerifyError, VerifyOptions, VerifyReport, backups, undo, unlock,
