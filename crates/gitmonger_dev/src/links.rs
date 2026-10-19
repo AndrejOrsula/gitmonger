@@ -2,7 +2,8 @@
 //!
 //! The checker reads the workspace's user-facing Markdown, extracts inline
 //! links, images and link reference definitions outside code spans and fenced
-//! code, and verifies that every local target exists inside the workspace.
+//! code, and verifies that every local target exists inside the workspace,
+//! after resolving symbolic links.
 //! A `#fragment` must name a heading anchor of the target Markdown file, using
 //! GitHub's heading slugs: lowercase text, spaces turned into hyphens, other
 //! punctuation dropped, and `-1`, `-2` suffixes for repeated headings.
@@ -61,6 +62,13 @@ pub enum LinkError {
     #[error("{path} is nested deeper than {MAX_DOCS_DEPTH} directories")]
     TooDeep {
         /// Directory beyond the depth limit.
+        path: PathBuf,
+    },
+    /// A listed Markdown file resolves, through symbolic links, outside the
+    /// workspace root.
+    #[error("{path} resolves outside the workspace")]
+    OutsideWorkspace {
+        /// Listed file whose canonical path leaves the workspace.
         path: PathBuf,
     },
     /// The source layout is not the documented workspace layout.
@@ -176,16 +184,29 @@ fn collect_markdown(
 /// # Errors
 ///
 /// Returns [`LinkError`] if a listed file or a fragment link's Markdown target
-/// cannot be read, or an input bound is exceeded. A missing link target is a
-/// [`BrokenLink`], not an error.
+/// cannot be read, a listed file resolves outside `root`, or an input bound is
+/// exceeded. A missing or escaping link target is a [`BrokenLink`], not an
+/// error.
 pub fn check_files(root: &Path, files: &[PathBuf]) -> Result<LinkReport, LinkError> {
     if files.len() > MAX_MARKDOWN_FILES {
         return Err(LinkError::TooManyFiles);
     }
+    let workspace = root.canonicalize().map_err(|source| LinkError::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
     let mut anchors = BTreeMap::new();
     let mut scanned = Vec::with_capacity(files.len());
     for file in files {
-        let scan = scan(&read_markdown(&root.join(file))?);
+        let path = root.join(file);
+        let canonical = path.canonicalize().map_err(|source| LinkError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if !canonical.starts_with(&workspace) {
+            return Err(LinkError::OutsideWorkspace { path });
+        }
+        let scan = scan(&read_markdown(&path)?);
         anchors.insert(file.clone(), scan.anchors);
         scanned.push((file, scan.links));
     }
@@ -200,7 +221,7 @@ pub fn check_files(root: &Path, files: &[PathBuf]) -> Result<LinkReport, LinkErr
                 continue;
             }
             report.links = report.links.saturating_add(1);
-            if !resolves(root, file, &link.target, &mut anchors)? {
+            if !resolves(root, &workspace, file, &link.target, &mut anchors)? {
                 report.broken.push(BrokenLink {
                     file: file.clone(),
                     line: link.line,
@@ -253,10 +274,11 @@ fn is_markdown(path: &Path) -> bool {
         })
 }
 
-/// Resolve one local link from `file`; `anchors` caches heading anchors by
-/// workspace-relative path.
+/// Resolve one local link from `file`; `workspace` is `root` canonicalized,
+/// and `anchors` caches heading anchors by workspace-relative path.
 fn resolves(
     root: &Path,
+    workspace: &Path,
     file: &Path,
     target: &str,
     anchors: &mut BTreeMap<PathBuf, BTreeSet<String>>,
@@ -285,6 +307,14 @@ fn resolves(
     let Ok(metadata) = std::fs::metadata(root.join(&resolved)) else {
         return Ok(false);
     };
+    // A symbolic link may point outside the workspace from a lexically
+    // contained path; only the canonical target decides containment.
+    let Ok(canonical) = root.join(&resolved).canonicalize() else {
+        return Ok(false);
+    };
+    if !canonical.starts_with(workspace) {
+        return Ok(false);
+    }
     let Some(fragment) = fragment else {
         return Ok(true);
     };
@@ -982,6 +1012,57 @@ mod tests {
         assert_eq!(
             report.broken.get(7).map(ToString::to_string).as_deref(),
             Some("README.md:9: <empty>")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symbolic_links_must_resolve_inside_the_workspace() {
+        use std::os::unix::fs::symlink;
+
+        let parent = tempfile::tempdir().expect("temporary parent");
+        let root = parent.path().join("workspace");
+        write(parent.path(), "outside/secret.md", "# Secret\n");
+        write(&root, "docs/guide.md", "# Guide\n");
+        symlink(parent.path().join("outside"), root.join("docs/escape")).expect("escaping link");
+        symlink("guide.md", root.join("docs/alias.md")).expect("contained link");
+        write(
+            &root,
+            "README.md",
+            "[a](docs/escape/secret.md)\n[b](docs/escape/secret.md#secret)\n\
+             [c](docs/escape)\n[d](docs/alias.md#guide)\n[e](docs/alias.md)\n",
+        );
+        let report = check_files(&root, &[PathBuf::from("README.md")]).expect("link check");
+        assert_eq!(report.links, 5);
+        assert_eq!(
+            report.broken,
+            [
+                broken("README.md", 1, "docs/escape/secret.md"),
+                broken("README.md", 2, "docs/escape/secret.md#secret"),
+                broken("README.md", 3, "docs/escape"),
+            ]
+        );
+
+        let linked = parent.path().join("linked-workspace");
+        symlink(&root, &linked).expect("linked root");
+        let through_link = check_files(&linked, &[PathBuf::from("README.md")]).expect("link check");
+        assert_eq!(through_link.broken, report.broken);
+
+        symlink(
+            parent.path().join("outside/secret.md"),
+            root.join("escape.md"),
+        )
+        .expect("escaping input");
+        let escaping = check_files(&root, &[PathBuf::from("escape.md")]);
+        assert!(
+            matches!(&escaping, Err(LinkError::OutsideWorkspace { path }) if path.ends_with("escape.md")),
+            "{escaping:?}"
+        );
+        assert_eq!(
+            check_files(&root, &[PathBuf::from("docs/alias.md")])
+                .expect("a contained input link")
+                .files,
+            1
         );
     }
 
