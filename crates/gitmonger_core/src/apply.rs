@@ -1587,6 +1587,15 @@ fn reserve_slot<B: VcsBackend>(
     let backup_prefix = format!("refs/gitmonger/backup/{branch}/");
     let run_prefix = format!("refs/gitmonger/run/{branch}/");
     let receipt_prefix = format!("refs/gitmonger/reparents/{branch}/");
+    // Every branch shares the inventories `backups`, prune and `undo` read, so
+    // the room check covers each whole prefix, not only this branch's slots.
+    for prefix in [
+        crate::admin::BACKUP_PREFIX,
+        crate::admin::RUN_PREFIX,
+        crate::admin::REPARENT_PREFIX,
+    ] {
+        crate::resource::ensure_gitmonger_ref_room(backend, prefix).map_err(ApplyError::backend)?;
+    }
     let mut slot = u64::try_from(now)
         .map_err(|_| ApplyError::new("repo.clock", 5, "clock predates the Unix epoch"))?;
     for prefix in [&backup_prefix, &run_prefix, &receipt_prefix] {
@@ -2276,10 +2285,12 @@ mod tests {
         );
     }
 
-    /// Apply the reference plan after creating `count` stale run refs for
-    /// its branch.
-    fn apply_with_branch_run_refs(
+    /// Apply the reference plan after creating `count` stale run refs under
+    /// `prefix` and one symbolic ref to `refs/heads/main` per `symbolic` name.
+    fn apply_with_run_refs(
+        prefix: &str,
         count: usize,
+        symbolic: &[&str],
     ) -> (
         gitmonger_fixtures::BlobFixture,
         String,
@@ -2291,13 +2302,16 @@ mod tests {
         plan.policy.sign = Some(false);
         let repository = fixture.fixture().repository();
         let source = repository.head_oid().expect("head");
-        crate::resource::create_numbered_refs(
-            repository,
-            "refs/gitmonger/run/main/",
-            count,
-            &source,
-        )
-        .expect("stale branch run refs");
+        crate::resource::create_numbered_refs(repository, prefix, count, &source)
+            .expect("stale run refs");
+        for name in symbolic {
+            let status = repository
+                .command()
+                .args(["symbolic-ref", name, "refs/heads/main"])
+                .status()
+                .expect("git symbolic-ref");
+            assert!(status.success(), "symbolic ref {name}");
+        }
         let result = apply(
             repository.path(),
             &plan,
@@ -2310,43 +2324,75 @@ mod tests {
     }
 
     #[test]
-    fn slot_reservation_accepts_exactly_the_ref_limit() {
+    fn slot_reservation_fills_a_prefix_up_to_the_ref_limit() {
         let limit = crate::resource::MAX_PROVENANCE_COMMITS;
-        let (fixture, _, result) = apply_with_branch_run_refs(limit);
+        let (fixture, _, result) = apply_with_run_refs("refs/gitmonger/run/main/", limit - 1, &[]);
         let repository = fixture.fixture().repository();
-        let report = result.expect("apply at the ref limit");
+        let report = result.expect("apply below the ref limit");
         assert!(report.applied);
         let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
         assert_eq!(
-            backend
-                .refs("refs/gitmonger/run/main/")
-                .expect("runs")
-                .len(),
-            limit + 1
+            backend.refs("refs/gitmonger/run/").expect("runs").len(),
+            limit
         );
+        crate::admin::backups(repository.path(), false, 0, false)
+            .expect("the inventory stays readable at the limit");
+    }
+
+    #[test]
+    fn slot_reservation_refuses_a_full_prefix_across_branches() {
+        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        for (count, symbolic) in [
+            (limit, &[][..]),
+            (limit - 1, &["refs/gitmonger/run/other/link"][..]),
+        ] {
+            let (fixture, source, result) =
+                apply_with_run_refs("refs/gitmonger/run/other/", count, symbolic);
+            let repository = fixture.fixture().repository();
+            let error = result.expect_err("apply must not push the run inventory past its limit");
+            assert_eq!(error.code(), "repo.resources");
+            assert_eq!(error.exit_code(), 5);
+            assert!(
+                error.to_string().contains(&format!(
+                    "`refs/gitmonger/run/` already holds {limit} or more references"
+                )),
+                "{error}"
+            );
+            assert_eq!(repository.head_oid().expect("head after refusal"), source);
+            let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
+            assert_eq!(
+                backend
+                    .refs("refs/gitmonger/backup/")
+                    .expect("backups")
+                    .len(),
+                0
+            );
+        }
     }
 
     #[test]
     fn slot_reservation_refuses_more_branch_refs_than_the_limit() {
         let limit = crate::resource::MAX_PROVENANCE_COMMITS;
-        let (fixture, source, result) = apply_with_branch_run_refs(limit + 1);
+        let (fixture, source, result) =
+            apply_with_run_refs("refs/gitmonger/run/main/", limit + 1, &[]);
         let repository = fixture.fixture().repository();
         let error = result.expect_err("apply must refuse an oversized slot inventory");
         assert_eq!(error.code(), "repo.resources");
         assert_eq!(error.exit_code(), 5);
         assert!(
-            error.to_string().contains("refs/gitmonger/run/main/"),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains(&format!("more than {limit} ")),
+            error.to_string().contains(&format!(
+                "`refs/gitmonger/run/` already holds {limit} or more references"
+            )),
             "{error}"
         );
         assert_eq!(repository.head_oid().expect("head after refusal"), source);
         let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
         assert_eq!(
-            backend.refs("refs/gitmonger/backup/").expect("backups"),
-            [] as [gitmonger_vcs::RefValue; 0]
+            backend
+                .refs("refs/gitmonger/backup/")
+                .expect("backups")
+                .len(),
+            0
         );
     }
 }

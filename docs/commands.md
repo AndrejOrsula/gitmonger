@@ -426,15 +426,16 @@ provenance, and a branch still naming that run. Inspect its preview before
 selected refs. `backups --apply` alone is a usage error; `--keep 0` selects all
 matching slots.
 
-Administrative refs are read at most 4,096 per prefix. `undo` and `backups`
-read `refs/gitmonger/backup/`, `refs/gitmonger/run/` and
-`refs/gitmonger/reparents/`; `apply --apply` reads the same prefixes for its
-branch, such as `refs/gitmonger/run/<branch>/`; `verify` reads
-`refs/gitmonger/reparents/` when it looks for a reparent receipt. A prefix
-holding more refs fails with `repo.resources`, exit 5, naming the prefix and
-limit, before the command changes any ref. Prune stale slots before a prefix
-reaches the cap. Beyond it `backups --prune` cannot run: list the refs with
-`git for-each-ref refs/gitmonger/` and delete stale slots with
+Administrative refs are read at most 4,096 per prefix, symbolic refs
+included. `undo` and `backups` read `refs/gitmonger/backup/`,
+`refs/gitmonger/run/` and `refs/gitmonger/reparents/`; `apply --apply` reads
+the same prefixes and refuses to add a slot once any of them already holds
+4,096 refs, so those inventories stay readable; `verify` reads
+`refs/gitmonger/reparents/` when it looks for a reparent receipt. A prefix holding more refs fails with
+`repo.resources`, exit 5, naming the prefix and limit, before the command
+changes any ref. Prune stale slots with `backups --prune --apply` before a
+prefix reaches the cap. Beyond it `backups --prune` cannot run: list the refs
+with `git for-each-ref refs/gitmonger/` and delete stale slots with
 `git update-ref -d <ref>`.
 
 If apply, verify or undo fails to restore state, or reports

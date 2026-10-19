@@ -18,9 +18,9 @@ use thiserror::Error;
 
 use crate::{Finding, PlanFormat, Severity, check_with_catalog, model};
 
-const BACKUP_PREFIX: &str = "refs/gitmonger/backup/";
-const RUN_PREFIX: &str = "refs/gitmonger/run/";
-const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
+pub(crate) const BACKUP_PREFIX: &str = "refs/gitmonger/backup/";
+pub(crate) const RUN_PREFIX: &str = "refs/gitmonger/run/";
+pub(crate) const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
 const DESCENDANT_LIMIT: usize = 4096;
 const DESCENDANT_MESSAGE_LIMIT: usize = 1024 * 1024;
 const DESCENDANT_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
