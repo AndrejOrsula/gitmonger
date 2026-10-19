@@ -63,6 +63,7 @@ fn object_state(repository: &GitRepository) -> Result<String> {
 fn gate_options() -> VerifyOptions {
     VerifyOptions {
         require_good_signature: false,
+        allow_unsigned: false,
         gate: Some(GateOptions {
             argv: vec![
                 "git".to_owned(),

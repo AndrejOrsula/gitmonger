@@ -188,6 +188,9 @@ pub enum Command {
         /// Require a good signature for every commit in the range.
         #[arg(long)]
         require_good_signature: bool,
+        /// Accept unsigned commits and report them as warnings.
+        #[arg(long, conflicts_with = "require_good_signature")]
+        allow_unsigned: bool,
     },
     /// Restore the newest backup. This is a dry run unless `--apply` is supplied.
     Undo {
@@ -374,6 +377,7 @@ mod tests {
                 },
                 against: "head".into(),
                 require_good_signature: false,
+                allow_unsigned: false,
             })
         );
     }
@@ -382,6 +386,21 @@ mod tests {
     fn verify_requires_against() {
         let error = Cli::try_parse_from(["gitmonger", "verify", "base..head"])
             .expect_err("verify requires --against");
+        assert_eq!(error.exit_code(), 2);
+    }
+
+    #[test]
+    fn verify_unsigned_mode_conflicts_with_strict_signatures() {
+        let error = Cli::try_parse_from([
+            "gitmonger",
+            "verify",
+            "base..head",
+            "--against",
+            "head",
+            "--allow-unsigned",
+            "--require-good-signature",
+        ])
+        .expect_err("signature policies conflict");
         assert_eq!(error.exit_code(), 2);
     }
 

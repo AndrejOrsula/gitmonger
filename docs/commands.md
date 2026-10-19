@@ -116,7 +116,9 @@ still names the source shown by your preview.
    require status `G`; verification audits existing signatures and needs no
    signer.
    With signing disabled, verify rejects the unsigned history; apply’s final
-   tree proof is the applicable evidence.
+   tree proof is the applicable evidence. Use `verify --allow-unsigned` to audit
+   unsigned history; unsigned commits are reported as warnings and every other
+   signature status keeps its usual classification.
 
 ### If a command fails
 
@@ -148,7 +150,7 @@ restore that backup.
 | Command | Purpose |
 | --- | --- |
 | `apply <plan>` | Preview the split; `--apply` publishes it after verification. |
-| `verify <base>..<head> --against <commit>` | Audit a series' tree, changed-path coverage, signatures and saved-plan drift; an explicit gate is optional. |
+| `verify <base>..<head> --against <commit>` | Audit a series' tree, changed-path coverage, signatures and saved-plan drift; an explicit gate is optional. `--allow-unsigned` warns on unsigned commits. |
 | `undo` | Preview restoration of the newest completed run. |
 | `backups [--prune] [--keep N]` | List recovery refs or preview pruning; default retention is three slots per branch. |
 | `unlock` | Inspect the operation lock; `--apply` removes it only when its owner has provably exited. |
@@ -326,7 +328,7 @@ Common findings:
 | `gate.unprobed`, `gate.untracked_output`, `gate.orphaned_output`, `gate.timeout`, `gate.cache_read`, `gate.cache_write` | Warnings; review missing evidence, output, leftover processes, the timeout or cache status. Untracked output is listed and kept. |
 | `gate.interrupted` | A signal stopped the gate after restoration; exit 128 plus the signal. |
 | `verify.tree_mismatch`, `verify.reparent` | Audited history failed its tree or descendant check; exit 4. |
-| `verify.signature` | `N`, `B` and unknown statuses fail; `E/U/X/Y/R` warn by default and fail in strict mode. |
+| `verify.signature` | `N` fails by default and warns with `--allow-unsigned`; `B` and unknown statuses fail; `E/U/X/Y/R` warn by default and fail in strict mode. `--allow-unsigned` conflicts with `--require-good-signature`. |
 | `todo.*`, `hc.*`, `churn.*`, `jj.*`, `forge.*`, `admin.*` | Command-specific finding; run `gitmonger --explain <code>`. |
 
 The [finding catalog](../crates/gitmonger_cli/src/findings.rs) lists every

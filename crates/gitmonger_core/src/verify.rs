@@ -15,7 +15,7 @@ use thiserror::Error;
 use crate::check::{Finding, Severity, Summary};
 use crate::model::{self, Plan, PlanFormat};
 use crate::resource::MAX_SPLIT_COMMITS;
-use crate::signature::{SignatureDisposition, classify_signature};
+use crate::signature::{SignatureDisposition, classify_verify_signature};
 use gitmonger_vcs::{
     BackendError, ChangedEntry, HunkEdit, Storage, TextEdit, TreeEntry, VcsBackend, Writer,
 };
@@ -43,6 +43,8 @@ const TREE_EVIDENCE_OVERHEAD: usize = 32;
 pub struct VerifyOptions {
     /// Require every commit to have Git status G.
     pub require_good_signature: bool,
+    /// Permit unsigned commits, reporting them as warnings.
+    pub allow_unsigned: bool,
     /// Execute the authored gate in the repository work-tree after auditing.
     pub gate: Option<crate::GateOptions>,
 }
@@ -248,6 +250,11 @@ pub fn verify_with_backend<B: VcsBackend>(
     against: &str,
     options: &VerifyOptions,
 ) -> Result<VerifyReport, VerifyError> {
+    if options.allow_unsigned && options.require_good_signature {
+        return Err(VerifyError::Usage {
+            message: "--allow-unsigned conflicts with --require-good-signature".to_owned(),
+        });
+    }
     if options.gate.is_some() {
         return Err(VerifyError::Usage {
             message: "gated verification requires the repository-backed verify entry point"
@@ -305,6 +312,7 @@ fn verify_ordinary_with_backend<B: VcsBackend>(
         &inputs.records,
         &source_paths,
         options.require_good_signature,
+        options.allow_unsigned,
         None,
         &mut findings,
     )?;
@@ -566,6 +574,7 @@ fn audit_reparent_outputs<B: VcsBackend>(
         &inputs.records,
         &source_path_set,
         options.require_good_signature,
+        options.allow_unsigned,
         Some(split_count),
         findings,
     )?;
@@ -1180,6 +1189,7 @@ fn audit_records<B: VcsBackend>(
     records: &[gitmonger_vcs::CommitRecord],
     source_paths: &BTreeSet<String>,
     require_good_signature: bool,
+    allow_unsigned: bool,
     descendant_start: Option<usize>,
     findings: &mut Vec<Finding>,
 ) -> Result<AuditedRecords, VerifyError> {
@@ -1229,6 +1239,7 @@ fn audit_records<B: VcsBackend>(
             &record.oid,
             signature,
             require_good_signature,
+            allow_unsigned,
         );
         let changes = commit_changes(backend, record, evidence.bytes)?;
         for change in &changes {
@@ -2107,13 +2118,18 @@ fn append_signature_finding(
     oid: &str,
     status: char,
     strict: bool,
+    allow_unsigned: bool,
 ) {
-    let disposition = classify_signature(status, strict);
+    let disposition = classify_verify_signature(status, strict, allow_unsigned);
     let (severity, detail) = match disposition {
         SignatureDisposition::Good => return,
         SignatureDisposition::Warning => (
             Severity::Warn,
-            "signature is present but Git cannot establish good validity",
+            if status == 'N' {
+                "commit is unsigned; accepted by --allow-unsigned"
+            } else {
+                "signature is present but Git cannot establish good validity"
+            },
         ),
         SignatureDisposition::Error => (
             Severity::Error,
@@ -2980,6 +2996,7 @@ mod tests {
     #[test]
     fn options_default_to_non_strict_signatures() {
         assert!(!VerifyOptions::default().require_good_signature);
+        assert!(!VerifyOptions::default().allow_unsigned);
     }
 
     #[test]
@@ -3046,6 +3063,45 @@ mod tests {
                 .any(|finding| finding.code == "verify.signature")
         );
         assert_eq!(report.exit_code(), 4);
+    }
+
+    #[test]
+    fn foreign_verify_allows_unsigned_history_with_warning() {
+        let (repository, base, head, against) = split_history(false);
+        let report = super::verify(
+            repository.path(),
+            &format!("{base}..{head}"),
+            &against,
+            &VerifyOptions {
+                allow_unsigned: true,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect("foreign verify");
+        assert!(report.matches);
+        assert_eq!(report.exit_code(), 0);
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "verify.signature"
+                && finding.severity == Severity::Warn
+                && finding.message.contains("accepted by --allow-unsigned")
+        }));
+    }
+
+    #[test]
+    fn verify_rejects_conflicting_signature_policies() {
+        let (repository, base, head, against) = split_history(false);
+        let error = super::verify(
+            repository.path(),
+            &format!("{base}..{head}"),
+            &against,
+            &VerifyOptions {
+                require_good_signature: true,
+                allow_unsigned: true,
+                ..VerifyOptions::default()
+            },
+        )
+        .expect_err("conflicting signature policies");
+        assert_eq!(error.code(), "usage");
     }
 
     #[test]

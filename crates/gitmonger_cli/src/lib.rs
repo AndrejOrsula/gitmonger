@@ -147,17 +147,18 @@ fn requested_format(arguments: &[OsString]) -> Format {
 }
 
 fn execute(cli: &Cli) -> Result<u8, Failure> {
+    if cli.explain.is_some() && cli.command.is_some() {
+        return Err(Failure::usage(
+            "--explain CODE cannot be combined with a subcommand",
+        ));
+    }
     if let Some(code) = cli.explain.as_deref() {
-        if cli.command.is_some() {
-            return Err(Failure::usage(
-                "--explain CODE cannot be combined with a subcommand",
-            ));
-        }
         return execute_explain_code(code, cli.format);
     }
-    let Some(command) = cli.command.as_ref() else {
-        return Err(Failure::usage("a subcommand is required"));
-    };
+    let command = cli
+        .command
+        .as_ref()
+        .ok_or_else(|| Failure::usage("a subcommand is required"))?;
     let directory = std::env::current_dir().map_err(|error| Failure::usage(&error))?;
     match command {
         Command::Plan { commit, strategy } => execute_plan(
@@ -179,19 +180,12 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
             base,
             branch_prefix,
             independent,
-        } => {
-            let options = gitmonger::ForgeOptions {
-                provider: match provider {
-                    ForgeProvider::Github => gitmonger::ForgeProvider::Github,
-                    ForgeProvider::Gitlab => gitmonger::ForgeProvider::Gitlab,
-                },
-                remote: remote.to_owned(),
-                base_branch: base.to_owned(),
-                branch_prefix: branch_prefix.to_owned(),
-                stack: !independent,
-            };
-            execute_forge(&directory, range, &options, cli.format)
-        }
+        } => execute_forge(
+            &directory,
+            range,
+            &forge_options(*provider, remote, base, branch_prefix, *independent),
+            cli.format,
+        ),
         Command::Completions { shell } => execute_completions(shell, cli.format),
         Command::Man => execute_man(cli.format),
         Command::ResolveJj { change, jj_command } => {
@@ -231,11 +225,13 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
             against,
             gate,
             require_good_signature,
+            allow_unsigned,
         } => execute_verify(
             &directory,
             range,
             against,
             *require_good_signature,
+            *allow_unsigned,
             gate,
             cli.format,
         ),
@@ -244,6 +240,25 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
         Command::Backups { prune, keep, apply } => {
             execute_backups(&directory, *prune, *keep, *apply, cli.format)
         }
+    }
+}
+
+fn forge_options(
+    provider: ForgeProvider,
+    remote: &str,
+    base: &str,
+    branch_prefix: &str,
+    independent: bool,
+) -> gitmonger::ForgeOptions {
+    gitmonger::ForgeOptions {
+        provider: match provider {
+            ForgeProvider::Github => gitmonger::ForgeProvider::Github,
+            ForgeProvider::Gitlab => gitmonger::ForgeProvider::Gitlab,
+        },
+        remote: remote.to_owned(),
+        base_branch: base.to_owned(),
+        branch_prefix: branch_prefix.to_owned(),
+        stack: !independent,
     }
 }
 
@@ -599,6 +614,7 @@ fn execute_verify(
     range: &str,
     against: &str,
     require_good_signature: bool,
+    allow_unsigned: bool,
     gate: &GateArgs,
     format: Format,
 ) -> Result<u8, Failure> {
@@ -606,6 +622,7 @@ fn execute_verify(
     let options = gitmonger::VerifyOptions {
         gate,
         require_good_signature,
+        allow_unsigned,
     };
     let report = gitmonger::verify(repository_path, range, against, &options)
         .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
