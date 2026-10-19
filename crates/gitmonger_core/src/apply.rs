@@ -1568,9 +1568,13 @@ fn reserve_slot<B: VcsBackend>(
     runner: &Signature,
     now: i64,
 ) -> Result<(String, String), ApplyError> {
-    let branch = branch
-        .strip_prefix("refs/heads/")
-        .ok_or_else(|| ApplyError::new("repo.detached", 5, "HEAD does not name a local branch"))?;
+    let branch = branch.strip_prefix("refs/heads/").ok_or_else(|| {
+        ApplyError::new(
+            "repo.detached",
+            5,
+            format!("HEAD refers to `{branch}`, which is not a local branch"),
+        )
+    })?;
     let backup_prefix = format!("refs/gitmonger/backup/{branch}/");
     let run_prefix = format!("refs/gitmonger/run/{branch}/");
     let receipt_prefix = format!("refs/gitmonger/reparents/{branch}/");

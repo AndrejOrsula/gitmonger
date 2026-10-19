@@ -35,7 +35,7 @@ pub struct GitBackend {
 pub struct Snapshot {
     /// The object id currently pointed to by `HEAD`, if it is born.
     pub head: Option<String>,
-    /// The full branch reference name, or `None` for a detached `HEAD`.
+    /// The full `refs/heads/` name, or `None` for a detached `HEAD`.
     pub branch: Option<String>,
     /// The resolved target commit object id.
     pub target: String,
@@ -278,6 +278,7 @@ impl GitBackend {
     /// Returns a typed repository error when a revision, tree, path encoding,
     /// repository state, or range cannot be represented safely.
     pub fn inspect(&self, target: &str, base: &str) -> Result<Snapshot, Error> {
+        let (head, branch) = self.head_state()?;
         let parsed_range = parse_range(target)?;
         if base.contains("..") {
             return Err(invalid_range(
@@ -287,7 +288,7 @@ impl GitBackend {
         }
 
         let target_commit = match parsed_range {
-            Some((_, head)) => self.resolve_commit(head)?,
+            Some((_, range_head)) => self.resolve_commit(range_head)?,
             None => self.resolve_commit(target)?,
         };
         let target_id = target_commit.id().detach();
@@ -338,6 +339,7 @@ impl GitBackend {
         } else {
             (self.resolve_commit_id(base)?, None)
         };
+        self.ensure_head_unchanged(head.as_deref(), branch.as_deref())?;
 
         self.check_object_header(base_id)?;
         let base_commit =
@@ -357,7 +359,6 @@ impl GitBackend {
 
         let changes = self.tree_changes(base_tree_id, target_tree_id, TREE_DIFF_BOUNDS)?;
         let subjects = self.subjects(target_id)?;
-        let (head, branch) = self.head_state()?;
         let descendants = self.descendant_chain(target_id, head.as_deref())?;
         let dirty = self.is_dirty()?;
 
@@ -604,6 +605,20 @@ impl GitBackend {
             })
     }
 
+    /// Revisions such as `HEAD~1`, a branch name or `@{u}` resolve against the
+    /// live refs. Re-reading HEAD after every revision resolved proves they saw
+    /// the state a snapshot reports, instead of mixing two.
+    fn ensure_head_unchanged(&self, head: Option<&str>, branch: Option<&str>) -> Result<(), Error> {
+        let (current_head, current_branch) = self.head_state()?;
+        if current_head.as_deref() == head && current_branch.as_deref() == branch {
+            Ok(())
+        } else {
+            Err(Error::Head {
+                message: "HEAD moved while the target and base were resolved; retry".to_owned(),
+            })
+        }
+    }
+
     fn resolve_commit_id(&self, revision: &str) -> Result<gix::ObjectId, Error> {
         if revision.is_empty() {
             return Err(Error::InvalidRevision {
@@ -833,6 +848,13 @@ impl GitBackend {
                 message: format!("current branch name is not UTF-8: {source}"),
             })?
             .map(ToOwned::to_owned);
+        if let Some(referent) = branch.as_deref()
+            && !referent.starts_with("refs/heads/")
+        {
+            return Err(Error::Head {
+                message: format!("HEAD refers to `{referent}`, which is not a local branch"),
+            });
+        }
         Ok((head_id, branch))
     }
 
@@ -1248,6 +1270,55 @@ mod tests {
         });
         assert!(super::has_status_change(changes).expect("status item"));
         assert_eq!(yielded.get(), 1);
+    }
+
+    #[test]
+    fn head_state_rejects_non_branch_symbolic_referents_with_their_name() -> TestResult {
+        let repository = GitRepository::new()?;
+        let backend = GitBackend::open(repository.path())?;
+        repository.git(&["symbolic-ref", "HEAD", "refs/custom/x"])?;
+
+        let error = backend
+            .head_state()
+            .expect_err("non-branch HEAD is rejected");
+        assert_eq!(error.code(), "repo.head");
+        assert_eq!(
+            error.message(),
+            "HEAD refers to `refs/custom/x`, which is not a local branch"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn head_state_accepts_local_branch_and_detached_head() -> TestResult {
+        let (repository, _, _) = renamed_trees()?;
+        let backend = GitBackend::open(repository.path())?;
+
+        let (head, branch) = backend.head_state()?;
+        assert!(head.is_some());
+        assert!(
+            branch
+                .as_deref()
+                .is_some_and(|name| name.starts_with("refs/heads/"))
+        );
+
+        repository.git(&["checkout", "--detach"])?;
+        let (head, branch) = backend.head_state()?;
+        assert!(head.is_some());
+        assert_eq!(branch, None);
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_reports_the_head_its_target_resolved_from() -> TestResult {
+        let (repository, _, _) = renamed_trees()?;
+        let expected = repository.git(&["rev-parse", "HEAD"])?;
+        let backend = GitBackend::open(repository.path())?;
+
+        let snapshot = backend.inspect("HEAD", "auto")?;
+        assert_eq!(snapshot.target, expected.trim());
+        assert_eq!(snapshot.head.as_deref(), Some(expected.trim()));
+        Ok(())
     }
 
     /// A flat rename with an edit, an identical rename and a modification.
