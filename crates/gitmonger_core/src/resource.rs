@@ -1,6 +1,6 @@
-//! Shared retained commit metadata limits.
+//! Shared retained commit metadata and reference inventory limits.
 
-use gitmonger_vcs::{CommitRecord, Signature};
+use gitmonger_vcs::{BackendError, CommitRecord, RefValue, Signature, VcsBackend};
 
 pub(crate) const MAX_COMMIT_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RETAINED_COMMIT_BYTES: usize = 64 * 1024 * 1024;
@@ -8,6 +8,48 @@ pub(crate) const MAX_SPLIT_COMMITS: usize = 100_000;
 pub(crate) const MAX_PROVENANCE_COMMITS: usize = 4096;
 pub(crate) const MAX_PLAN_ASSIGNMENTS: usize = 1_000_000;
 pub(crate) const MAX_PLAN_PATH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Read the refs under one gitmonger prefix, refusing more than
+/// [`MAX_PROVENANCE_COMMITS`] with `repo.resources` so a backlog of stale
+/// slots cannot make an inventory grow without bound.
+pub(crate) fn gitmonger_refs<B: VcsBackend + ?Sized>(
+    backend: &B,
+    prefix: &str,
+) -> Result<Vec<RefValue>, BackendError> {
+    backend.refs_bounded(prefix, MAX_PROVENANCE_COMMITS)
+}
+
+/// Create refs `<prefix>1` through `<prefix><count>` at `oid` in one Git
+/// transaction.
+#[cfg(test)]
+pub(crate) fn create_numbered_refs(
+    repository: &gitmonger_fixtures::GitRepository,
+    prefix: &str,
+    count: usize,
+    oid: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+
+    let mut input = String::new();
+    for slot in 1..=count {
+        writeln!(input, "create {prefix}{slot} {oid}")?;
+    }
+    let mut child = repository
+        .command()
+        .args(["update-ref", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("git update-ref stdin was not piped")?
+        .write_all(input.as_bytes())?;
+    if !child.wait()?.success() {
+        return Err("git update-ref --stdin failed".into());
+    }
+    Ok(())
+}
 
 /// Check the borrowed assignments before a checker clones or indexes them.
 pub(crate) fn plan_assignment_error(plan: &crate::Plan) -> Option<&'static str> {

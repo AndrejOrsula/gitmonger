@@ -1581,7 +1581,9 @@ fn reserve_slot<B: VcsBackend>(
     let mut slot = u64::try_from(now)
         .map_err(|_| ApplyError::new("repo.clock", 5, "clock predates the Unix epoch"))?;
     for prefix in [&backup_prefix, &run_prefix, &receipt_prefix] {
-        for reference in backend.refs(prefix).map_err(ApplyError::backend)? {
+        for reference in
+            crate::resource::gitmonger_refs(backend, prefix).map_err(ApplyError::backend)?
+        {
             if let Some(existing) = reference
                 .name
                 .strip_prefix(prefix)
@@ -2262,6 +2264,80 @@ mod tests {
         assert_eq!(
             repository.git(&["status", "--porcelain"]).expect("status"),
             ""
+        );
+    }
+
+    /// Apply the reference plan after creating `count` stale run refs for
+    /// its branch.
+    fn apply_with_branch_run_refs(
+        count: usize,
+    ) -> (
+        gitmonger_fixtures::BlobFixture,
+        String,
+        Result<ApplyReport, ApplyError>,
+    ) {
+        let fixture = blob_fixture().expect("fixture");
+        let mut plan =
+            model::parse(fixture.reference_plan(), model::PlanFormat::Toml).expect("plan");
+        plan.policy.sign = Some(false);
+        let repository = fixture.fixture().repository();
+        let source = repository.head_oid().expect("head");
+        crate::resource::create_numbered_refs(
+            repository,
+            "refs/gitmonger/run/main/",
+            count,
+            &source,
+        )
+        .expect("stale branch run refs");
+        let result = apply(
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+        );
+        (fixture, source, result)
+    }
+
+    #[test]
+    fn slot_reservation_accepts_exactly_the_ref_limit() {
+        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let (fixture, _, result) = apply_with_branch_run_refs(limit);
+        let repository = fixture.fixture().repository();
+        let report = result.expect("apply at the ref limit");
+        assert!(report.applied);
+        let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
+        assert_eq!(
+            backend
+                .refs("refs/gitmonger/run/main/")
+                .expect("runs")
+                .len(),
+            limit + 1
+        );
+    }
+
+    #[test]
+    fn slot_reservation_refuses_more_branch_refs_than_the_limit() {
+        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let (fixture, source, result) = apply_with_branch_run_refs(limit + 1);
+        let repository = fixture.fixture().repository();
+        let error = result.expect_err("apply must refuse an oversized slot inventory");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(error.exit_code(), 5);
+        assert!(
+            error.to_string().contains("refs/gitmonger/run/main/"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(&format!("more than {limit} ")),
+            "{error}"
+        );
+        assert_eq!(repository.head_oid().expect("head after refusal"), source);
+        let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
+        assert_eq!(
+            backend.refs("refs/gitmonger/backup/").expect("backups"),
+            [] as [gitmonger_vcs::RefValue; 0]
         );
     }
 }

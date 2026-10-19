@@ -784,9 +784,8 @@ fn discover_reparent_receipt<B: VcsBackend>(
     expected_base: &str,
     retained_commit_bytes: usize,
 ) -> Result<Option<ReparentReceipt>, VerifyError> {
-    let refs = backend
-        .refs(REPARENT_PREFIX)
-        .map_err(VerifyError::Backend)?;
+    let refs =
+        crate::resource::gitmonger_refs(backend, REPARENT_PREFIX).map_err(VerifyError::Backend)?;
     for reference in refs {
         let Some(tail) = reference.name.strip_prefix(REPARENT_PREFIX) else {
             continue;

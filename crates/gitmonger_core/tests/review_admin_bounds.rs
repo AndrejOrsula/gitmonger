@@ -4,7 +4,7 @@
 use gitmonger_core::model::{self, Plan, Timestamps, Unit};
 use gitmonger_core::{ApplyOptions, apply, undo};
 use gitmonger_fixtures::GitRepository;
-use gitmonger_vcs::{CommitSpec, RefEdit, SignMode, Storage, VcsBackend, Writer};
+use gitmonger_vcs::{RefEdit, Storage, VcsBackend, Writer};
 
 fn repository_state(
     repository: &GitRepository,
@@ -23,6 +23,19 @@ fn raw_commit(
     header_value: &str,
     timestamp: i64,
 ) -> Result<String, Box<dyn std::error::Error>> {
+    let oid = write_raw_commit(repository, tree, parent, header_value, timestamp)?;
+    repository.git(&["update-ref", "HEAD", &oid])?;
+    Ok(oid)
+}
+
+/// Write a commit object with Git, bypassing the writer's size checks.
+fn write_raw_commit(
+    repository: &GitRepository,
+    tree: &str,
+    parent: &str,
+    header_value: &str,
+    timestamp: i64,
+) -> Result<String, Box<dyn std::error::Error>> {
     let identity = "Fixture Author <fixture@example.invalid>";
     let payload = format!(
         "tree {tree}\nparent {parent}\nauthor {identity} {timestamp} +0000\ncommitter {identity} {timestamp} +0000\nx-review {header_value}\n\nreview\n"
@@ -31,9 +44,7 @@ fn raw_commit(
     std::fs::write(&path, payload)?;
     let oid = repository.git(&["hash-object", "-t", "commit", "-w", "raw-commit"])?;
     std::fs::remove_file(path)?;
-    let oid = oid.trim().to_owned();
-    repository.git(&["update-ref", "HEAD", &oid])?;
-    Ok(oid)
+    Ok(oid.trim().to_owned())
 }
 
 #[test]
@@ -150,15 +161,13 @@ fn undo_rejects_oversized_receipt_before_branch_move() -> Result<(), Box<dyn std
         .ref_value(&backup_ref)?
         .ok_or("missing backup object")?;
     let old_receipt = writer.read_commit(&old_receipt_oid)?;
-    let oversized = writer.commit(&CommitSpec {
-        tree: old_receipt.tree,
-        parents: vec![backup_oid],
-        author: old_receipt.author,
-        committer: old_receipt.committer,
-        message: old_receipt.message,
-        extra_headers: vec![("x-review".to_owned(), vec![b'x'; 16 * 1024 * 1024])],
-        sign: SignMode::Off,
-    })?;
+    let oversized = write_raw_commit(
+        &repository,
+        &old_receipt.tree,
+        &backup_oid,
+        &"x".repeat(16 * 1024 * 1024),
+        1_700_000_003,
+    )?;
     let runner = writer.runner()?;
     writer.edit_refs(
         &[RefEdit {
@@ -224,15 +233,13 @@ fn undo_rejects_oversized_run_record_before_branch_move() -> Result<(), Box<dyn 
     let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
     let old_run_oid = writer.ref_value(&run_ref)?.ok_or("missing run object")?;
     let old_run = writer.read_commit(&old_run_oid)?;
-    let malicious = writer.commit(&CommitSpec {
-        tree: old_run.tree,
-        parents: vec![applied.split_head],
-        author: old_run.author,
-        committer: old_run.committer,
-        message: old_run.message,
-        extra_headers: vec![("x-review".to_owned(), vec![b'x'; 16 * 1024 * 1024])],
-        sign: SignMode::Off,
-    })?;
+    let malicious = write_raw_commit(
+        &repository,
+        &old_run.tree,
+        &applied.split_head,
+        &"x".repeat(16 * 1024 * 1024),
+        1_700_000_003,
+    )?;
     let branch = writer.state()?.branch.ok_or("missing branch")?;
     let runner = writer.runner()?;
     writer.edit_refs(

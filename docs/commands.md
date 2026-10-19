@@ -342,6 +342,11 @@ Persistent `apply`, `undo` and pruning preview unless `--apply` is supplied.
 Apply requires a clean working copy on a branch. It reserves a backup before
 building and advances a run ref as commits are created. Publication follows
 plan validation, requested gates, final-tree proof and successful restoration.
+Each created commit object, signature included, is limited to 16,777,216 bytes;
+a larger one fails with `repo.resources` before any ref names it. Unsigned and
+gix-signed commits are checked before they are written. Git's signer writes the
+object itself, so a rejected Git-signed commit stays in the object database,
+unreachable, until garbage collection.
 Previews write no objects, refs, index or files and run no gate or signer.
 Apply, undo, pruning and gated verify share one operation lock in the
 repository's common Git directory, so linked worktrees exclude each other;
@@ -415,6 +420,17 @@ provenance, and a branch still naming that run. Inspect its preview before
 `undo --apply`. `backups --prune` previews; `backups --prune --apply` deletes
 selected refs. `backups --apply` alone is a usage error; `--keep 0` selects all
 matching slots.
+
+Administrative refs are read at most 4,096 per prefix. `undo` and `backups`
+read `refs/gitmonger/backup/`, `refs/gitmonger/run/` and
+`refs/gitmonger/reparents/`; `apply --apply` reads the same prefixes for its
+branch, such as `refs/gitmonger/run/<branch>/`; `verify` reads
+`refs/gitmonger/reparents/` when it looks for a reparent receipt. A prefix
+holding more refs fails with `repo.resources`, exit 5, naming the prefix and
+limit, before the command changes any ref. Prune stale slots before a prefix
+reaches the cap. Beyond it `backups --prune` cannot run: list the refs with
+`git for-each-ref refs/gitmonger/` and delete stale slots with
+`git update-ref -d <ref>`.
 
 If apply, verify or undo fails to restore state, or reports
 `gate.restored == false`, keep backup and run refs and stop. Inspect branch,

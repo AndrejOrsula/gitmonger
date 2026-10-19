@@ -6,10 +6,13 @@ use std::process::Command;
 
 use thiserror::Error as ThisError;
 
-use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeEntry};
+use crate::inspect::{
+    Error as InspectError, GitBackend, Snapshot, TREE_DIFF_BOUNDS, TreeDiffBounds, TreeEntry,
+};
 use crate::{CheckoutState, Dirty, OperationLock};
 
-/// Shared object-header limit for commit metadata reads.
+/// Shared object-header limit for commit metadata reads, also enforced on
+/// every commit this backend creates.
 pub(crate) const MAX_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TAG_DEPTH: usize = 64;
 
@@ -264,6 +267,13 @@ pub struct Writer {
     inspector: GitBackend,
 }
 
+fn ref_limit_error(prefix: &str, limit: usize) -> BackendError {
+    BackendError::new(
+        "repo.resources",
+        format!("more than {limit} references exist under `{prefix}`; the limit is {limit}"),
+    )
+}
+
 fn serialized_tree_entry_bytes(
     tree: &str,
     name: &str,
@@ -308,6 +318,47 @@ fn serialized_tree_entry_bytes(
                 format!("tree `{tree}` entry accounting overflowed"),
             )
         })
+}
+
+fn resource_error(message: impl Into<String>) -> BackendError {
+    BackendError::new("repo.resources", message)
+}
+
+/// Reject a commit whose known text alone exceeds [`MAX_COMMIT_BYTES`], before
+/// it is copied into a commit object, serialized or handed to a signer.
+fn ensure_commit_input(spec: &CommitSpec) -> Result<(), BackendError> {
+    let identities = [&spec.author, &spec.committer]
+        .into_iter()
+        .flat_map(|identity| [identity.name.len(), identity.email.len()]);
+    let headers = spec
+        .extra_headers
+        .iter()
+        .filter(|(name, _)| name != "gpgsig" && name != "gpgsig-sha256")
+        .flat_map(|(name, value)| [name.len(), value.len()]);
+    let bytes = std::iter::once(spec.message.len())
+        .chain(identities)
+        .chain(headers)
+        .fold(0_u64, |total, length| {
+            total.saturating_add(u64::try_from(length).unwrap_or(u64::MAX))
+        });
+    if bytes > MAX_COMMIT_BYTES {
+        return Err(resource_error(format!(
+            "commit message, identities and headers have {bytes} bytes; limit is {MAX_COMMIT_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Reject a serialized commit payload that the read side's
+/// [`MAX_COMMIT_BYTES`] header check would refuse.
+fn ensure_commit_bytes(commit: &gix::objs::Commit, what: &str) -> Result<(), BackendError> {
+    let bytes = gix::objs::WriteTo::size(commit);
+    if bytes > MAX_COMMIT_BYTES {
+        return Err(resource_error(format!(
+            "{what} has {bytes} bytes; limit is {MAX_COMMIT_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// The object and reference operations consumed by replay.
@@ -421,6 +472,26 @@ pub trait VcsBackend {
     ///
     /// Returns [`BackendError`] when reference iteration fails.
     fn refs(&self, prefix: &str) -> Result<Vec<RefValue>, BackendError>;
+    /// Return direct object references under a prefix, refusing more than
+    /// `limit` references.
+    ///
+    /// The default checks the values returned by [`Self::refs`] after a
+    /// custom backend materializes them. Production [`Writer`] overrides this
+    /// method to stop iterating at the first reference beyond `limit`,
+    /// counting symbolic references it does not return, so it never retains
+    /// more than `limit` values.
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.resources` when more than `limit` references exist under
+    /// `prefix`, or the underlying reference-iteration error.
+    fn refs_bounded(&self, prefix: &str, limit: usize) -> Result<Vec<RefValue>, BackendError> {
+        let values = self.refs(prefix)?;
+        if values.len() > limit {
+            return Err(ref_limit_error(prefix, limit));
+        }
+        Ok(values)
+    }
     /// Apply ordered compare-and-swap reference edits.
     /// `repo.ref_prepare` means preparation failed before any ref writes.
     /// `repo.ref_commit` means preparation succeeded and writes may be partial.
@@ -1071,6 +1142,7 @@ impl Writer {
     }
 
     fn commit_object(&self, spec: &CommitSpec) -> Result<gix::objs::Commit, BackendError> {
+        ensure_commit_input(spec)?;
         let tree = self.tree_id(&spec.tree)?;
         let parents = spec
             .parents
@@ -1096,7 +1168,10 @@ impl Writer {
         })
     }
 
+    /// Write a completed commit object, signature header included, only when
+    /// it stays within the size its later reads accept.
     fn write_unsigned_commit(&self, commit: gix::objs::Commit) -> Result<String, BackendError> {
+        ensure_commit_bytes(&commit, "commit object")?;
         self.repo
             .write_object(commit)
             .map(|id| id.detach().to_string())
@@ -1172,6 +1247,10 @@ impl Writer {
             })?
             .to_owned();
         let _ = Self::object_id(&oid)?;
+        // Git has already written the object. The bounded read rejects one
+        // whose signature pushed it past `MAX_COMMIT_BYTES` before its OID is
+        // returned, so no ref can name it; the unreachable object remains
+        // until garbage collection.
         let actual = self.read_commit(&oid)?;
         ensure_commit_identity(spec, &actual)?;
         Ok(oid)
@@ -1196,8 +1275,71 @@ impl Writer {
         prefix: &str,
         output: &mut Vec<String>,
     ) -> Result<(), BackendError> {
-        let mut pending = vec![(tree_id, prefix.to_owned())];
+        self.collect_leaves_bounded(tree_id, prefix, output, TREE_DIFF_BOUNDS)
+    }
+
+    /// Append the leaf paths below `tree_id` to `output`, depth first.
+    ///
+    /// `bounds` limits one tree object, all tree objects read, the entries
+    /// visited and the path text built. Every leaf and pending subtree is a
+    /// visited entry whose path counts as path text, so the output and the
+    /// traversal stack are bounded too; both grow by fallible reservation.
+    fn collect_leaves_bounded(
+        &self,
+        tree_id: gix::ObjectId,
+        prefix: &str,
+        output: &mut Vec<String>,
+        bounds: TreeDiffBounds,
+    ) -> Result<(), BackendError> {
+        let exceeded = |what: String| resource_error(format!("leaves below `{prefix}` {what}"));
+        let reserve_error =
+            |error: std::collections::TryReserveError| exceeded(format!("cannot be held: {error}"));
+        let mut tree_bytes = 0_u64;
+        let mut visits = 0_usize;
+        let mut path_bytes = prefix.len();
+        if path_bytes > bounds.path_bytes {
+            return Err(exceeded(format!(
+                "exceed {} bytes of path text",
+                bounds.path_bytes
+            )));
+        }
+        let mut root = String::new();
+        root.try_reserve_exact(prefix.len())
+            .map_err(reserve_error)?;
+        root.push_str(prefix);
+        let mut pending = Vec::new();
+        pending.try_reserve(1).map_err(reserve_error)?;
+        pending.push((tree_id, root));
         while let Some((current_id, current_prefix)) = pending.pop() {
+            let header =
+                self.repo
+                    .find_header(current_id)
+                    .map_err(|source| BackendError::Repository {
+                        code: "repo.tree".to_owned(),
+                        message: format!("could not read tree header `{current_id}`: {source}"),
+                    })?;
+            if header.kind() != gix::objs::Kind::Tree {
+                return Err(BackendError::Repository {
+                    code: "repo.tree".to_owned(),
+                    message: format!("object `{current_id}` is {}, expected tree", header.kind()),
+                });
+            }
+            if header.size() > bounds.object_bytes {
+                return Err(exceeded(format!(
+                    "include tree `{current_id}` with {} bytes; limit is {} bytes",
+                    header.size(),
+                    bounds.object_bytes
+                )));
+            }
+            tree_bytes = tree_bytes
+                .checked_add(header.size())
+                .filter(|bytes| *bytes <= bounds.total_bytes)
+                .ok_or_else(|| {
+                    exceeded(format!(
+                        "exceed {} bytes of tree objects",
+                        bounds.total_bytes
+                    ))
+                })?;
             let tree =
                 self.repo
                     .find_tree(current_id)
@@ -1210,20 +1352,39 @@ impl Writer {
                 message: format!("could not decode tree `{current_id}`: {source}"),
             })?;
             for entry in decoded.entries.into_iter().rev() {
+                visits = visits
+                    .checked_add(1)
+                    .filter(|visits| *visits <= bounds.visits)
+                    .ok_or_else(|| exceeded(format!("exceed {} tree entries", bounds.visits)))?;
                 let name = std::str::from_utf8(entry.filename).map_err(|source| {
                     BackendError::Repository {
                         code: "repo.non_utf8_path".to_owned(),
                         message: format!("tree `{current_id}` contains a non-UTF-8 path: {source}"),
                     }
                 })?;
-                let path = if current_prefix.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{current_prefix}/{name}")
-                };
+                let path_text =
+                    || exceeded(format!("exceed {} bytes of path text", bounds.path_bytes));
+                let length = current_prefix
+                    .len()
+                    .checked_add(usize::from(!current_prefix.is_empty()))
+                    .and_then(|length| length.checked_add(name.len()))
+                    .ok_or_else(path_text)?;
+                path_bytes = path_bytes
+                    .checked_add(length)
+                    .filter(|bytes| *bytes <= bounds.path_bytes)
+                    .ok_or_else(path_text)?;
+                let mut path = String::new();
+                path.try_reserve_exact(length).map_err(reserve_error)?;
+                if !current_prefix.is_empty() {
+                    path.push_str(&current_prefix);
+                    path.push('/');
+                }
+                path.push_str(name);
                 if entry.mode.is_tree() {
+                    pending.try_reserve(1).map_err(reserve_error)?;
                     pending.push((entry.oid.into(), path));
                 } else {
+                    output.try_reserve(1).map_err(reserve_error)?;
                     output.push(path);
                 }
             }
@@ -1477,7 +1638,9 @@ impl Writer {
             })
     }
 
-    fn refs_with_prefix(&self, prefix: &str) -> Result<Vec<RefValue>, BackendError> {
+    /// List direct references under `prefix`, failing once more than `limit`
+    /// references, direct or symbolic, have been read.
+    fn refs_with_prefix(&self, prefix: &str, limit: usize) -> Result<Vec<RefValue>, BackendError> {
         let references = self
             .repo
             .references()
@@ -1492,14 +1655,25 @@ impl Writer {
                 message: format!("could not select reference prefix `{prefix}`: {source}"),
             })?;
         let mut values = Vec::new();
+        let mut seen = 0usize;
         for reference in iter {
             let reference = reference.map_err(|source| BackendError::Repository {
                 code: "repo.refs".to_owned(),
                 message: format!("could not read a reference under `{prefix}`: {source}"),
             })?;
+            seen = seen.saturating_add(1);
+            if seen > limit {
+                return Err(ref_limit_error(prefix, limit));
+            }
             let gix::refs::TargetRef::Object(oid) = reference.target() else {
                 continue;
             };
+            values.try_reserve(1).map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("could not allocate references under `{prefix}`: {error}"),
+                )
+            })?;
             values.push(RefValue {
                 name: reference.name().to_string(),
                 oid: oid.to_string(),
@@ -1815,6 +1989,9 @@ impl VcsBackend for Writer {
             SignMode::Off => self.write_unsigned_commit(commit),
             SignMode::Native => {
                 self.reject_memory("native signing")?;
+                // A signature only adds bytes: bound the payload before the
+                // signer serializes and receives it.
+                ensure_commit_bytes(&commit, "commit payload to sign")?;
                 let options = self.repo.commit_signing_options().map_err(|source| {
                     BackendError::Repository {
                         code: "repo.signing".to_owned(),
@@ -1829,9 +2006,13 @@ impl VcsBackend for Writer {
                         code: "repo.signing".to_owned(),
                         message: format!("could not sign commit natively: {source}"),
                     })?;
+                // The signature header counts against the same limit.
                 self.write_unsigned_commit(signed)
             }
-            SignMode::GitBinary => self.commit_git_binary(spec),
+            SignMode::GitBinary => {
+                ensure_commit_bytes(&commit, "commit payload to sign")?;
+                self.commit_git_binary(spec)
+            }
         }
     }
 
@@ -1955,7 +2136,11 @@ impl VcsBackend for Writer {
     }
 
     fn refs(&self, prefix: &str) -> Result<Vec<RefValue>, BackendError> {
-        self.refs_with_prefix(prefix)
+        self.refs_with_prefix(prefix, usize::MAX)
+    }
+
+    fn refs_bounded(&self, prefix: &str, limit: usize) -> Result<Vec<RefValue>, BackendError> {
+        self.refs_with_prefix(prefix, limit)
     }
 
     fn edit_refs(&mut self, edits: &[RefEdit], committer: &Signature) -> Result<(), BackendError> {
@@ -2024,7 +2209,7 @@ impl VcsBackend for Writer {
 
     fn published(&self, target: &str, branch: &str) -> Result<Published, BackendError> {
         let target = self.resolve_commit_id(target)?;
-        let remote_values = self.refs_with_prefix("refs/remotes/")?;
+        let remote_values = self.refs_with_prefix("refs/remotes/", usize::MAX)?;
         let mut remote_refs = Vec::new();
         for value in remote_values {
             let remote = Self::object_id(&value.oid)?;
@@ -2196,8 +2381,8 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        CommitSpec, SignMode, Storage, TreeEntry, VcsBackend, Writer, parse_signature_status,
-        serialized_tree_entry_bytes,
+        CommitSpec, SignMode, Storage, TreeDiffBounds, TreeEntry, VcsBackend, Writer,
+        parse_signature_status, serialized_tree_entry_bytes,
     };
     use gitmonger_fixtures::GitRepository;
     use std::error::Error;
@@ -2455,6 +2640,96 @@ mod tests {
             b"\x1b[32mG\x1b[0m\n",
         ] {
             assert_eq!(parse_signature_status(output), None, "{output:?}");
+        }
+    }
+
+    #[test]
+    fn leaf_collection_bounds_tree_bytes_entries_and_path_text() {
+        let repository = GitRepository::new().expect("repository");
+        repository
+            .write_file("dir/a.txt", b"a\n")
+            .expect("first leaf");
+        repository
+            .write_file("dir/sub/b.txt", b"b\n")
+            .expect("nested leaf");
+        repository.add_all().expect("stage");
+        let head = repository.commit_at("tree", 1_700_000_000).expect("commit");
+        let dir = repository.rev_parse(&format!("{head}:dir")).expect("dir");
+        let sub = repository
+            .rev_parse(&format!("{head}:dir/sub"))
+            .expect("sub");
+        let size = |tree: &str| -> u64 {
+            repository
+                .git(&["cat-file", "-s", tree])
+                .expect("tree size")
+                .trim()
+                .parse()
+                .expect("decimal size")
+        };
+        let (dir_bytes, sub_bytes) = (size(&dir), size(&sub));
+        let writer = Writer::open(repository.path(), Storage::Memory).expect("writer");
+        let dir = Writer::object_id(&dir).expect("dir id");
+        // Two trees; entries `a.txt`, `sub` and `sub/b.txt`; path text for the
+        // root prefix, `dir/sub`, `dir/a.txt` and `dir/sub/b.txt`.
+        let exact = TreeDiffBounds {
+            object_bytes: dir_bytes.max(sub_bytes),
+            total_bytes: dir_bytes + sub_bytes,
+            visits: 3,
+            path_bytes: 3 + 7 + 9 + 13,
+        };
+        let mut leaves = Vec::new();
+        writer
+            .collect_leaves_bounded(dir, "dir", &mut leaves, exact)
+            .expect("bounds are inclusive");
+        assert_eq!(leaves, ["dir/a.txt", "dir/sub/b.txt"]);
+        for (bounds, expected) in [
+            (
+                TreeDiffBounds {
+                    object_bytes: exact.object_bytes - 1,
+                    ..exact
+                },
+                format!(
+                    "with {} bytes; limit is {} bytes",
+                    exact.object_bytes,
+                    exact.object_bytes - 1
+                ),
+            ),
+            (
+                TreeDiffBounds {
+                    total_bytes: exact.total_bytes - 1,
+                    ..exact
+                },
+                format!("exceed {} bytes of tree objects", exact.total_bytes - 1),
+            ),
+            (
+                TreeDiffBounds { visits: 2, ..exact },
+                "exceed 2 tree entries".to_owned(),
+            ),
+            (
+                TreeDiffBounds {
+                    path_bytes: exact.path_bytes - 1,
+                    ..exact
+                },
+                format!("exceed {} bytes of path text", exact.path_bytes - 1),
+            ),
+            (
+                TreeDiffBounds {
+                    path_bytes: 2,
+                    ..exact
+                },
+                "exceed 2 bytes of path text".to_owned(),
+            ),
+        ] {
+            let mut leaves = Vec::new();
+            let error = writer
+                .collect_leaves_bounded(dir, "dir", &mut leaves, bounds)
+                .expect_err(&expected);
+            assert_eq!(error.code(), "repo.resources", "{error}");
+            assert!(
+                error.message().starts_with("leaves below `dir` "),
+                "{error}"
+            );
+            assert!(error.message().ends_with(&expected), "{error}");
         }
     }
 

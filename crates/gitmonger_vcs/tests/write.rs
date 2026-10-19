@@ -2,6 +2,7 @@
 
 //! object and reference writing checks.
 
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fs;
 use std::io::Write as _;
@@ -11,9 +12,12 @@ use gitmonger_fixtures::GitRepository;
 use gitmonger_vcs::{
     BackendError, CommitRecord, CommitSpec, RefEdit, SignMode, Storage, VcsBackend, Writer,
 };
-use tempfile::{TempDir, tempdir};
+use tempfile::{NamedTempFile, TempDir, tempdir};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
+
+/// The commit-object size the writer's own reads accept.
+const COMMIT_LIMIT: u64 = 16 * 1024 * 1024;
 
 fn fixture_with_file_changes() -> Result<(GitRepository, String, String)> {
     let repository = GitRepository::new()?;
@@ -70,6 +74,60 @@ fn configure_ssh_signer(repository: &GitRepository) -> Result<TempDir> {
     repository.git(&["config", "gpg.ssh.allowedSignersFile", allowed_signers_text])?;
     repository.git(&["config", "commit.gpgSign", "true"])?;
     Ok(home)
+}
+
+fn object_size(repository: &GitRepository, oid: &str) -> Result<u64> {
+    Ok(repository.git(&["cat-file", "-s", oid])?.trim().parse()?)
+}
+
+fn object_ids(repository: &GitRepository) -> Result<BTreeSet<String>> {
+    Ok(repository
+        .git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ])?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Return a newline-terminated message that makes a commit `bytes` long, given
+/// a `probe`-byte commit with the same headers and `probe_message`.
+fn sized_message(bytes: u64, probe: u64, probe_message: &str) -> Result<String> {
+    let headers = probe
+        .checked_sub(u64::try_from(probe_message.len())?)
+        .ok_or("probe commit is shorter than its message")?;
+    let length = usize::try_from(
+        bytes
+            .checked_sub(headers)
+            .ok_or("headers exceed the size")?,
+    )?;
+    let mut message = "x".repeat(length.checked_sub(1).ok_or("message would be empty")?);
+    message.push('\n');
+    Ok(message)
+}
+
+/// Write a commit object with Git, bypassing the writer's size checks.
+fn write_raw_commit(
+    repository: &GitRepository,
+    tree: &str,
+    parent: &str,
+    message: &str,
+) -> Result<String> {
+    let identity = "Fixture Author <fixture@example.invalid> 1700000000 +0000";
+    let file = NamedTempFile::new()?;
+    fs::write(
+        file.path(),
+        format!(
+            "tree {tree}\nparent {parent}\nauthor {identity}\ncommitter {identity}\n\n{message}"
+        ),
+    )?;
+    let path = file.path().to_str().ok_or("raw commit path is not UTF-8")?;
+    Ok(repository
+        .git(&["hash-object", "-t", "commit", "-w", path])?
+        .trim()
+        .to_owned())
 }
 
 fn signed_spec(source: &CommitRecord, sign: SignMode) -> CommitSpec {
@@ -422,15 +480,140 @@ fn writer_signing_redirect_child() {
 fn oversized_commit_read_returns_resource_error() {
     let result: Result = (|| {
         let (repository, _, target) = fixture_with_file_changes()?;
-        let mut writer = Writer::open(repository.path(), Storage::Memory)?;
-        let source = writer.read_commit(&target)?;
-        let mut spec = signed_spec(&source, SignMode::Off);
-        spec.message = "x".repeat(16 * 1024 * 1024);
-        let oid = writer.commit(&spec)?;
+        let tree = repository.tree_oid(&target)?;
+        let oid = write_raw_commit(&repository, &tree, &target, &"x".repeat(16 * 1024 * 1024))?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
         let Err(error) = writer.read_commit(&oid) else {
             return Err("oversized commit was accepted".into());
         };
         assert_eq!(error.code(), "repo.resources");
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn unsigned_commit_writes_stop_at_the_read_limit() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let source = writer.read_commit(&target)?;
+        let mut spec = signed_spec(&source, SignMode::Off);
+        let probe = object_size(&repository, &writer.commit(&spec)?)?;
+        spec.message = sized_message(COMMIT_LIMIT, probe, &spec.message)?;
+        let at_limit = writer.commit(&spec)?;
+        assert_eq!(object_size(&repository, &at_limit)?, COMMIT_LIMIT);
+        assert_eq!(writer.read_commit(&at_limit)?.message, spec.message);
+
+        let before = object_ids(&repository)?;
+        spec.message.insert(0, 'x');
+        let Err(error) = writer.commit(&spec) else {
+            return Err("a commit above the limit was written".into());
+        };
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(
+            error.message(),
+            format!(
+                "commit object has {} bytes; limit is {COMMIT_LIMIT} bytes",
+                COMMIT_LIMIT + 1
+            )
+        );
+        // Text alone above the limit is refused before a commit object is built.
+        spec.message = "x".repeat(usize::try_from(COMMIT_LIMIT)? + 1);
+        let Err(error) = writer.commit(&spec) else {
+            return Err("oversized commit text was written".into());
+        };
+        assert_eq!(error.code(), "repo.resources");
+        assert!(
+            error
+                .message()
+                .starts_with("commit message, identities and headers have "),
+            "{error}"
+        );
+        assert_eq!(object_ids(&repository)?, before);
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn signed_commit_writes_count_the_signature_against_the_read_limit() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let _signing_home = configure_ssh_signer(&repository)?;
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let source = writer.read_commit(&target)?;
+        let unsigned = signed_spec(&source, SignMode::Off);
+        let unsigned_probe = object_size(&repository, &writer.commit(&unsigned)?)?;
+        for mode in [SignMode::Native, SignMode::GitBinary] {
+            let mut spec = signed_spec(&source, mode);
+            let signed_probe = object_size(&repository, &writer.commit(&spec)?)?;
+            assert!(signed_probe > unsigned_probe + 1, "{mode:?}");
+
+            spec.message = sized_message(COMMIT_LIMIT, signed_probe, &unsigned.message)?;
+            let at_limit = writer.commit(&spec)?;
+            assert_eq!(
+                object_size(&repository, &at_limit)?,
+                COMMIT_LIMIT,
+                "{mode:?}"
+            );
+            assert_eq!(writer.read_commit(&at_limit)?.message, spec.message);
+            assert_eq!(writer.signature_state(&at_limit)?, 'G', "{mode:?}");
+
+            // One more byte: the payload to sign fits, the signed object does not.
+            spec.message.insert(0, 'x');
+            let refs = repository.git(&["for-each-ref"])?;
+            let before = object_ids(&repository)?;
+            let Err(error) = writer.commit(&spec) else {
+                return Err(format!("{mode:?} returned a signed commit above the limit").into());
+            };
+            assert_eq!(error.code(), "repo.resources", "{mode:?}: {error}");
+            let created = object_ids(&repository)?
+                .difference(&before)
+                .cloned()
+                .collect::<Vec<_>>();
+            if mode == SignMode::Native {
+                assert_eq!(
+                    error.message(),
+                    format!(
+                        "commit object has {} bytes; limit is {COMMIT_LIMIT} bytes",
+                        COMMIT_LIMIT + 1
+                    )
+                );
+                assert_eq!(created, [] as [String; 0]);
+            } else {
+                // Git wrote the object; the bounded read refused it before
+                // its OID was returned, so it stays unreachable.
+                let [created] = created.as_slice() else {
+                    return Err(format!("Git signing created {created:?}").into());
+                };
+                assert_eq!(object_size(&repository, created)?, COMMIT_LIMIT + 1);
+                assert_eq!(
+                    error.message(),
+                    format!(
+                        "commit or tag `{created}` has {} bytes; limit is {COMMIT_LIMIT} bytes",
+                        COMMIT_LIMIT + 1
+                    )
+                );
+            }
+            assert_eq!(repository.git(&["for-each-ref"])?, refs, "{mode:?}");
+
+            // A payload to sign above the limit never reaches a signer.
+            spec.message = sized_message(COMMIT_LIMIT + 1, unsigned_probe, &unsigned.message)?;
+            let before = object_ids(&repository)?;
+            let Err(error) = writer.commit(&spec) else {
+                return Err(format!("{mode:?} signed a payload above the limit").into());
+            };
+            assert_eq!(error.code(), "repo.resources", "{mode:?}: {error}");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "commit payload to sign has {} bytes; limit is {COMMIT_LIMIT} bytes",
+                    COMMIT_LIMIT + 1
+                )
+            );
+            assert_eq!(object_ids(&repository)?, before, "{mode:?}");
+        }
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");
@@ -462,6 +645,60 @@ fn generic_bounded_blob_read_enforces_limit() {
                 .code(),
             "repo.resources"
         );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn bounded_ref_listing_refuses_references_beyond_limit() {
+    let result: Result = (|| {
+        let (repository, base, target) = fixture_with_file_changes()?;
+        for (name, oid) in [
+            ("refs/test/bounded/a", &base),
+            ("refs/test/bounded/b", &target),
+            ("refs/test/bounded/nested/c", &base),
+            ("refs/test/bounded-sibling", &target),
+            ("refs/test/other/d", &base),
+        ] {
+            repository.git(&["update-ref", name, oid])?;
+        }
+        let prefix = "refs/test/bounded/";
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let exact = writer.refs_bounded(prefix, 3)?;
+        let names = exact
+            .iter()
+            .map(|value| value.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "refs/test/bounded/a",
+                "refs/test/bounded/b",
+                "refs/test/bounded/nested/c"
+            ]
+        );
+        assert_eq!(exact, writer.refs(prefix)?);
+
+        let error = writer
+            .refs_bounded(prefix, 2)
+            .expect_err("three refs exceed a limit of two");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.message().contains(prefix), "{error}");
+        assert!(error.message().contains("more than 2 "), "{error}");
+        let error = writer
+            .refs_bounded(prefix, 0)
+            .expect_err("any ref exceeds a limit of zero");
+        assert_eq!(error.code(), "repo.resources");
+
+        // Symbolic refs are not returned, but they still count toward the limit.
+        repository.git(&["symbolic-ref", "refs/test/bounded/sym", "refs/heads/main"])?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let error = writer
+            .refs_bounded(prefix, 3)
+            .expect_err("a symbolic fourth ref exceeds a limit of three");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(writer.refs_bounded(prefix, 4)?, exact);
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");
@@ -528,8 +765,12 @@ fn inspection_rejects_oversized_target_and_sampled_ancestor() {
         let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
         let source = writer.read_commit(&target)?;
         let mut spec = signed_spec(&source, SignMode::Off);
-        spec.message = "x".repeat(16 * 1024 * 1024);
-        let oversized = writer.commit(&spec)?;
+        let oversized = write_raw_commit(
+            &repository,
+            &source.tree,
+            &target,
+            &"x".repeat(16 * 1024 * 1024),
+        )?;
         let backend = gitmonger_vcs::GitBackend::open(repository.path())?;
         let Err(error) = backend.inspect(&oversized, "auto") else {
             return Err("oversized target was accepted".into());

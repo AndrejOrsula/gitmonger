@@ -1239,9 +1239,9 @@ fn reaches<B: VcsBackend>(backend: &B, start: &str, target: &str) -> Result<bool
 
 fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminError> {
     let mut refs = Vec::new();
-    refs.extend(backend.refs(BACKUP_PREFIX).map_err(AdminError::from)?);
-    refs.extend(backend.refs(RUN_PREFIX).map_err(AdminError::from)?);
-    refs.extend(backend.refs(REPARENT_PREFIX).map_err(AdminError::from)?);
+    for prefix in [BACKUP_PREFIX, RUN_PREFIX, REPARENT_PREFIX] {
+        refs.extend(crate::resource::gitmonger_refs(backend, prefix).map_err(AdminError::from)?);
+    }
     refs.sort_by(|left, right| left.name.cmp(&right.name));
 
     let mut entries = Vec::new();
@@ -2159,4 +2159,107 @@ mod tests {
     }
 
     type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
+
+    /// Apply the reference plan, then pad `refs/gitmonger/run/` with stale
+    /// slots so it holds `run_refs` refs in total.
+    fn applied_with_run_refs(
+        run_refs: usize,
+    ) -> Result<(gitmonger_fixtures::BlobFixture, crate::ApplyReport)> {
+        let fixture = blob_fixture()?;
+        let repository = fixture.fixture().repository();
+        let mut plan = model::parse(fixture.reference_plan(), PlanFormat::Toml)?;
+        plan.policy.sign = Some(false);
+        let applied = apply(
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+        )?;
+        let stale = run_refs
+            .checked_sub(1)
+            .ok_or("the applied run already holds one run ref")?;
+        let head = repository.head_oid()?;
+        crate::resource::create_numbered_refs(
+            repository,
+            &format!("{}stale/", super::RUN_PREFIX),
+            stale,
+            &head,
+        )?;
+        Ok((fixture, applied))
+    }
+
+    #[test]
+    fn backups_and_undo_accept_exactly_the_ref_limit() -> Result {
+        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let (fixture, applied) = applied_with_run_refs(limit)?;
+        let repository = fixture.fixture().repository();
+
+        let listed = super::backups(repository.path(), false, 3, false)?;
+        // One backup ref plus `limit` run refs.
+        if listed.summary.refs != limit + 1 || listed.summary.paired != 1 {
+            return Err(format!("unexpected inventory: {:?}", listed.summary).into());
+        }
+        // `--keep 0` selects the completed pair and every stale run-only slot.
+        let pruned = super::backups(repository.path(), true, 0, false)?;
+        if pruned.selected.len() != limit + 1 || pruned.applied {
+            return Err("prune preview at the ref limit selected the wrong refs".into());
+        }
+        let preview = super::undo(repository.path(), false)?;
+        if preview.from != applied.head || preview.applied {
+            return Err("undo preview at the ref limit selected the wrong slot".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backups_and_undo_refuse_more_refs_than_the_limit() -> Result {
+        let limit = crate::resource::MAX_PROVENANCE_COMMITS;
+        let (fixture, applied) = applied_with_run_refs(limit + 1)?;
+        let repository = fixture.fixture().repository();
+        let check = |error: &super::AdminError, operation: &str| -> Result {
+            if error.code() != "repo.resources"
+                || error.exit_code() != 5
+                || !error.message().contains(super::RUN_PREFIX)
+                || !error.message().contains(&format!("more than {limit} "))
+            {
+                return Err(format!(
+                    "{operation} returned {} (exit {}): {}",
+                    error.code(),
+                    error.exit_code(),
+                    error.message()
+                )
+                .into());
+            }
+            Ok(())
+        };
+
+        let Err(error) = super::backups(repository.path(), false, 3, false) else {
+            return Err("backups listed more refs than the limit".into());
+        };
+        check(&error, "backups")?;
+        let Err(error) = super::backups(repository.path(), true, 0, true) else {
+            return Err("prune accepted more refs than the limit".into());
+        };
+        check(&error, "backups --prune --apply")?;
+        let Err(error) = super::undo(repository.path(), false) else {
+            return Err("undo preview accepted more refs than the limit".into());
+        };
+        check(&error, "undo")?;
+        let Err(error) = super::undo(repository.path(), true) else {
+            return Err("undo accepted more refs than the limit".into());
+        };
+        check(&error, "undo --apply")?;
+        if repository.head_oid()? != applied.head {
+            return Err("refused undo moved the branch".into());
+        }
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        if writer.refs(super::RUN_PREFIX)?.len() != limit + 1
+            || writer.refs(super::BACKUP_PREFIX)?.len() != 1
+        {
+            return Err("refused prune removed administrative refs".into());
+        }
+        Ok(())
+    }
 }

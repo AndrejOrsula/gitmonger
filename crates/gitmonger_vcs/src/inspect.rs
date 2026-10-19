@@ -16,7 +16,7 @@ const RANGE_MESSAGE_LIMIT: usize = 1024 * 1024;
 const RANGE_MESSAGE_TOTAL_LIMIT: usize = 64 * 1024 * 1024;
 const RANGE_IDENTITY_LIMIT: usize = 1024 * 1024;
 const DESCENDANT_LIMIT: usize = 4096;
-const TREE_DIFF_BOUNDS: TreeDiffBounds = TreeDiffBounds {
+pub(crate) const TREE_DIFF_BOUNDS: TreeDiffBounds = TreeDiffBounds {
     object_bytes: OBJECT_BYTES_LIMIT,
     total_bytes: 256 * 1024 * 1024,
     visits: 1_000_000,
@@ -1124,19 +1124,20 @@ fn tree_entry(id: gix::ObjectId, mode: gix::objs::tree::EntryMode) -> TreeEntry 
     }
 }
 
-/// Bounds for the snapshot's base-to-target tree comparison.
+/// Bounds for the snapshot's base-to-target tree comparison. Replay's leaf
+/// collection below a replaced directory reuses the same budget.
 #[derive(Clone, Copy, Debug)]
-struct TreeDiffBounds {
+pub(crate) struct TreeDiffBounds {
     /// Bytes of one tree, and the size above which a blob is not loaded for
     /// rename similarity.
-    object_bytes: u64,
+    pub(crate) object_bytes: u64,
     /// Bytes of all trees and similarity blobs read.
-    total_bytes: u64,
+    pub(crate) total_bytes: u64,
     /// Tree entries decoded, which also bounds the changes gix buffers for
     /// rename tracking.
-    visits: usize,
+    pub(crate) visits: usize,
     /// Bytes of retained change and rename path text.
-    path_bytes: usize,
+    pub(crate) path_bytes: usize,
 }
 
 /// Object source for the tree comparison: every object gix reads is checked
