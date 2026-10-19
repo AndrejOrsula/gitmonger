@@ -9,7 +9,8 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -50,6 +51,17 @@ const BUILD_ENV_PREFIX: &str = "CARGO_BUILD_";
 
 /// Domain separator of the build-environment digest encoding.
 const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v1\0";
+
+/// Separator between the variables and the Cargo configuration files in the
+/// build-environment digest encoding.
+const CARGO_CONFIG_DOMAIN: &[u8] = b"gitmonger-gate-cargo-config-v1\0";
+
+/// Largest Cargo configuration file read for [`host_fingerprint`].
+const MAX_CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// Most `.cargo` directories searched for configuration files: the working
+/// copy, its ancestors and `CARGO_HOME`.
+const MAX_CARGO_CONFIG_DIRECTORIES: usize = 256;
 
 /// Maximum serialized size of one gate-note payload.
 pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
@@ -99,9 +111,10 @@ pub struct SourceEvidence {
 /// Toolchain and build environment under which a gate result was recorded.
 ///
 /// A note is honoured only when its fingerprint equals the current session's,
-/// so a verdict produced under one compiler release, host triple or set of
-/// build-flag variables is not reused where they differ. Cargo configuration
-/// files, `LD_PRELOAD`, locale and other tools are not covered.
+/// so a verdict produced under one compiler release, host triple, set of
+/// build-flag variables or Cargo configuration is not reused where they
+/// differ. Files a Cargo configuration includes, `LD_PRELOAD`, locale and
+/// other tools are not covered.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFingerprint {
@@ -111,7 +124,9 @@ pub struct HostFingerprint {
     pub rustc_host: String,
     /// Lowercase hexadecimal SHA-256 of the names and values of `RUSTFLAGS`,
     /// `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`
-    /// and every `CARGO_BUILD_*` variable, sorted by name and value.
+    /// and every `CARGO_BUILD_*` variable, sorted by name and value, followed
+    /// by the path and content digest of each Cargo configuration file in
+    /// Cargo's search order.
     pub build_env_sha256: String,
 }
 
@@ -170,6 +185,15 @@ pub enum FingerprintError {
         /// Resource or hashing failure.
         reason: String,
     },
+    /// A Cargo configuration file exists but could not be read within its
+    /// bound.
+    #[error("could not read Cargo configuration `{path}`: {reason}")]
+    CargoConfig {
+        /// Configuration file path.
+        path: String,
+        /// Read failure or exceeded bound.
+        reason: String,
+    },
 }
 
 /// Fingerprint the toolchain and build environment that a gate started in
@@ -186,12 +210,29 @@ pub enum FingerprintError {
 ///
 /// Returns an error when the compiler cannot run, is interrupted, does not exit
 /// successfully within the deadline, prints more than 4 KiB, or does not print
-/// exactly one valid `release:` and `host:` line, or when the environment
-/// cannot be digested. Callers must then treat every note as a cache miss. A
+/// exactly one valid `release:` and `host:` line, when the environment cannot
+/// be digested, or when a Cargo configuration file exists but cannot be read
+/// or exceeds 1 MiB. Callers must then treat every note as a cache miss. A
 /// compiler that is not installed is not an error: both fields read `absent`,
 /// so notes recorded without a compiler match only while it stays absent.
 pub fn host_fingerprint(work_dir: &Path) -> Result<HostFingerprint, FingerprintError> {
-    let build_env_sha256 = build_env_digest(std::env::vars_os())?;
+    let environment = |error: std::io::Error| FingerprintError::Environment {
+        reason: error.to_string(),
+    };
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
+        .map(std::path::absolute)
+        .transpose()
+        .map_err(environment)?;
+    // Cargo searches from its physical working directory, so resolve
+    // symbolic links in `work_dir` the way `getcwd` does.
+    let configs = cargo_config_digests(
+        &work_dir.canonicalize().map_err(environment)?,
+        cargo_home.as_deref(),
+    )?;
+    let build_env_sha256 = build_env_digest(std::env::vars_os(), &configs)?;
     let program = rustc_program(
         std::env::var_os("RUSTC"),
         std::env::var_os("CARGO_BUILD_RUSTC"),
@@ -296,13 +337,96 @@ fn valid_fingerprint_field(value: &[u8]) -> bool {
         && value.iter().all(u8::is_ascii_graphic)
 }
 
-/// Digest the build-flag variables among `variables`, independent of order.
+/// List the Cargo configuration files a build started in `work_dir` reads,
+/// each with the SHA-256 of its contents, in Cargo's search order:
+/// `.cargo/config.toml` and `.cargo/config` in `work_dir` and each ancestor,
+/// then the same pair in `cargo_home`.
+fn cargo_config_digests(
+    work_dir: &Path,
+    cargo_home: Option<&Path>,
+) -> Result<Vec<(PathBuf, String)>, FingerprintError> {
+    let resources = || FingerprintError::Environment {
+        reason: "could not reserve the Cargo configuration list".to_owned(),
+    };
+    let directories = work_dir
+        .ancestors()
+        .map(|ancestor| ancestor.join(".cargo"))
+        .chain(cargo_home.map(Path::to_path_buf));
+    let mut digests = Vec::new();
+    for (index, directory) in directories.enumerate() {
+        if index >= MAX_CARGO_CONFIG_DIRECTORIES {
+            return Err(FingerprintError::Environment {
+                reason: format!(
+                    "more than {MAX_CARGO_CONFIG_DIRECTORIES} Cargo configuration directories"
+                ),
+            });
+        }
+        for name in ["config.toml", "config"] {
+            let path = directory.join(name);
+            if let Some(digest) = cargo_config_digest(&path)? {
+                digests.try_reserve(1).map_err(|_| resources())?;
+                digests.push((path, digest));
+            }
+        }
+    }
+    Ok(digests)
+}
+
+/// Digest one Cargo configuration file, or return `None` when no regular file
+/// exists at `path`.
+fn cargo_config_digest(path: &Path) -> Result<Option<String>, FingerprintError> {
+    let failure = |reason: String| FingerprintError::CargoConfig {
+        path: path.display().to_string(),
+        reason,
+    };
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(failure(error.to_string())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| failure(error.to_string()))?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let oversized = || failure(format!("larger than {MAX_CARGO_CONFIG_BYTES} bytes"));
+    if metadata.len() > MAX_CARGO_CONFIG_BYTES {
+        return Err(oversized());
+    }
+    let mut contents = Vec::new();
+    contents
+        .try_reserve_exact(usize::try_from(metadata.len()).map_err(|_| oversized())?)
+        .map_err(|error| failure(error.to_string()))?;
+    file.take(MAX_CARGO_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut contents)
+        .map_err(|error| failure(error.to_string()))?;
+    if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CARGO_CONFIG_BYTES) {
+        return Err(oversized());
+    }
+    gitmonger_vcs::hash::sha256([contents.as_slice()])
+        .map(Some)
+        .map_err(|error| failure(error.to_string()))
+}
+
+/// Digest the build-flag variables among `variables`, independent of order,
+/// and the Cargo configuration files in `configs`, in their search order.
 ///
 /// Each selected variable contributes its name and value, each prefixed with
 /// its length, after sorting by name and then value. Names are compared in
-/// upper case on Windows, where environment names are case-insensitive.
+/// upper case on Windows, where environment names are case-insensitive. Each
+/// configuration file then contributes its path and content digest, each
+/// prefixed with its length.
 fn build_env_digest(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
+    configs: &[(PathBuf, String)],
 ) -> Result<String, FingerprintError> {
     let resources = || FingerprintError::Environment {
         reason: "could not reserve the build environment".to_owned(),
@@ -323,12 +447,18 @@ fn build_env_digest(
 
     let mut encoded = Vec::new();
     append_bytes(&mut encoded, BUILD_ENV_DOMAIN).map_err(|()| resources())?;
-    for (name, value) in &selected {
-        for part in [name.as_encoded_bytes(), value.as_encoded_bytes()] {
-            let length = u64::try_from(part.len()).map_err(|_| resources())?;
-            append_bytes(&mut encoded, &length.to_le_bytes()).map_err(|()| resources())?;
-            append_bytes(&mut encoded, part).map_err(|()| resources())?;
-        }
+    let pairs = selected
+        .iter()
+        .map(|(name, value)| [name.as_encoded_bytes(), value.as_encoded_bytes()]);
+    for part in pairs.flatten() {
+        append_length_prefixed(&mut encoded, part).map_err(|()| resources())?;
+    }
+    append_bytes(&mut encoded, CARGO_CONFIG_DOMAIN).map_err(|()| resources())?;
+    let files = configs
+        .iter()
+        .map(|(path, digest)| [path.as_os_str().as_encoded_bytes(), digest.as_bytes()]);
+    for part in files.flatten() {
+        append_length_prefixed(&mut encoded, part).map_err(|()| resources())?;
     }
     gitmonger_vcs::hash::sha256([encoded.as_slice()]).map_err(|error| {
         FingerprintError::Environment {
@@ -343,6 +473,12 @@ fn is_build_env_variable(name: &OsStr) -> bool {
         || BUILD_ENV_VARIABLES
             .iter()
             .any(|variable| name == variable.as_bytes())
+}
+
+fn append_length_prefixed(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
+    let length = u64::try_from(bytes.len()).map_err(|_| ())?;
+    append_bytes(output, &length.to_le_bytes())?;
+    append_bytes(output, bytes)
 }
 
 fn append_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
@@ -638,9 +774,9 @@ mod tests {
     use std::ffi::OsString;
 
     use super::{
-        CACHE_VERSION, HostFingerprint, MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES,
-        SourceEvidence, build_env_digest, decode, encode, new, parse_rustc_version, rustc_program,
-        valid_hash,
+        CACHE_VERSION, FingerprintError, HostFingerprint, MAX_CARGO_CONFIG_BYTES,
+        MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES, SourceEvidence, build_env_digest,
+        cargo_config_digests, decode, encode, new, parse_rustc_version, rustc_program, valid_hash,
     };
     use crate::gate::process::{MAX_CAPTURE_BYTES, ProcessResult, ProcessStatus};
 
@@ -1000,6 +1136,106 @@ mod tests {
             .collect()
     }
 
+    fn env_digest(variables: Vec<(OsString, OsString)>) -> Result<String, FingerprintError> {
+        build_env_digest(variables, &[])
+    }
+
+    /// The configuration files `work_dir` and `cargo_home` yield below
+    /// `root`, ignoring any the host keeps above the temporary directory.
+    fn configs_below(
+        root: &std::path::Path,
+        work_dir: &std::path::Path,
+        cargo_home: Option<&std::path::Path>,
+    ) -> Vec<(std::path::PathBuf, String)> {
+        let mut configs = cargo_config_digests(work_dir, cargo_home).expect("configs");
+        configs.retain(|(path, _)| path.starts_with(root));
+        configs
+    }
+
+    #[test]
+    fn cargo_config_files_from_the_work_dir_up_and_cargo_home_change_the_digest() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let work_dir = root.path().join("project").join("crate");
+        let cargo_home = root.path().join("cargo-home");
+        std::fs::create_dir_all(&work_dir).expect("work directory");
+        assert!(configs_below(root.path(), &work_dir, Some(&cargo_home)).is_empty());
+
+        let mut seen = BTreeSet::from([env_digest(Vec::new()).expect("digest")]);
+        for (directory, name, contents) in [
+            (
+                root.path().join("project/.cargo"),
+                "config.toml",
+                "[build]\nrustc = \"a\"\n",
+            ),
+            (
+                root.path().join("project/.cargo"),
+                "config.toml",
+                "[build]\nrustc = \"b\"\n",
+            ),
+            (work_dir.join(".cargo"), "config", "[build]\njobs = 1\n"),
+            (
+                cargo_home.clone(),
+                "config.toml",
+                "[build]\nrustflags = [\"-g\"]\n",
+            ),
+        ] {
+            std::fs::create_dir_all(&directory).expect("config directory");
+            std::fs::write(directory.join(name), contents).expect("config file");
+            let configs = configs_below(root.path(), &work_dir, Some(&cargo_home));
+            let digest = build_env_digest(Vec::new(), &configs).expect("digest");
+            assert!(valid_hash(&digest));
+            assert!(
+                seen.insert(digest),
+                "{} did not change the digest",
+                directory.display()
+            );
+        }
+        let paths = configs_below(root.path(), &work_dir, Some(&cargo_home))
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            paths,
+            [
+                work_dir.join(".cargo/config"),
+                root.path().join("project/.cargo/config.toml"),
+                cargo_home.join("config.toml"),
+            ]
+        );
+        assert_eq!(
+            configs_below(root.path(), &work_dir, None).len(),
+            2,
+            "without a Cargo home only the ancestors count"
+        );
+    }
+
+    #[test]
+    fn unreadable_or_oversized_cargo_config_disables_the_fingerprint() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let config_dir = root.path().join(".cargo");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        let config = config_dir.join("config.toml");
+        let limit = usize::try_from(MAX_CARGO_CONFIG_BYTES).expect("limit fits");
+        std::fs::write(&config, vec![b'#'; limit]).expect("config at the limit");
+        assert_eq!(configs_below(root.path(), root.path(), None).len(), 1);
+        std::fs::write(&config, vec![b'#'; limit + 1]).expect("oversized config");
+        let error = cargo_config_digests(root.path(), None).expect_err("oversized config");
+        assert!(
+            matches!(&error, FingerprintError::CargoConfig { path, reason }
+                if path.ends_with("config.toml") && reason.contains("larger than")),
+            "{error:?}"
+        );
+
+        std::fs::remove_file(&config).expect("remove config");
+        std::fs::create_dir(&config).expect("directory in place of a config");
+        assert!(configs_below(root.path(), root.path(), None).is_empty());
+        std::fs::write(config_dir.join("config"), "").expect("legacy config");
+        std::fs::remove_dir(&config).expect("remove directory");
+        std::fs::write(root.path().join("file"), "").expect("plain file");
+        let below_file = root.path().join("file").join("nested");
+        assert_eq!(configs_below(root.path(), &below_file, None).len(), 1);
+    }
+
     #[test]
     fn build_env_digest_is_order_independent_and_covers_only_build_variables() {
         let forward = variables(&[
@@ -1009,14 +1245,14 @@ mod tests {
             ("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu"),
             ("HOME", "/fixture/home"),
         ]);
-        let digest = build_env_digest(forward.clone()).expect("digest");
+        let digest = env_digest(forward.clone()).expect("digest");
         assert!(valid_hash(&digest));
         let mut reversed = forward.clone();
         reversed.reverse();
-        assert_eq!(build_env_digest(reversed).expect("digest"), digest);
+        assert_eq!(env_digest(reversed).expect("digest"), digest);
         let mut rotated = forward.clone();
         rotated.rotate_left(2);
-        assert_eq!(build_env_digest(rotated).expect("digest"), digest);
+        assert_eq!(env_digest(rotated).expect("digest"), digest);
 
         let mut unrelated = forward.clone();
         unrelated.retain(|(name, _)| name != "HOME");
@@ -1025,7 +1261,7 @@ mod tests {
             ("CARGO_TARGET_DIR", "/tmp/target"),
             ("LC_ALL", "C"),
         ]));
-        assert_eq!(build_env_digest(unrelated).expect("digest"), digest);
+        assert_eq!(env_digest(unrelated).expect("digest"), digest);
 
         for name in [
             "RUSTFLAGS",
@@ -1038,16 +1274,16 @@ mod tests {
             let mut changed = forward.clone();
             changed.retain(|(existing, _)| existing != name);
             changed.push((OsString::from(name), OsString::from("changed")));
-            assert_ne!(build_env_digest(changed).expect("digest"), digest, "{name}");
+            assert_ne!(env_digest(changed).expect("digest"), digest, "{name}");
         }
 
         assert_ne!(
-            build_env_digest(variables(&[("CARGO_BUILD_A", "BC")])).expect("digest"),
-            build_env_digest(variables(&[("CARGO_BUILD_AB", "C")])).expect("digest"),
+            env_digest(variables(&[("CARGO_BUILD_A", "BC")])).expect("digest"),
+            env_digest(variables(&[("CARGO_BUILD_AB", "C")])).expect("digest"),
         );
         assert_ne!(
-            build_env_digest(Vec::new()).expect("digest"),
-            build_env_digest(variables(&[("RUSTFLAGS", "")])).expect("digest"),
+            env_digest(Vec::new()).expect("digest"),
+            env_digest(variables(&[("RUSTFLAGS", "")])).expect("digest"),
         );
     }
 
