@@ -1,0 +1,507 @@
+//! Tree lookup and bounded reads, path normalization and hunk-edit
+//! validation.
+
+use super::{
+    BTreeSet, BackendError, Bound, HunkEdit, Path, TREE_DIFF_BOUNDS, TreeDiffBounds, TreeEntry,
+    Writer, resource_error,
+};
+
+#[derive(Clone, Copy)]
+pub(super) struct EntryInfo {
+    pub(super) oid: gix::ObjectId,
+    pub(super) mode: gix::objs::tree::EntryMode,
+}
+
+pub(super) type TreeChange = (String, Option<EntryInfo>, Option<EntryInfo>);
+
+impl Writer {
+    pub(super) fn tree_id(&self, tree: &str) -> Result<gix::ObjectId, BackendError> {
+        let oid = Self::object_id(tree)?;
+        let object = self
+            .repo
+            .find_object(oid)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: tree.to_owned(),
+                message: format!("tree `{tree}` could not be read: {source}"),
+            })?;
+        if object.kind != gix::objs::Kind::Tree {
+            return Err(BackendError::InvalidObject {
+                oid: tree.to_owned(),
+                message: format!("object `{tree}` is {}, expected tree", object.kind),
+            });
+        }
+        Ok(oid)
+    }
+}
+
+impl Writer {
+    /// Read immediate tree entries only when the tree object is within
+    /// `limit` bytes. The object header is inspected before decoding, so an
+    /// oversized or malformed tree cannot force a large decode first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed backend error when the object id is invalid, the object
+    /// is not a tree, its size exceeds `limit`, or the tree cannot be read.
+    pub fn read_tree_bounded(
+        &self,
+        tree: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, TreeEntry)>, BackendError> {
+        let tree_id = Self::object_id(tree)?;
+        let header =
+            self.repo
+                .find_header(tree_id)
+                .map_err(|source| BackendError::InvalidObject {
+                    oid: tree.to_owned(),
+                    message: format!("could not read tree header `{tree}`: {source}"),
+                })?;
+        if header.kind() != gix::objs::Kind::Tree {
+            return Err(BackendError::InvalidObject {
+                oid: tree.to_owned(),
+                message: format!("object `{tree}` is {}, expected tree", header.kind()),
+            });
+        }
+        let size = usize::try_from(header.size()).map_err(|_| {
+            BackendError::new(
+                "repo.resources",
+                format!("tree `{tree}` exceeds addressable memory"),
+            )
+        })?;
+        if size > limit {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!("tree `{tree}` has {size} bytes; limit is {limit} bytes"),
+            ));
+        }
+        let tree_name = tree.to_owned();
+        let tree = self
+            .repo
+            .find_tree(tree_id)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: tree_name.clone(),
+                message: format!("could not read tree `{tree_name}`: {source}"),
+            })?;
+        let decoded = tree
+            .decode()
+            .map_err(|source| BackendError::InvalidObject {
+                oid: tree_name.clone(),
+                message: format!("could not decode tree `{tree_name}`: {source}"),
+            })?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve(decoded.entries.len())
+            .map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("could not reserve tree `{tree_name}` entries: {error}"),
+                )
+            })?;
+        for entry in decoded.entries {
+            let name =
+                std::str::from_utf8(entry.filename).map_err(|source| BackendError::Repository {
+                    code: "repo.non_utf8_path".to_owned(),
+                    message: format!("tree `{tree_name}` contains a non-UTF-8 path: {source}"),
+                })?;
+            let mut owned_name = String::new();
+            owned_name.try_reserve(name.len()).map_err(|error| {
+                BackendError::new(
+                    "repo.resources",
+                    format!("could not reserve tree `{tree_name}` path: {error}"),
+                )
+            })?;
+            owned_name.push_str(name);
+            let oid = entry.oid.to_string();
+            entries.push((
+                owned_name,
+                TreeEntry {
+                    oid,
+                    mode: u32::from(entry.mode.value()),
+                },
+            ));
+        }
+        Ok(entries)
+    }
+}
+
+impl Writer {
+    fn lookup_entry(tree: &gix::Tree<'_>, path: &str) -> Result<Option<EntryInfo>, BackendError> {
+        let entry = tree
+            .lookup_entry_by_path(Path::new(path))
+            .map_err(|source| BackendError::Repository {
+                code: "repo.tree".to_owned(),
+                message: format!("could not look up `{path}`: {source}"),
+            })?;
+        Ok(entry.map(|entry| EntryInfo {
+            oid: entry.object_id(),
+            mode: entry.mode(),
+        }))
+    }
+
+    fn collect_leaves(
+        &self,
+        tree_id: gix::ObjectId,
+        prefix: &str,
+        output: &mut Vec<String>,
+    ) -> Result<(), BackendError> {
+        self.collect_leaves_bounded(tree_id, prefix, output, TREE_DIFF_BOUNDS)
+    }
+
+    /// Append the leaf paths below `tree_id` to `output`, depth first.
+    ///
+    /// `bounds` limits one tree object, all tree objects read, the entries
+    /// visited and the path text built. Every leaf and pending subtree is a
+    /// visited entry whose path counts as path text, so the output and the
+    /// traversal stack are bounded too; both grow by fallible reservation.
+    pub(super) fn collect_leaves_bounded(
+        &self,
+        tree_id: gix::ObjectId,
+        prefix: &str,
+        output: &mut Vec<String>,
+        bounds: TreeDiffBounds,
+    ) -> Result<(), BackendError> {
+        let exceeded = |what: String| resource_error(format!("leaves below `{prefix}` {what}"));
+        let reserve_error =
+            |error: std::collections::TryReserveError| exceeded(format!("cannot be held: {error}"));
+        let mut tree_bytes = 0_u64;
+        let mut visits = 0_usize;
+        let mut path_bytes = prefix.len();
+        if path_bytes > bounds.path_bytes {
+            return Err(exceeded(format!(
+                "exceed {} bytes of path text",
+                bounds.path_bytes
+            )));
+        }
+        let mut root = String::new();
+        root.try_reserve_exact(prefix.len())
+            .map_err(reserve_error)?;
+        root.push_str(prefix);
+        let mut pending = Vec::new();
+        pending.try_reserve(1).map_err(reserve_error)?;
+        pending.push((tree_id, root));
+        while let Some((current_id, current_prefix)) = pending.pop() {
+            let header =
+                self.repo
+                    .find_header(current_id)
+                    .map_err(|source| BackendError::Repository {
+                        code: "repo.tree".to_owned(),
+                        message: format!("could not read tree header `{current_id}`: {source}"),
+                    })?;
+            if header.kind() != gix::objs::Kind::Tree {
+                return Err(BackendError::Repository {
+                    code: "repo.tree".to_owned(),
+                    message: format!("object `{current_id}` is {}, expected tree", header.kind()),
+                });
+            }
+            if header.size() > bounds.object_bytes {
+                return Err(exceeded(format!(
+                    "include tree `{current_id}` with {} bytes; limit is {} bytes",
+                    header.size(),
+                    bounds.object_bytes
+                )));
+            }
+            tree_bytes = tree_bytes
+                .checked_add(header.size())
+                .filter(|bytes| *bytes <= bounds.total_bytes)
+                .ok_or_else(|| {
+                    exceeded(format!(
+                        "exceed {} bytes of tree objects",
+                        bounds.total_bytes
+                    ))
+                })?;
+            let tree =
+                self.repo
+                    .find_tree(current_id)
+                    .map_err(|source| BackendError::Repository {
+                        code: "repo.tree".to_owned(),
+                        message: format!("could not read tree `{current_id}`: {source}"),
+                    })?;
+            let decoded = tree.decode().map_err(|source| BackendError::Repository {
+                code: "repo.tree".to_owned(),
+                message: format!("could not decode tree `{current_id}`: {source}"),
+            })?;
+            for entry in decoded.entries.into_iter().rev() {
+                visits = visits
+                    .checked_add(1)
+                    .filter(|visits| *visits <= bounds.visits)
+                    .ok_or_else(|| exceeded(format!("exceed {} tree entries", bounds.visits)))?;
+                let name = std::str::from_utf8(entry.filename).map_err(|source| {
+                    BackendError::Repository {
+                        code: "repo.non_utf8_path".to_owned(),
+                        message: format!("tree `{current_id}` contains a non-UTF-8 path: {source}"),
+                    }
+                })?;
+                let path_text =
+                    || exceeded(format!("exceed {} bytes of path text", bounds.path_bytes));
+                let length = current_prefix
+                    .len()
+                    .checked_add(usize::from(!current_prefix.is_empty()))
+                    .and_then(|length| length.checked_add(name.len()))
+                    .ok_or_else(path_text)?;
+                path_bytes = path_bytes
+                    .checked_add(length)
+                    .filter(|bytes| *bytes <= bounds.path_bytes)
+                    .ok_or_else(path_text)?;
+                let mut path = String::new();
+                path.try_reserve_exact(length).map_err(reserve_error)?;
+                if !current_prefix.is_empty() {
+                    path.push_str(&current_prefix);
+                    path.push('/');
+                }
+                path.push_str(name);
+                if entry.mode.is_tree() {
+                    pending.try_reserve(1).map_err(reserve_error)?;
+                    pending.push((entry.oid.into(), path));
+                } else {
+                    output.try_reserve(1).map_err(reserve_error)?;
+                    output.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn normalized_paths(paths: &[String]) -> Result<BTreeSet<String>, BackendError> {
+        let mut normalized = BTreeSet::new();
+        for path in paths {
+            Self::validate_path(path)?;
+            normalized.insert(path.clone());
+        }
+        Ok(normalized)
+    }
+
+    pub(super) fn normalized_paths_strict(
+        paths: &[String],
+    ) -> Result<BTreeSet<String>, BackendError> {
+        let mut normalized = BTreeSet::new();
+        for path in paths {
+            Self::validate_path(path)?;
+            if !normalized.insert(path.clone()) {
+                return Err(Self::path_conflict(
+                    path,
+                    format!("duplicate repository path `{path}`"),
+                ));
+            }
+        }
+        Ok(normalized)
+    }
+
+    fn validate_path(path: &str) -> Result<(), BackendError> {
+        if path.is_empty() || path.starts_with('/') || path.ends_with('/') || path.contains("//") {
+            return Err(Self::path_conflict(
+                path,
+                format!("invalid repository path `{path}`"),
+            ));
+        }
+        if path
+            .split('/')
+            .any(|component| component.is_empty() || component == "." || component == "..")
+        {
+            return Err(Self::path_conflict(
+                path,
+                format!("invalid repository path `{path}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn path_conflict(path: &str, message: impl Into<String>) -> BackendError {
+        BackendError::PathConflict {
+            path: path.to_owned(),
+            message: message.into(),
+        }
+    }
+
+    fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(|(index, _)| &path[..index])
+    }
+
+    /// Whether one path equals or contains the other; the scan-free
+    /// [`Self::overlaps_any`] is checked against this definition.
+    #[cfg(test)]
+    pub(super) fn paths_overlap(left: &str, right: &str) -> bool {
+        left == right
+            || left
+                .strip_prefix(right)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+            || right
+                .strip_prefix(left)
+                .is_some_and(|suffix| suffix.starts_with('/'))
+    }
+
+    /// Whether `path` equals, lies inside or contains any member of `paths`,
+    /// without a scan: each ancestor of `path` is looked up directly, and
+    /// every descendant sorts in the contiguous range that starts at `path/`.
+    pub(super) fn overlaps_any(paths: &BTreeSet<String>, path: &str) -> bool {
+        if paths.contains(path) {
+            return true;
+        }
+        if path
+            .match_indices('/')
+            .filter_map(|(index, _)| path.get(..index))
+            .any(|ancestor| paths.contains(ancestor))
+        {
+            return true;
+        }
+        let children = format!("{path}/");
+        paths
+            .range::<str, _>((Bound::Included(children.as_str()), Bound::Unbounded))
+            .next()
+            .is_some_and(|next| next.starts_with(&children))
+    }
+
+    pub(super) fn hunk_kind(
+        path: &str,
+        mode: u32,
+    ) -> Result<gix::objs::tree::EntryKind, BackendError> {
+        match mode {
+            0o100_644 => Ok(gix::objs::tree::EntryKind::Blob),
+            0o100_755 => Ok(gix::objs::tree::EntryKind::BlobExecutable),
+            _ => Err(Self::path_conflict(
+                path,
+                format!("hunk path `{path}` has unsupported regular-file mode {mode:o}"),
+            )),
+        }
+    }
+
+    pub(super) fn validate_hunk_edits(
+        base: &gix::Tree<'_>,
+        target: &gix::Tree<'_>,
+        full_paths: &BTreeSet<String>,
+        hunks: &[HunkEdit],
+    ) -> Result<Vec<usize>, BackendError> {
+        let mut hunk_paths = BTreeSet::<String>::new();
+        for hunk in hunks {
+            Self::validate_path(&hunk.path)?;
+            if Self::overlaps_any(&hunk_paths, &hunk.path) {
+                return Err(Self::path_conflict(
+                    &hunk.path,
+                    format!("hunk path `{}` overlaps another hunk edit", hunk.path),
+                ));
+            }
+            hunk_paths.insert(hunk.path.clone());
+            let _ = Self::hunk_kind(&hunk.path, hunk.mode)?;
+            if Self::overlaps_any(full_paths, &hunk.path) {
+                return Err(Self::path_conflict(
+                    &hunk.path,
+                    format!("hunk path `{}` overlaps a whole-path edit", hunk.path),
+                ));
+            }
+            let base_entry = Self::lookup_entry(base, &hunk.path)?;
+            let target_entry = Self::lookup_entry(target, &hunk.path)?;
+            if base_entry.is_none() && target_entry.is_none() {
+                return Err(Self::path_conflict(
+                    &hunk.path,
+                    format!("hunk path `{}` is absent from both trees", hunk.path),
+                ));
+            }
+            if base_entry.is_some_and(|entry| entry.mode.is_tree())
+                || target_entry.is_some_and(|entry| entry.mode.is_tree())
+            {
+                return Err(Self::path_conflict(
+                    &hunk.path,
+                    format!("hunk path `{}` would replace a directory", hunk.path),
+                ));
+            }
+            for ancestor in Self::ancestors(&hunk.path) {
+                if Self::lookup_entry(base, ancestor)?.is_some_and(|entry| !entry.mode.is_tree())
+                    || Self::lookup_entry(target, ancestor)?
+                        .is_some_and(|entry| !entry.mode.is_tree())
+                {
+                    return Err(Self::path_conflict(
+                        &hunk.path,
+                        format!("hunk path `{}` crosses a blob ancestor", hunk.path),
+                    ));
+                }
+            }
+            if hunk.bytes.is_some()
+                && (base_entry.is_some_and(|entry| !entry.mode.is_blob())
+                    || target_entry.is_some_and(|entry| !entry.mode.is_blob()))
+            {
+                return Err(Self::path_conflict(
+                    &hunk.path,
+                    format!("hunk path `{}` is not a regular file", hunk.path),
+                ));
+            }
+        }
+        let mut order = (0..hunks.len()).collect::<Vec<_>>();
+        order.sort_unstable_by(|left, right| hunks[*left].path.cmp(&hunks[*right].path));
+        Ok(order)
+    }
+
+    pub(super) fn validate_tree_changes(
+        &self,
+        base: &gix::Tree<'_>,
+        target: &gix::Tree<'_>,
+        paths: &BTreeSet<String>,
+    ) -> Result<Vec<TreeChange>, BackendError> {
+        let mut changes = Vec::new();
+        for path in paths {
+            let base_entry = Self::lookup_entry(base, path)?;
+            let target_entry = Self::lookup_entry(target, path)?;
+            for ancestor in Self::ancestors(path) {
+                if let Some(entry) = Self::lookup_entry(target, ancestor)?
+                    && !entry.mode.is_tree()
+                    && !(target_entry.is_none() && paths.contains(ancestor))
+                {
+                    return Err(Self::path_conflict(
+                        path,
+                        format!("target file `{ancestor}` would be clobbered by child `{path}`"),
+                    ));
+                }
+                if let Some(entry) = Self::lookup_entry(base, ancestor)?
+                    && !entry.mode.is_tree()
+                    && !paths.contains(ancestor)
+                {
+                    return Err(Self::path_conflict(
+                        path,
+                        format!("base file `{ancestor}` would be clobbered by child `{path}`"),
+                    ));
+                }
+            }
+            let target_leaf = target_entry.filter(|entry| !entry.mode.is_tree());
+            if target_entry.is_some_and(|entry| entry.mode.is_tree())
+                && base_entry.is_some_and(|entry| entry.mode.is_tree())
+            {
+                return Err(Self::path_conflict(
+                    path,
+                    format!("`{path}` names a directory in both trees"),
+                ));
+            }
+            if let Some(base_entry) = base_entry
+                .filter(|entry| entry.mode.is_tree())
+                .filter(|_| target_leaf.is_some() || target_entry.is_none())
+            {
+                let mut leaves = Vec::new();
+                self.collect_leaves(base_entry.oid, path, &mut leaves)?;
+                if let Some(unassigned) = leaves.iter().find(|leaf| !paths.contains(*leaf)) {
+                    return Err(Self::path_conflict(
+                        path,
+                        format!("replacing `{path}` would lose unassigned leaf `{unassigned}`"),
+                    ));
+                }
+            }
+            if let Some(target_entry) = target_entry
+                .filter(|entry| entry.mode.is_tree())
+                .filter(|_| base_entry.is_some_and(|entry| !entry.mode.is_tree()))
+            {
+                let mut leaves = Vec::new();
+                self.collect_leaves(target_entry.oid, path, &mut leaves)?;
+                if let Some(unassigned) = leaves.iter().find(|leaf| !paths.contains(*leaf)) {
+                    return Err(Self::path_conflict(
+                        path,
+                        format!(
+                            "replacing `{path}` would omit unassigned target leaf `{unassigned}`"
+                        ),
+                    ));
+                }
+            }
+            changes.push((path.clone(), base_entry, target_leaf));
+        }
+        Ok(changes)
+    }
+}
+
+pub(super) fn path_depth(path: &str) -> usize {
+    path.bytes().filter(|byte| *byte == b'/').count()
+}
