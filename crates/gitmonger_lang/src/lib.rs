@@ -12,7 +12,14 @@ mod typescript;
 
 /// Maximum source blob size accepted by the extractor.
 pub(crate) const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum number of syntax-tree nodes visited for one source blob.
+/// Maximum number of nodes in one source blob's syntax tree.
+///
+/// Every traversal checks it on its own. The syntax-error pass in
+/// `extract_with_tree_sitter` rejects a larger tree before any extractor runs;
+/// each extractor then makes a fixed number of passes over the same tree (one,
+/// or two for Python, whose first pass collects import aliases), so the total
+/// work per blob stays a small constant multiple of this bound rather than one
+/// shared budget that would shrink the accepted tree size.
 pub(crate) const MAX_NODES: usize = 1_000_000;
 /// Maximum number of references or symbols emitted for one source blob.
 pub(crate) const MAX_OUTPUT_ITEMS: usize = 100_000;
