@@ -17,8 +17,8 @@ use crate::check::{Finding, Severity, Summary};
 use crate::limits::MAX_COMMIT_OBJECT_BYTES;
 use crate::limits::{
     MAX_DESCENDANT_COMMITS, MAX_OUTPUT_COMMITS, MAX_PROVENANCE_PLAN_BYTES,
-    MAX_REPEATED_TEXT_BLOB_BYTES, MAX_SPLIT_COMMITS, MAX_TREE_ENTRY_VISITS,
-    MAX_TREE_EVIDENCE_BYTES, MAX_TREE_OBJECT_BYTES,
+    MAX_REPEATED_TEXT_BLOB_BYTES, MAX_REPEATED_TEXT_PROOF_BYTES, MAX_SPLIT_COMMITS,
+    MAX_TREE_ENTRY_VISITS, MAX_TREE_EVIDENCE_BYTES, MAX_TREE_OBJECT_BYTES,
 };
 use crate::model::{self, Plan, PlanFormat};
 use crate::signature::{SignatureDisposition, classify_verify_signature};
@@ -1927,12 +1927,44 @@ fn canonical_hunk_series<B: VcsBackend>(
     Ok(proof.complete())
 }
 
+/// Refuse span storage beyond [`MAX_REPEATED_TEXT_PROOF_BYTES`]. The counts
+/// are the [`StableSpan`]s alive at once while one script is applied: the
+/// current line labels, their replacement, the prior hunk spans and the
+/// current hunk spans, counted twice because they are copied into the prior
+/// list while still held.
+fn ensure_stable_span_budget(
+    labels: usize,
+    replacement: usize,
+    prior_hunks: usize,
+    current_hunks: usize,
+) -> Result<(), VerifyError> {
+    let bytes = [
+        labels,
+        replacement,
+        prior_hunks,
+        current_hunks,
+        current_hunks,
+    ]
+    .into_iter()
+    .try_fold(0usize, usize::checked_add)
+    .and_then(|spans| spans.checked_mul(std::mem::size_of::<StableSpan>()));
+    match bytes {
+        Some(bytes) if bytes <= MAX_REPEATED_TEXT_PROOF_BYTES => Ok(()),
+        _ => Err(VerifyError::Resources {
+            message: format!(
+                "stable line spans exceed the {MAX_REPEATED_TEXT_PROOF_BYTES}-byte repeated-text proof budget"
+            ),
+        }),
+    }
+}
+
 fn audit_stable_scripts(
     base_line_count: usize,
     scripts: &[Vec<TextEdit>],
 ) -> Result<RepeatedAudit, VerifyError> {
+    ensure_stable_span_budget(base_line_count, 0, 0, 0)?;
     let mut labels = Vec::new();
-    labels.try_reserve(base_line_count).map_err(|error| {
+    labels.try_reserve_exact(base_line_count).map_err(|error| {
         allocation_error(&format!("stable line labels ({base_line_count}): {error}"))
     })?;
     for line in 0..base_line_count {
@@ -1965,6 +1997,12 @@ fn audit_stable_scripts(
             .len()
             .saturating_sub(removed)
             .saturating_add(inserted);
+        ensure_stable_span_budget(
+            labels.len(),
+            replacement_capacity,
+            prior_hunks.len(),
+            edits.len(),
+        )?;
         next.try_reserve(replacement_capacity)
             .map_err(|error| allocation_error(&format!("stable line replacement: {error}")))?;
         let mut cursor = 0usize;
@@ -2532,10 +2570,11 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use super::{
-        MAX_COMMIT_OBJECT_BYTES, MAX_OUTPUT_COMMITS, MAX_TREE_ENTRY_VISITS,
-        MAX_TREE_EVIDENCE_BYTES, RetainedEvidenceBudget, TreeTraversalBudget, VerifyOptions,
-        VerifyReport, canonical_commit_message_matches, flatten_tree, linear_range, parse_range,
-        tree_changes, validate_commit_record,
+        MAX_COMMIT_OBJECT_BYTES, MAX_OUTPUT_COMMITS, MAX_REPEATED_TEXT_PROOF_BYTES,
+        MAX_TREE_ENTRY_VISITS, MAX_TREE_EVIDENCE_BYTES, RetainedEvidenceBudget,
+        TreeTraversalBudget, VerifyOptions, VerifyReport, audit_stable_scripts,
+        canonical_commit_message_matches, flatten_tree, linear_range, parse_range, tree_changes,
+        validate_commit_record,
     };
     use crate::check::{Finding, Severity, Summary};
     use gitmonger_fixtures::GitRepository;
@@ -2997,8 +3036,40 @@ mod tests {
                 after_end: 4,
             }],
         ];
-        let audit = super::audit_stable_scripts(4, &scripts).expect("bounded audit");
+        let audit = audit_stable_scripts(4, &scripts).expect("bounded audit");
         assert!(!audit.overlap);
+    }
+
+    #[test]
+    fn repeated_text_span_storage_stays_within_the_proof_budget() {
+        let span = std::mem::size_of::<super::StableSpan>();
+        let budget_spans = MAX_REPEATED_TEXT_PROOF_BYTES / span;
+        let over_budget = |error: super::VerifyError| {
+            assert_eq!(error.code(), "repo.resources");
+            assert!(
+                error.message().contains("repeated-text proof budget"),
+                "{}",
+                error.message()
+            );
+        };
+        assert!(super::ensure_stable_span_budget(budget_spans, 0, 0, 0).is_ok());
+        assert!(super::ensure_stable_span_budget(budget_spans - 6, 2, 2, 1).is_ok());
+        over_budget(
+            super::ensure_stable_span_budget(budget_spans - 6, 2, 2, 2).expect_err("one over"),
+        );
+        over_budget(super::ensure_stable_span_budget(usize::MAX, 1, 0, 0).expect_err("overflow"));
+
+        // Labels alone over the budget fail before any label is allocated.
+        over_budget(audit_stable_scripts(budget_spans + 1, &[]).expect_err("labels"));
+        // One base line rewritten as a budget's worth of lines fails before
+        // the replacement is reserved, however small the base is.
+        let script = vec![vec![TextEdit {
+            before_start: 0,
+            before_end: 1,
+            after_start: 0,
+            after_end: budget_spans,
+        }]];
+        over_budget(audit_stable_scripts(4, &script).expect_err("replacement"));
     }
 
     #[test]
