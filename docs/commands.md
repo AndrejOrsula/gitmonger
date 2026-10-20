@@ -228,10 +228,14 @@ found; an import failure from a started interpreter is reported without trying
 another. The Python interpreter in the gate command or its virtual environment
 does not select this probe interpreter. Set `PYTHON` to the desired executable
 in the environment that launches gitmonger when the probe needs that
-environment. Successful imports show that the probed files import under that
-interpreter; they do not run project tests or establish test coverage. Set
-`PYTHONDONTWRITEBYTECODE=1` when launching gitmonger to keep probes from writing
-bytecode into the source tree; `-B` on the gate command does not affect them.
+environment. Each probe imports its file by path with the repository root,
+then the repository's `src` directory when it exists, then the file's own
+directory at the front of the interpreter's import path, so flat, package and
+`src`-layout imports resolve. Successful imports show that the probed files
+import under that interpreter; they do not run project tests or establish test
+coverage. Set `PYTHONDONTWRITEBYTECODE=1` when launching gitmonger to keep
+probes from writing bytecode into the source tree; `-B` on the gate command
+does not affect them.
 
 ### Rust source probes
 

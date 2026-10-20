@@ -63,6 +63,9 @@ could notice.
   positions instead of comparing each hunk with every earlier one, so a series
   of many disjoint hunks no longer takes time quadratic in their number. The
   index counts against the same repeated-text storage bound.
+- Python import probes put the repository's `src` directory, when present,
+  on the import path after the repository root, so `src`-layout packages that
+  import themselves by absolute name are no longer reported unresolved.
 
 ### Security
 

@@ -48,8 +48,13 @@ else:
 
 # The source directory supports ordinary sibling imports in a flat package;
 # the repository root gives package-qualified and namespace-package imports a
-# normal import path.  Both changes are confined to this child interpreter.
+# normal import path, and an existing `src` directory does the same for a
+# src-layout project.  The resulting order is the repository root, `src`, then
+# the source directory.  These changes are confined to this child interpreter.
 sys.path.insert(0, str(source.parent))
+source_root = repository / "src"
+if source_root.is_dir():
+    sys.path.insert(0, str(source_root))
 sys.path.insert(0, str(repository))
 spec = importlib.util.spec_from_file_location(
     module_name,
@@ -103,7 +108,9 @@ pub struct ProbeFailure {
 /// Each requested path gets a separate child process.  A package-qualified
 /// module name is derived from the repository-relative path so relative
 /// imports work, while successful evidence contains only the requested paths,
-/// never the paths imported as dependencies.
+/// never the paths imported as dependencies.  The child's import path starts
+/// with the repository root, then the repository's `src` directory when it
+/// exists as a directory, then the requested file's directory.
 #[must_use]
 pub fn probe_python(repository: &Path, paths: &[String]) -> LanguageEvidence {
     if paths.is_empty() {
@@ -595,6 +602,61 @@ mod tests {
         assert_eq!(evidence.sources.len(), 2);
         assert!(evidence.sources.contains("package/module.py"));
         assert!(evidence.sources.contains("package/__init__.py"));
+    }
+
+    #[test]
+    fn python_src_layout_absolute_imports_are_reachable() {
+        if python_missing("python_src_layout_absolute_imports_are_reachable") {
+            return;
+        }
+        let repository = tempdir().expect("temporary repository");
+        write(&repository.path().join("src/pkg/__init__.py"), "");
+        write(&repository.path().join("src/pkg/helper.py"), "VALUE = 7\n");
+        write(
+            &repository.path().join("src/pkg/module.py"),
+            "import pkg.helper\nfrom pkg import helper\nassert helper.VALUE == pkg.helper.VALUE == 7\n",
+        );
+
+        let evidence = probe_python(
+            repository.path(),
+            &[
+                "src/pkg/module.py".to_owned(),
+                "src/pkg/__init__.py".to_owned(),
+            ],
+        );
+        assert!(evidence.complete, "{evidence:?}");
+        assert!(evidence.failures.is_empty(), "{evidence:?}");
+        assert_eq!(evidence.sources.len(), 2);
+        assert!(evidence.sources.contains("src/pkg/module.py"));
+        assert!(evidence.sources.contains("src/pkg/__init__.py"));
+    }
+
+    #[test]
+    fn python_src_layout_missing_import_is_reported() {
+        if python_missing("python_src_layout_missing_import_is_reported") {
+            return;
+        }
+        let repository = tempdir().expect("temporary repository");
+        write(&repository.path().join("src/pkg/__init__.py"), "");
+        write(
+            &repository.path().join("src/pkg/module.py"),
+            "import pkg.missing\n",
+        );
+
+        let evidence = probe_python(repository.path(), &["src/pkg/module.py".to_owned()]);
+        assert!(!evidence.complete);
+        assert!(evidence.sources.is_empty(), "{evidence:?}");
+        let [failure] = evidence.failures.as_slice() else {
+            panic!("expected one failure: {evidence:?}");
+        };
+        assert_eq!(failure.path.as_deref(), Some("src/pkg/module.py"));
+        assert!(failure.result.is_some());
+        // The package itself resolves through `src`; only the absent
+        // submodule is unresolved.
+        assert!(
+            failure.message.contains("No module named 'pkg.missing'"),
+            "{failure:?}"
+        );
     }
 
     #[test]
