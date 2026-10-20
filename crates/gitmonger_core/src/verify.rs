@@ -54,7 +54,7 @@ use ordinary::{linear_range, parse_range, validate_commit_record};
 #[cfg(test)]
 use provenance::canonical_commit_message_matches;
 #[cfg(test)]
-use repeated::{StableSpan, audit_stable_scripts, ensure_stable_span_budget};
+use repeated::{PriorHunks, StableSpan, audit_stable_scripts, ensure_stable_span_budget};
 #[cfg(test)]
 use tree::{TreeTraversalBudget, flatten_tree, tree_changes};
 
@@ -820,7 +820,14 @@ mod tests {
     #[test]
     fn repeated_text_span_storage_stays_within_the_proof_budget() {
         let span = size_of::<super::StableSpan>();
-        let budget_spans = MAX_REPEATED_TEXT_PROOF_BYTES / span;
+        let index_bytes =
+            |lines: usize| super::PriorHunks::slots(lines).expect("small index") * size_of::<u32>();
+        // An empty base still pays for the index's sentinel slots.
+        let budget_spans = (MAX_REPEATED_TEXT_PROOF_BYTES - index_bytes(0)) / span;
+        assert_eq!(
+            budget_spans * span + index_bytes(0),
+            MAX_REPEATED_TEXT_PROOF_BYTES
+        );
         let over_budget = |error: super::VerifyError| {
             assert_eq!(error.code(), "repo.resources");
             assert!(
@@ -829,12 +836,20 @@ mod tests {
                 error.message()
             );
         };
-        assert!(super::ensure_stable_span_budget(budget_spans, 0, 0, 0).is_ok());
-        assert!(super::ensure_stable_span_budget(budget_spans - 6, 2, 2, 1).is_ok());
+        assert!(super::ensure_stable_span_budget(0, budget_spans, 0, 0).is_ok());
+        assert!(super::ensure_stable_span_budget(0, budget_spans - 4, 2, 2).is_ok());
         over_budget(
-            super::ensure_stable_span_budget(budget_spans - 6, 2, 2, 2).expect_err("one over"),
+            super::ensure_stable_span_budget(0, budget_spans - 4, 2, 3).expect_err("one over"),
         );
         over_budget(super::ensure_stable_span_budget(usize::MAX, 1, 0, 0).expect_err("overflow"));
+        // A base line costs one label and three index slots.
+        let base_lines =
+            (MAX_REPEATED_TEXT_PROOF_BYTES - index_bytes(0)) / (span + 3 * size_of::<u32>());
+        assert!(super::ensure_stable_span_budget(base_lines, base_lines, 0, 0).is_ok());
+        over_budget(
+            super::ensure_stable_span_budget(base_lines + 1, base_lines + 1, 0, 0)
+                .expect_err("one base line over"),
+        );
 
         // Labels alone over the budget fail before any label is allocated.
         over_budget(audit_stable_scripts(budget_spans + 1, &[]).expect_err("labels"));

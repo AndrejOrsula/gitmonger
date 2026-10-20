@@ -59,6 +59,10 @@ could notice.
   checkout-scan path records (100,000 per scan), administrative ref
   inventories (4,096 per prefix, symbolic refs included), gate-cache notes
   before decompression and repeated-text verification storage.
+- Repeated-text verification looks up earlier hunks in an index of base line
+  positions instead of comparing each hunk with every earlier one, so a series
+  of many disjoint hunks no longer takes time quadratic in their number. The
+  index counts against the same repeated-text storage bound.
 
 ### Security
 

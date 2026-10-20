@@ -11,12 +11,6 @@ pub(super) struct StableSpan {
     end: usize,
 }
 
-impl StableSpan {
-    fn range(self) -> Range<usize> {
-        self.start..self.end
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RepeatedAudit {
     pub(super) overlap: bool,
@@ -97,27 +91,25 @@ pub(super) fn canonical_hunk_series<B: VcsBackend>(
     Ok(proof.complete())
 }
 
-/// Refuse span storage beyond [`MAX_REPEATED_TEXT_PROOF_BYTES`]. The counts
-/// are the [`StableSpan`]s alive at once while one script is applied: the
-/// current line labels, their replacement, the prior hunk spans and the
-/// current hunk spans, counted twice because they are copied into the prior
-/// list while still held.
+/// Refuse proof storage beyond [`MAX_REPEATED_TEXT_PROOF_BYTES`]. The counts
+/// are the [`StableSpan`]s alive at once while one script is applied (the
+/// current line labels, their replacement and the current hunk spans) plus
+/// the [`PriorHunks`] index of a base with `base_line_count` lines.
 pub(super) fn ensure_stable_span_budget(
+    base_line_count: usize,
     labels: usize,
     replacement: usize,
-    prior_hunks: usize,
     current_hunks: usize,
 ) -> Result<(), VerifyError> {
-    let bytes = [
-        labels,
-        replacement,
-        prior_hunks,
-        current_hunks,
-        current_hunks,
-    ]
-    .into_iter()
-    .try_fold(0usize, usize::checked_add)
-    .and_then(|spans| spans.checked_mul(size_of::<StableSpan>()));
+    let spans = [labels, replacement, current_hunks]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .and_then(|spans| spans.checked_mul(size_of::<StableSpan>()));
+    let index =
+        PriorHunks::slots(base_line_count).and_then(|slots| slots.checked_mul(size_of::<u32>()));
+    let bytes = spans
+        .zip(index)
+        .and_then(|(spans, index)| spans.checked_add(index));
     match bytes {
         Some(bytes) if bytes <= MAX_REPEATED_TEXT_PROOF_BYTES => Ok(()),
         _ => Err(VerifyError::Resources {
@@ -132,7 +124,8 @@ pub(super) fn audit_stable_scripts(
     base_line_count: usize,
     scripts: &[Vec<TextEdit>],
 ) -> Result<RepeatedAudit, VerifyError> {
-    ensure_stable_span_budget(base_line_count, 0, 0, 0)?;
+    ensure_stable_span_budget(base_line_count, base_line_count, 0, 0)?;
+    let mut prior_hunks = PriorHunks::new(base_line_count)?;
     let mut labels = Vec::new();
     labels.try_reserve_exact(base_line_count).map_err(|error| {
         allocation_error(&format!("stable line labels ({base_line_count}): {error}"))
@@ -143,7 +136,6 @@ pub(super) fn audit_stable_scripts(
             end: line.saturating_add(1),
         });
     }
-    let mut prior_hunks = Vec::<StableSpan>::new();
     let mut overlap_commit = None;
     for (commit_offset, edits) in scripts.iter().enumerate() {
         let mut next = Vec::new();
@@ -168,9 +160,9 @@ pub(super) fn audit_stable_scripts(
             .saturating_sub(removed)
             .saturating_add(inserted);
         ensure_stable_span_budget(
+            base_line_count,
             labels.len(),
             replacement_capacity,
-            prior_hunks.len(),
             edits.len(),
         )?;
         next.try_reserve(replacement_capacity)
@@ -200,10 +192,7 @@ pub(super) fn audit_stable_scripts(
             next.extend_from_slice(unchanged);
             let span =
                 stable_hunk_span(&labels, edit.before_start..edit.before_end, base_line_count);
-            if prior_hunks
-                .iter()
-                .any(|previous| gitmonger_vcs::spans_overlap(previous.range(), span.range()))
-            {
+            if prior_hunks.overlaps(span) {
                 overlap_commit.get_or_insert(commit_offset + 1);
             }
             current_hunks.push(span);
@@ -219,10 +208,9 @@ pub(super) fn audit_stable_scripts(
         };
         next.extend_from_slice(unchanged);
         labels = next;
-        prior_hunks
-            .try_reserve(current_hunks.len())
-            .map_err(|error| allocation_error(&format!("prior hunk spans: {error}")))?;
-        prior_hunks.extend(current_hunks);
+        for span in current_hunks {
+            prior_hunks.insert(span);
+        }
     }
     Ok(RepeatedAudit {
         overlap: overlap_commit.is_some(),
@@ -291,8 +279,273 @@ pub(super) fn stable_hunk_span(
     }
 }
 
+/// Hunk spans of earlier commits, indexed by stable base position.
+///
+/// Every [`StableSpan`] lies within `0..=base_line_count`, so whether a span
+/// meets any earlier one is answered from two Fenwick trees in `O(log n)`
+/// rather than by a scan of every earlier hunk, which made the audit quadratic
+/// in the number of hunks. Union-find successor links skip covered cells, so
+/// each base line cell is marked at most once. The answers match
+/// [`gitmonger_vcs::spans_overlap`]: two non-empty spans meet when they share
+/// a line cell, an empty span meets an empty span at the same position, and
+/// an empty span meets a non-empty span that contains it or ends or starts at
+/// it. Entries are `u32` because [`Self::new`] refuses a base whose positions
+/// do not fit.
+#[derive(Debug)]
+pub(super) struct PriorHunks {
+    /// Base line count: cells are `0..len`, positions `0..=len`.
+    len: usize,
+    /// Fenwick tree over cells; cell `c` counts once an earlier non-empty
+    /// span contains it.
+    cells: Vec<u32>,
+    /// Successor links over `0..=len`; following them from `c` reaches the
+    /// first cell at or after `c` that no earlier span contains, or `len`.
+    next: Vec<u32>,
+    /// Fenwick tree over positions; position `p` counts once an earlier empty
+    /// span sits there.
+    points: Vec<u32>,
+}
+
+impl PriorHunks {
+    /// `u32` entries the index holds for a base of `len` lines.
+    pub(super) fn slots(len: usize) -> Option<usize> {
+        len.checked_mul(3)?.checked_add(4)
+    }
+
+    pub(super) fn new(len: usize) -> Result<Self, VerifyError> {
+        let (Some(slots), Ok(last)) = (
+            len.checked_add(2)
+                .filter(|&slots| u32::try_from(slots).is_ok()),
+            u32::try_from(len),
+        ) else {
+            return Err(VerifyError::Resources {
+                message: format!("{len} base lines exceed the repeated-text overlap index"),
+            });
+        };
+        let mut cells = Vec::new();
+        let mut next = Vec::new();
+        let mut points = Vec::new();
+        cells
+            .try_reserve_exact(slots - 1)
+            .and_then(|()| next.try_reserve_exact(slots - 1))
+            .and_then(|()| points.try_reserve_exact(slots))
+            .map_err(|error| allocation_error(&format!("prior hunk index ({len}): {error}")))?;
+        cells.resize(slots - 1, 0);
+        next.extend(0..=last);
+        points.resize(slots, 0);
+        Ok(Self {
+            len,
+            cells,
+            next,
+            points,
+        })
+    }
+
+    /// Whether `span` meets a span recorded by [`Self::insert`]. A span
+    /// outside the base positions, which stable labels never produce, counts
+    /// as meeting one.
+    pub(super) fn overlaps(&self, span: StableSpan) -> bool {
+        if span.start > span.end || span.end > self.len {
+            return true;
+        }
+        if span.start < span.end {
+            self.any_cell(span.start, span.end) || self.any_point(span.start, span.end)
+        } else {
+            self.any_point(span.start, span.start)
+                || self.any_cell(span.start.saturating_sub(1), span.start.saturating_add(1))
+        }
+    }
+
+    pub(super) fn insert(&mut self, span: StableSpan) {
+        if span.start < span.end {
+            let end = span.end.min(self.len);
+            let mut cell = self.first_uncovered(span.start);
+            while cell < end {
+                fenwick_add(&mut self.cells, cell);
+                let following = cell.saturating_add(1);
+                if let (Some(link), Ok(following)) =
+                    (self.next.get_mut(cell), u32::try_from(following))
+                {
+                    *link = following;
+                }
+                cell = self.first_uncovered(following);
+            }
+        } else if span.start <= self.len && !self.any_point(span.start, span.start) {
+            fenwick_add(&mut self.points, span.start);
+        }
+    }
+
+    /// Whether an earlier non-empty span contains a cell in `start..end`.
+    fn any_cell(&self, start: usize, end: usize) -> bool {
+        let end = end.min(self.len);
+        start < end && fenwick_prefix(&self.cells, end) > fenwick_prefix(&self.cells, start)
+    }
+
+    /// Whether an earlier empty span sits in `start..=last`.
+    fn any_point(&self, start: usize, last: usize) -> bool {
+        let end = last.min(self.len).saturating_add(1);
+        start < end && fenwick_prefix(&self.points, end) > fenwick_prefix(&self.points, start)
+    }
+
+    /// First cell at or after `cell` that no earlier span contains, or `len`,
+    /// halving the followed path.
+    fn first_uncovered(&mut self, mut cell: usize) -> usize {
+        while let Some(&parent) = self.next.get(cell) {
+            let parent_cell = slot(parent);
+            if parent_cell == cell {
+                return cell;
+            }
+            let grandparent = self.next.get(parent_cell).copied().unwrap_or(parent);
+            if let Some(link) = self.next.get_mut(cell) {
+                *link = grandparent;
+            }
+            cell = slot(grandparent);
+        }
+        self.len
+    }
+
+    #[cfg(test)]
+    fn covered_cells(&self) -> u64 {
+        fenwick_prefix(&self.cells, self.len)
+    }
+}
+
+fn slot(entry: u32) -> usize {
+    usize::try_from(entry).unwrap_or(usize::MAX)
+}
+
+/// Add one at zero-based `index` of the Fenwick tree `tree`, whose slot zero
+/// is unused.
+fn fenwick_add(tree: &mut [u32], index: usize) {
+    let mut node = index.saturating_add(1);
+    while let Some(entry) = tree.get_mut(node) {
+        *entry = entry.saturating_add(1);
+        let Some(following) = node.checked_add(node & node.wrapping_neg()) else {
+            break;
+        };
+        node = following;
+    }
+}
+
+/// Sum of the zero-based entries `0..end` of the Fenwick tree `tree`.
+fn fenwick_prefix(tree: &[u32], end: usize) -> u64 {
+    let mut node = end.min(tree.len().saturating_sub(1));
+    let mut sum = 0u64;
+    while node > 0 {
+        sum = sum.saturating_add(tree.get(node).copied().map_or(0, u64::from));
+        node &= node - 1;
+    }
+    sum
+}
+
 pub(super) fn allocation_error(message: &str) -> VerifyError {
     VerifyError::Resources {
         message: format!("could not allocate bounded verification state: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PriorHunks, StableSpan, TextEdit, audit_stable_scripts};
+
+    /// Deterministic spans within `0..=len`, about a quarter of them empty.
+    fn spans(len: usize, count: usize) -> Vec<StableSpan> {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let bound = u64::try_from(bound).expect("small bound");
+            usize::try_from(state % bound).expect("small value")
+        };
+        (0..count)
+            .map(|_| {
+                let start = below(len + 1);
+                let end = if below(4) == 0 {
+                    start
+                } else {
+                    start + below(len + 1 - start)
+                };
+                StableSpan { start, end }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn prior_hunk_index_matches_the_pairwise_overlap_rule() {
+        for len in [0, 1, 2, 5, 17, 64] {
+            let mut index = PriorHunks::new(len).expect("small index");
+            let mut earlier = Vec::<StableSpan>::new();
+            // Commits of three hunks: each hunk is tested against earlier
+            // commits only, then the commit's hunks join the index.
+            for commit in spans(len, 3000).chunks(3) {
+                for span in commit {
+                    let expected = earlier.iter().any(|previous| {
+                        gitmonger_vcs::spans_overlap(
+                            previous.start..previous.end,
+                            span.start..span.end,
+                        )
+                    });
+                    assert_eq!(index.overlaps(*span), expected, "len {len}, {span:?}");
+                }
+                for span in commit {
+                    index.insert(*span);
+                }
+                earlier.extend_from_slice(commit);
+            }
+        }
+    }
+
+    #[test]
+    fn prior_hunk_index_marks_each_cell_once() {
+        let mut index = PriorHunks::new(1000).expect("index");
+        assert!(!index.overlaps(StableSpan { start: 0, end: 0 }));
+        assert!(!index.overlaps(StableSpan {
+            start: 0,
+            end: 1000
+        }));
+        for _ in 0..3 {
+            index.insert(StableSpan { start: 10, end: 20 });
+            index.insert(StableSpan {
+                start: 0,
+                end: 1000,
+            });
+        }
+        assert_eq!(index.covered_cells(), 1000);
+        assert!(index.overlaps(StableSpan { start: 0, end: 0 }));
+        assert!(index.overlaps(StableSpan {
+            start: 1000,
+            end: 1000
+        }));
+    }
+
+    #[test]
+    fn many_disjoint_hunks_then_one_overlap_names_its_commit() {
+        // Twenty commits of 5,000 single-line rewrites on disjoint lines: the
+        // former scan of every earlier hunk made 4.75e9 span comparisons.
+        const LINES: usize = 100_000;
+        const COMMITS: usize = 20;
+        let edit = |line: usize| TextEdit {
+            before_start: line,
+            before_end: line + 1,
+            after_start: line,
+            after_end: line + 1,
+        };
+        let mut scripts: Vec<Vec<TextEdit>> = (0..COMMITS)
+            .map(|commit| {
+                (0..LINES / COMMITS)
+                    .map(|hunk| edit(hunk * COMMITS + commit))
+                    .collect()
+            })
+            .collect();
+        let audit = audit_stable_scripts(LINES, &scripts).expect("bounded audit");
+        assert!(!audit.overlap);
+        assert_eq!(audit.commit, None);
+
+        // The last line belongs to the last commit's hunks.
+        scripts.push(vec![edit(LINES - 1)]);
+        let audit = audit_stable_scripts(LINES, &scripts).expect("bounded audit");
+        assert!(audit.overlap);
+        assert_eq!(audit.commit, Some(COMMITS + 1));
     }
 }
