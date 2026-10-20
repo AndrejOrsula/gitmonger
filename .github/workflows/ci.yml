@@ -21,12 +21,13 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain
         run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
-      - name: Install mdformat
+      # tomli lets the shared configuration check run on Python 3.10.
+      - name: Install mdformat and tomli
         run: |
-          mdformat_dir=$(mktemp -d "$RUNNER_TEMP/mdformat.XXXXXX")
-          python3 -m venv "$mdformat_dir"
-          "$mdformat_dir/bin/pip" install --disable-pip-version-check mdformat==1.0.0
-          echo "$mdformat_dir/bin" >> "$GITHUB_PATH"
+          python_dir=$(mktemp -d "$RUNNER_TEMP/python-tools.XXXXXX")
+          python3 -m venv "$python_dir"
+          "$python_dir/bin/pip" install --disable-pip-version-check mdformat==1.0.0 tomli==2.4.1
+          echo "$python_dir/bin" >> "$GITHUB_PATH"
       - name: Markdown format
         run: mdformat --number --check CHANGELOG.md README.md docs
       - name: Format

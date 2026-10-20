@@ -9,11 +9,13 @@ use super::cache::SourceEvidence;
 use super::{languages, rust};
 
 /// Evidence captured before an authored gate runs.
+#[derive(Debug)]
 pub struct ProbeBefore {
     rust: Result<rust::DepSnapshot, String>,
 }
 
 /// Language evidence and diagnostics produced after a successful gate.
+#[derive(Debug)]
 pub struct ProbeOutcome {
     /// Raw output of failed auxiliary language probes.
     pub results: Vec<super::process::ProcessResult>,

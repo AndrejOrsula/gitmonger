@@ -5,9 +5,9 @@ mod publish;
 mod series;
 mod slot;
 
-use prepare::{Prepared, canonical_plan_text, finding, message};
 #[cfg(test)]
-use prepare::{append_trailer, prepare};
+use prepare::append_trailer;
+use prepare::{Prepared, canonical_plan_text, finding, message, prepare};
 use publish::publish_series;
 #[cfg(test)]
 use publish::{Publication, ensure_plan_budget, publish};
@@ -276,7 +276,7 @@ fn apply_backend<B: VcsBackend>(
     } else {
         None
     };
-    let mut prepared = prepare::prepare(backend, repository, plan, options)?;
+    let mut prepared = prepare(backend, repository, plan, options)?;
     let branch = prepared
         .snapshot
         .branch

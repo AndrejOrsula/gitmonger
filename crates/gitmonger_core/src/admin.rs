@@ -703,14 +703,14 @@ mod tests {
             .ref_value(&backup_name)?
             .ok_or("missing backup object")?;
         let run_oid = writer.ref_value(&run_name)?.ok_or("missing run object")?;
-        let backup = super::parse_slot_ref(
+        let backup = parse_slot_ref(
             &backup_name,
             backup_oid,
             super::BACKUP_PREFIX,
             BackupKind::Backup,
         )
         .map_err(std::io::Error::other)?;
-        let run = super::parse_slot_ref(&run_name, run_oid, super::RUN_PREFIX, BackupKind::Run)
+        let run = parse_slot_ref(&run_name, run_oid, super::RUN_PREFIX, BackupKind::Run)
             .map_err(std::io::Error::other)?;
         let provenance_oid = writer
             .ref_value(&format!("refs/gitmonger/plans/{}", applied.source))?
@@ -1075,7 +1075,7 @@ mod tests {
 
     #[test]
     fn backups_and_undo_accept_exactly_the_ref_limit() -> Result {
-        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
+        let limit = MAX_PROVENANCE_COMMITS;
         let (fixture, applied) = applied_with_run_refs(limit)?;
         let repository = fixture.fixture().repository();
 
@@ -1098,7 +1098,7 @@ mod tests {
 
     #[test]
     fn backups_and_undo_refuse_more_refs_than_the_limit() -> Result {
-        let limit = crate::limits::MAX_PROVENANCE_COMMITS;
+        let limit = MAX_PROVENANCE_COMMITS;
         let (fixture, applied) = applied_with_run_refs(limit + 1)?;
         let repository = fixture.fixture().repository();
         let check = |error: &super::AdminError, operation: &str| -> Result {

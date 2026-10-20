@@ -191,7 +191,7 @@ fn explain_backend<B: VcsBackend>(backend: &B, plan: &Plan) -> Result<ExplainRep
 
 fn hunk_stats(
     catalog: &crate::hunks::Catalog,
-    unit: &crate::Unit,
+    unit: &Unit,
     path: &str,
 ) -> Result<Option<(usize, usize)>, ExplainError> {
     let Some(file) = catalog.paths.get(path) else {
@@ -488,7 +488,7 @@ mod tests {
             .commit_at("target", 1_700_000_001)
             .expect("fixture operation");
         let mut invalid = plan(&base, &target, &["known.txt", "missing.txt"]);
-        invalid.units[0].hunks.push(crate::model::Hunk {
+        invalid.units[0].hunks.push(Hunk {
             path: String::from("reserved.txt"),
             index: 1,
             fingerprint: String::from("deadbeef"),

@@ -117,7 +117,7 @@ pub(super) fn ensure_stable_span_budget(
     ]
     .into_iter()
     .try_fold(0usize, usize::checked_add)
-    .and_then(|spans| spans.checked_mul(std::mem::size_of::<StableSpan>()));
+    .and_then(|spans| spans.checked_mul(size_of::<StableSpan>()));
     match bytes {
         Some(bytes) if bytes <= MAX_REPEATED_TEXT_PROOF_BYTES => Ok(()),
         _ => Err(VerifyError::Resources {

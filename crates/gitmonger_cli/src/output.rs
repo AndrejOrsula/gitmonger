@@ -170,7 +170,7 @@ pub fn write_report<T: serde::Serialize>(
 
 /// Build the error envelope for callers that need to attach diagnostics.
 #[must_use]
-pub fn error_envelope(command: &str, code: ErrorCode, message: &str) -> serde_json::Value {
+pub fn error_envelope(command: &str, code: ErrorCode, message: &str) -> Value {
     error_record(command, code.as_str(), message)
 }
 
@@ -424,10 +424,7 @@ fn write_human_gate_run(out: &mut impl Write, run: &Value, index: usize) -> io::
     Ok(())
 }
 
-fn write_human_gate_result(
-    out: &mut impl Write,
-    result: &serde_json::Map<String, Value>,
-) -> io::Result<()> {
+fn write_human_gate_result(out: &mut impl Write, result: &Map<String, Value>) -> io::Result<()> {
     let status = result.get("status").and_then(Value::as_object);
     let success = status
         .and_then(|status| status.get("success"))
@@ -755,7 +752,7 @@ mod tests {
         let partial = serde_json::json!({"partial": {
             "removed": ["refs/gitmonger/backup/main/1"], "applied": true,
         }});
-        super::write_failure_with_findings(
+        write_failure_with_findings(
             &mut bytes,
             Format::Human,
             "backups",
@@ -783,8 +780,7 @@ mod tests {
         .expect("vector writer accepts bytes");
 
         assert!(output.ends_with(b"\n"));
-        let value: serde_json::Value =
-            serde_json::from_slice(&output).expect("failure output is JSON");
+        let value: Value = serde_json::from_slice(&output).expect("failure output is JSON");
         let object = value.as_object().expect("envelope is an object");
         assert_eq!(object.len(), 5);
         assert_eq!(value["schema"], SCHEMA);

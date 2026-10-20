@@ -550,11 +550,11 @@ impl VcsBackend for Writer {
     }
 
     fn read_blob_bounded(&self, oid: &str, limit: usize) -> Result<Vec<u8>, BackendError> {
-        Writer::read_blob_bounded(self, oid, limit)
+        Self::read_blob_bounded(self, oid, limit)
     }
 
     fn read_tree(&self, tree: &str) -> Result<Vec<(String, TreeEntry)>, BackendError> {
-        Writer::read_tree_bounded(self, tree, usize::MAX)
+        Self::read_tree_bounded(self, tree, usize::MAX)
     }
 
     fn read_tree_bounded(
@@ -562,35 +562,35 @@ impl VcsBackend for Writer {
         tree: &str,
         limit: usize,
     ) -> Result<Vec<(String, TreeEntry)>, BackendError> {
-        Writer::read_tree_bounded(self, tree, limit)
+        Self::read_tree_bounded(self, tree, limit)
     }
 
     fn work_dir(&self) -> Result<PathBuf, BackendError> {
-        Writer::work_dir(self)
+        Self::work_dir(self)
     }
 
     fn checkout_state(&self) -> Result<CheckoutState, BackendError> {
-        Writer::checkout_state(self)
+        Self::checkout_state(self)
     }
 
     fn checkout(&mut self, commit: &str) -> Result<(), BackendError> {
-        Writer::checkout(self, commit)
+        Self::checkout(self, commit)
     }
 
     fn dirtied_against(&self, commit: &str) -> Result<Dirty, BackendError> {
-        Writer::dirtied_against(self, commit)
+        Self::dirtied_against(self, commit)
     }
 
     fn restore_tracked(&mut self, commit: &str, paths: &[PathBuf]) -> Result<(), BackendError> {
-        Writer::restore_tracked(self, commit, paths)
+        Self::restore_tracked(self, commit, paths)
     }
 
     fn restore_checkout(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
-        Writer::restore_checkout(self, state)
+        Self::restore_checkout(self, state)
     }
 
     fn gate_note(&self, tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        Writer::gate_note(self, tree)
+        Self::gate_note(self, tree)
     }
 
     fn write_gate_note(
@@ -599,11 +599,11 @@ impl VcsBackend for Writer {
         note: &[u8],
         committer: &Signature,
     ) -> Result<(), BackendError> {
-        Writer::write_gate_note(self, tree, note, committer)
+        Self::write_gate_note(self, tree, note, committer)
     }
 
     fn acquire_operation_lock(&self) -> Result<OperationLock, BackendError> {
-        Writer::acquire_operation_lock(self)
+        Self::acquire_operation_lock(self)
     }
 }
 

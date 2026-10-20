@@ -668,7 +668,7 @@ mod tests {
             }));
         }
         let extraction = extract_deps("pkg/api.py", b"load('pkg')\n").expect("extract");
-        assert!(extraction.diagnostics.is_empty());
+        assert_eq!(extraction.diagnostics, [] as [crate::Diagnostic; 0]);
     }
 
     #[test]

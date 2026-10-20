@@ -1555,11 +1555,7 @@ mod tests {
             },
         ];
         let mut path_text_bytes = 0;
-        let result = repeated_cochanges(
-            &history,
-            &super::ChurnBounds::default(),
-            &mut path_text_bytes,
-        )?;
+        let result = repeated_cochanges(&history, &ChurnBounds::default(), &mut path_text_bytes)?;
         ensure(result.pair_count == 2, "candidate pair count differs")?;
         ensure(
             result.repeated_pair_count == 0,
@@ -1575,9 +1571,9 @@ mod tests {
             oid: "one".to_owned(),
             paths: vec!["a".to_owned(), "b".to_owned(), "c".to_owned()],
         }];
-        let bounds = super::ChurnBounds {
+        let bounds = ChurnBounds {
             cochange_pairs: 1,
-            ..super::ChurnBounds::default()
+            ..ChurnBounds::default()
         };
         let mut path_text_bytes = 0;
         let result = repeated_cochanges(&history, &bounds, &mut path_text_bytes)?;
@@ -1607,9 +1603,9 @@ mod tests {
                 paths: vec!["a".to_owned(), "b".to_owned()],
             },
         ];
-        let bounds = super::ChurnBounds {
+        let bounds = ChurnBounds {
             cochange_observations: 1,
-            ..super::ChurnBounds::default()
+            ..ChurnBounds::default()
         };
         let mut path_text_bytes = 0;
         let result = repeated_cochanges(&history, &bounds, &mut path_text_bytes)?;

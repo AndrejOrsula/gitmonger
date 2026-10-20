@@ -49,9 +49,8 @@ fn dependency_analysis_rejects_oversized_source_at_the_read_boundary() {
         .commit_at("Target", 1_700_000_001)
         .expect("target commit");
 
-    let error = Analysis::read(repository.path(), &target, "auto")
-        .err()
-        .expect("oversized source must fail");
+    let error =
+        Analysis::read(repository.path(), &target, "auto").expect_err("oversized source must fail");
     assert_eq!(error.code(), "repo.resources");
     assert!(error.message().contains("limit is 16777216 bytes"));
 }
@@ -73,8 +72,7 @@ fn dependency_analysis_bounds_go_manifest_reads_too() {
         .expect("target commit");
 
     let error = Analysis::read(repository.path(), &target, "auto")
-        .err()
-        .expect("oversized manifest must fail");
+        .expect_err("oversized manifest must fail");
     assert_eq!(error.code(), "repo.resources");
     assert!(error.message().contains("limit is 1048576 bytes"));
 }

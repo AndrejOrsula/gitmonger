@@ -819,7 +819,7 @@ mod tests {
 
     #[test]
     fn repeated_text_span_storage_stays_within_the_proof_budget() {
-        let span = std::mem::size_of::<super::StableSpan>();
+        let span = size_of::<super::StableSpan>();
         let budget_spans = MAX_REPEATED_TEXT_PROOF_BYTES / span;
         let over_budget = |error: super::VerifyError| {
             assert_eq!(error.code(), "repo.resources");
@@ -865,7 +865,7 @@ mod tests {
                 after_end: 1,
             }],
         ];
-        let audit = super::audit_stable_scripts(2, &scripts).expect("bounded audit");
+        let audit = audit_stable_scripts(2, &scripts).expect("bounded audit");
         assert!(audit.overlap);
         assert_eq!(audit.commit, Some(2));
     }

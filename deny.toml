@@ -3,6 +3,8 @@ version = 2
 # Fail on unsound advisories for every crate in the graph, not only for
 # direct dependencies of workspace members (the cargo-deny default).
 unsound = "all"
+yanked = "deny"
+unmaintained = "all"
 
 [bans]
 multiple-versions = "warn"
@@ -10,7 +12,7 @@ wildcards = "deny"
 
 [licenses]
 version = 2
-confidence-threshold = 0.8
+confidence-threshold = 0.925
 allow = [
     "Apache-2.0",
     "BSD-2-Clause",

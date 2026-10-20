@@ -198,7 +198,7 @@ pub enum FingerprintError {
 /// compiler that is not installed is not an error: both fields read `absent`,
 /// so notes recorded without a compiler match only while it stays absent.
 pub fn host_fingerprint(work_dir: &Path) -> Result<HostFingerprint, FingerprintError> {
-    let environment = |error: std::io::Error| FingerprintError::Environment {
+    let environment = |error: io::Error| FingerprintError::Environment {
         reason: error.to_string(),
     };
     let cargo_home = std::env::var_os("CARGO_HOME")
@@ -1140,7 +1140,10 @@ mod tests {
         let work_dir = root.path().join("project").join("crate");
         let cargo_home = root.path().join("cargo-home");
         std::fs::create_dir_all(&work_dir).expect("work directory");
-        assert!(configs_below(root.path(), &work_dir, Some(&cargo_home)).is_empty());
+        assert_eq!(
+            configs_below(root.path(), &work_dir, Some(&cargo_home)),
+            [] as [(std::path::PathBuf, String); 0]
+        );
 
         let mut seen = BTreeSet::from([env_digest(Vec::new()).expect("digest")]);
         for (directory, name, contents) in [
@@ -1210,7 +1213,10 @@ mod tests {
 
         std::fs::remove_file(&config).expect("remove config");
         std::fs::create_dir(&config).expect("directory in place of a config");
-        assert!(configs_below(root.path(), root.path(), None).is_empty());
+        assert_eq!(
+            configs_below(root.path(), root.path(), None),
+            [] as [(std::path::PathBuf, String); 0]
+        );
         std::fs::write(config_dir.join("config"), "").expect("legacy config");
         std::fs::remove_dir(&config).expect("remove directory");
         std::fs::write(root.path().join("file"), "").expect("plain file");

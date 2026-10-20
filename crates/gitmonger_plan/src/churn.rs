@@ -73,6 +73,7 @@ impl ChurnError {
 }
 
 /// Churn backend over already-read endpoint analysis and VCS evidence.
+#[derive(Debug)]
 pub struct Churn<'a> {
     analysis: &'a Analysis,
     evidence: &'a ChangedPaths,

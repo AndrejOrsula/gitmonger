@@ -23,6 +23,7 @@ use gitmonger_core::{
 };
 
 /// Read-only input shared by planner backends.
+#[derive(Debug)]
 pub struct PlanContext<'a> {
     /// Resolved repository state, changed paths and advisory subject sample.
     pub snapshot: &'a Snapshot,
@@ -51,6 +52,7 @@ pub trait PlannerBackend {
 }
 
 /// Deterministic directory grouping backend.
+#[derive(Debug)]
 pub struct Directory;
 
 impl PlannerBackend for Directory {

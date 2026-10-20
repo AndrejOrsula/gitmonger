@@ -53,7 +53,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn fake_jj(output: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+    fn fake_jj(output: &str) -> (tempfile::TempDir, PathBuf) {
         let directory = tempfile::tempdir().expect("jj adapter directory");
         let path = directory.path().join("jj");
         let script = format!("#!/bin/sh\nprintf '%b' {output:?}\n");

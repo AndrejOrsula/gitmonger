@@ -37,6 +37,7 @@ pub struct PathDependency {
 }
 
 /// Endpoint evidence shared by checking and the dependency planner.
+#[derive(Debug)]
 pub struct Analysis {
     /// Resolved repository state and net changes.
     pub snapshot: Snapshot,

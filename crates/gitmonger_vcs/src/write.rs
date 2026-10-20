@@ -261,6 +261,7 @@ impl BackendError {
 }
 
 /// The gix-backed writer and read adapter.
+#[derive(Debug)]
 pub struct Writer {
     /// Repository handle used by adjacent VCS seams.
     pub(crate) repo: gix::Repository,

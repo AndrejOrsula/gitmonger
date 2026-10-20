@@ -17,6 +17,7 @@ use crate::limits::{
 type TreeChanges = (Vec<ChangedEntry>, Vec<(String, String)>);
 
 /// A read-only Git repository backend.
+#[derive(Debug)]
 pub struct GitBackend {
     repository: gix::Repository,
 }

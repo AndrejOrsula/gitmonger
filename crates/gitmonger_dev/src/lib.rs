@@ -164,7 +164,7 @@ pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let result = second.map_or_else(absorb::run_from_env, |executable| {
-                absorb::run(std::path::Path::new(&executable))
+                absorb::run(Path::new(&executable))
             });
             match result {
                 Ok(report) => match serde_json::to_string_pretty(&report) {

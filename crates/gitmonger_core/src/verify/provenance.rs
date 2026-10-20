@@ -362,7 +362,7 @@ pub(super) fn compare_hunk_edit<B: VcsBackend>(
     }
 }
 
-pub(super) fn canonical_commit_message_matches(unit: &crate::model::Unit, actual: &str) -> bool {
+pub(super) fn canonical_commit_message_matches(unit: &model::Unit, actual: &str) -> bool {
     let Some(rest) = actual.strip_prefix(&unit.message) else {
         return false;
     };

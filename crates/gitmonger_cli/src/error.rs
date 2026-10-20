@@ -79,7 +79,7 @@ impl From<ExitCode> for u8 {
 
 impl From<ExitCode> for i32 {
     fn from(code: ExitCode) -> Self {
-        i32::from(code.as_u8())
+        Self::from(code.as_u8())
     }
 }
 

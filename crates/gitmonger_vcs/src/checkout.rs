@@ -713,11 +713,7 @@ impl Writer {
             })
     }
 
-    fn refuse_untracked_clobber(
-        &self,
-        target: &str,
-        work_dir: &std::path::Path,
-    ) -> Result<(), BackendError> {
+    fn refuse_untracked_clobber(&self, target: &str, work_dir: &Path) -> Result<(), BackendError> {
         let status = self.git_bytes(
             work_dir,
             [
@@ -778,7 +774,7 @@ fn bounded_command_output_with_limits(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), BackendError> {
-    let output = crate::git_command::output_with_limits(command, None, stdout_limit, stderr_limit)
+    let output = git_command::output_with_limits(command, None, stdout_limit, stderr_limit)
         .map_err(|error| {
             BackendError::new("repo.checkout", format!("could not run Git: {error}"))
         })?;
@@ -1184,7 +1180,7 @@ mod tests {
             dirty.tracked,
             [PathBuf::from("a.txt"), PathBuf::from("b.txt")]
         );
-        assert!(dirty.untracked.is_empty());
+        assert_eq!(dirty.untracked, [] as [PathBuf; 0]);
     }
 
     #[test]
@@ -1269,7 +1265,7 @@ mod tests {
         if error.code() != "repo.untracked_clobber" {
             return Err(format!("unexpected error code: {}", error.code()).into());
         }
-        if std::fs::read(repository.path().join("old.txt"))? != b"user\n" {
+        if fs::read(repository.path().join("old.txt"))? != b"user\n" {
             return Err("untracked content changed".into());
         }
         Ok(())
@@ -1434,8 +1430,8 @@ mod tests {
 
             let writer = Writer::open(repository.path(), Storage::Persistent)?;
             let dirty = writer.dirtied_against(&base)?;
-            assert_eq!(dirty.tracked, [] as [std::path::PathBuf; 0]);
-            assert_eq!(dirty.untracked, [] as [std::path::PathBuf; 0]);
+            assert_eq!(dirty.tracked, [] as [PathBuf; 0]);
+            assert_eq!(dirty.untracked, [] as [PathBuf; 0]);
             assert_eq!(repository.head_oid()?, target);
             Ok(())
         })()

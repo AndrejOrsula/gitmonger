@@ -27,6 +27,7 @@ pub struct DependencyPlan {
 }
 
 /// Dependency planner backend over an already-read core analysis.
+#[derive(Debug)]
 pub struct Dependency<'a> {
     analysis: &'a Analysis,
 }

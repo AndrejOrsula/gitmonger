@@ -117,7 +117,7 @@ fn cargo_probe_accepts_only_fresh_sources_from_the_fixture() {
             "{evidence:?}"
         );
         let findings = crate::gate::probe::evaluate(
-            &[crate::gate::cache::SourceEvidence {
+            &[cache::SourceEvidence {
                 language: "rust".to_owned(),
                 sources: evidence.sources,
                 negative_paths: evidence.negative_paths,
@@ -190,7 +190,7 @@ fn workspace_absence_is_unknown_when_a_member_target_is_cached() {
         assert!(evidence.negative_paths.is_empty(), "{evidence:?}");
 
         let findings = crate::gate::probe::evaluate(
-            &[crate::gate::cache::SourceEvidence {
+            &[cache::SourceEvidence {
                 language: "rust".to_owned(),
                 sources: evidence.sources,
                 negative_paths: evidence.negative_paths,
@@ -283,7 +283,7 @@ fn cross_package_import_does_not_prove_another_target_fresh() {
         assert!(!evidence.sources.contains(&orphan));
         assert!(!evidence.negative_paths.contains(&orphan), "{evidence:?}");
         let findings = crate::gate::probe::evaluate(
-            &[crate::gate::cache::SourceEvidence {
+            &[cache::SourceEvidence {
                 language: "rust".to_owned(),
                 sources: evidence.sources,
                 negative_paths: evidence.negative_paths,
@@ -364,7 +364,7 @@ fn shared_target_root_does_not_prove_package_scope_fresh() {
         assert!(evidence.sources.contains("crates/a/src/lib.rs"));
         assert!(!evidence.negative_paths.contains(&orphan), "{evidence:?}");
         let findings = crate::gate::probe::evaluate(
-            &[crate::gate::cache::SourceEvidence {
+            &[cache::SourceEvidence {
                 language: "rust".to_owned(),
                 sources: evidence.sources,
                 negative_paths: evidence.negative_paths,
@@ -426,7 +426,7 @@ fn unlisted_nested_manifest_is_not_owned_by_root_package() {
         assert!(evidence.complete, "{evidence:?}");
         assert!(!evidence.negative_paths.contains(&nested), "{evidence:?}");
         let findings = crate::gate::probe::evaluate(
-            &[crate::gate::cache::SourceEvidence {
+            &[cache::SourceEvidence {
                 language: "rust".to_owned(),
                 sources: evidence.sources,
                 negative_paths: evidence.negative_paths,
@@ -615,7 +615,7 @@ fn external_path_dependency_include_does_not_prove_workspace_target_fresh() {
         assert!(!evidence.sources.contains(&orphan), "{evidence:?}");
         assert!(!evidence.negative_paths.contains(&orphan), "{evidence:?}");
         let findings = crate::gate::probe::evaluate(
-            &[crate::gate::cache::SourceEvidence {
+            &[cache::SourceEvidence {
                 language: "rust".to_owned(),
                 sources: evidence.sources,
                 negative_paths: evidence.negative_paths,
