@@ -141,7 +141,7 @@ impl Analysis {
         if plan.units.len() > MAX_SPLIT_COMMITS {
             return Err(OrderError::new(
                 "order.resources",
-                "plan exceeds 100000 units",
+                format!("plan exceeds {MAX_SPLIT_COMMITS} units"),
             ));
         }
         let mut checked = crate::check_with_catalog(plan, &self.snapshot, &self.catalog);
@@ -247,9 +247,14 @@ fn check_plan_bounds(plan: &Plan) -> Result<(), OrderError> {
                 .ok_or_else(|| resources("assignment path text overflow"))?;
         }
         if assignments > MAX_PLAN_ASSIGNMENTS || path_bytes > MAX_PLAN_PATH_BYTES {
-            return Err(resources(
-                "plan exceeds one million assignments or 64 MiB of assignment path text",
-            ));
+            const _: () = assert!(
+                MAX_PLAN_ASSIGNMENTS == 1_000_000,
+                "the message below spells the assignment limit as one million"
+            );
+            return Err(resources(format!(
+                "plan exceeds one million assignments or {} of assignment path text",
+                BinarySize(MAX_PLAN_PATH_BYTES)
+            )));
         }
     }
     Ok(())
@@ -278,6 +283,10 @@ fn unit_edges(
                     (*prerequisite, *consumer)
                 };
                 if edges.len() >= MAX_ORDER_GRAPH_EDGES {
+                    const _: () = assert!(
+                        MAX_ORDER_GRAPH_EDGES == 1_000_000,
+                        "the message below spells the edge limit as one million"
+                    );
                     return Err(OrderError::new(
                         "order.resources",
                         "dependency graph exceeds one million edges",
@@ -288,7 +297,10 @@ fn unit_edges(
                     .and_then(|bytes| bytes.checked_add(dependency.prerequisite.len()))
                     .ok_or_else(|| resources("unit edge path text overflow"))?;
                 if path_bytes > MAX_ORDER_EDGE_PATH_BYTES {
-                    return Err(resources("unit edge path text exceeds 64 MiB"));
+                    return Err(resources(format!(
+                        "unit edge path text exceeds {}",
+                        BinarySize(MAX_ORDER_EDGE_PATH_BYTES)
+                    )));
                 }
                 edges.insert(OrderEdge {
                     before,
@@ -371,6 +383,46 @@ impl Owners {
 
 fn resources(error: impl std::fmt::Display) -> OrderError {
     OrderError::new("order.resources", error.to_string())
+}
+
+/// A byte limit rendered for a resource message: whole binary units, as in
+/// `16 KiB` or `64 MiB`, else grouped bytes.
+///
+/// Core messages format their limit constants with this and [`Grouped`]
+/// rather than spelling the values, so the text follows the constant. The
+/// rendering matches the one the documentation tests quote.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BinarySize(pub(crate) usize);
+
+impl std::fmt::Display for BinarySize {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+        let bytes = self.0;
+        if bytes != 0 && bytes.is_multiple_of(MIB) {
+            write!(formatter, "{} MiB", bytes / MIB)
+        } else if bytes != 0 && bytes.is_multiple_of(KIB) {
+            write!(formatter, "{} KiB", bytes / KIB)
+        } else {
+            write!(formatter, "{} bytes", Grouped(bytes))
+        }
+    }
+}
+
+/// A count limit rendered for a resource message with comma thousands
+/// separators, as in `1,024`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Grouped(pub(crate) usize);
+
+impl std::fmt::Display for Grouped {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0;
+        if count < 1000 {
+            write!(formatter, "{count}")
+        } else {
+            write!(formatter, "{},{:03}", Self(count / 1000), count % 1000)
+        }
+    }
 }
 
 /// Report dependency violations without modifying a plan or repository.

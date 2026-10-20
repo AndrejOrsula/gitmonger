@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gitmonger_lang::{Diagnostic, Language, ModuleRef, PythonModuleExports, ReferenceKind};
 use gitmonger_vcs::{Snapshot, TreeEntry, VcsBackend};
 
-use super::{OrderError, PathDependency};
+use super::{BinarySize, OrderError, PathDependency};
 use crate::limits::{
     MAX_GO_MODULE_BYTES, MAX_GO_MODULES, MAX_ORDER_BLOB_BYTES, MAX_ORDER_DEPENDENCIES,
     MAX_ORDER_DEPENDENCY_PATH_BYTES, MAX_ORDER_PATH_BYTES, MAX_ORDER_PATHS, MAX_ORDER_SOURCE_BYTES,
@@ -285,7 +285,9 @@ impl<B: VcsBackend> Reader<'_, B> {
                     .and_then(|bytes| bytes.checked_add(prerequisite.len()))
                     .ok_or_else(|| super::resources("dependency path text overflow"))?;
                 if self.dependency_bytes > MAX_ORDER_DEPENDENCY_PATH_BYTES {
-                    return Err(super::resources("dependency path text exceeds 64 MiB"));
+                    let limit = BinarySize(MAX_ORDER_DEPENDENCY_PATH_BYTES);
+                    let message = format!("dependency path text exceeds {limit}");
+                    return Err(super::resources(message));
                 }
                 self.dependencies.insert(PathDependency {
                     consumer: path.into(),
@@ -340,9 +342,10 @@ fn endpoint_entries<B: VcsBackend>(
             .checked_add(children.len())
             .ok_or_else(|| super::resources("tree entry count overflow"))?;
         if visited > MAX_ORDER_PATHS || depth > MAX_ORDER_TREE_DEPTH {
-            return Err(super::resources(
-                "endpoint exceeds 100000 tree entries or 256 directory levels",
-            ));
+            return Err(super::resources(format!(
+                "endpoint exceeds {MAX_ORDER_PATHS} tree entries or {MAX_ORDER_TREE_DEPTH} directory \
+                 levels"
+            )));
         }
         pending
             .try_reserve(children.len())
@@ -364,7 +367,10 @@ fn endpoint_entries<B: VcsBackend>(
                 format!("{prefix}/{name}")
             };
             if path.len() > MAX_ORDER_PATH_BYTES {
-                return Err(super::resources("endpoint path exceeds 16 KiB"));
+                return Err(super::resources(format!(
+                    "endpoint path exceeds {}",
+                    BinarySize(MAX_ORDER_PATH_BYTES)
+                )));
             }
             if entry.mode == 0o040_000 {
                 pending.push((path, entry.oid, depth + 1));
@@ -424,7 +430,10 @@ fn go_modules<B: VcsBackend>(
         if bytes.len() > MAX_GO_MODULE_BYTES {
             return Err(OrderError::new(
                 "order.resources",
-                "Go module manifest exceeds 1 MiB",
+                format!(
+                    "Go module manifest exceeds {}",
+                    BinarySize(MAX_GO_MODULE_BYTES)
+                ),
             ));
         }
         let Ok(source) = std::str::from_utf8(&bytes) else {
@@ -479,9 +488,10 @@ fn account_source_bytes(total_bytes: &mut usize, bytes: usize) -> Result<(), Ord
         .checked_add(bytes)
         .ok_or_else(|| super::resources("source byte count overflow"))?;
     if *total_bytes > MAX_ORDER_SOURCE_BYTES {
-        return Err(super::resources(
-            "dependency analysis exceeds 256 MiB of source",
-        ));
+        return Err(super::resources(format!(
+            "dependency analysis exceeds {} of source",
+            BinarySize(MAX_ORDER_SOURCE_BYTES)
+        )));
     }
     Ok(())
 }

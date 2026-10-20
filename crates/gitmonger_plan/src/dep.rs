@@ -201,7 +201,9 @@ fn push_atom(
     atom: Atom,
 ) -> Result<(), OrderError> {
     if atoms.len() >= MAX_DEP_ATOMS {
-        return Err(resource("dependency atom count exceeds 100000"));
+        return Err(resource(format!(
+            "dependency atom count exceeds {MAX_DEP_ATOMS}"
+        )));
     }
     atoms.try_reserve(1).map_err(resource_display)?;
     let index = atoms.len();
@@ -571,7 +573,9 @@ struct DisjointSets {
 impl DisjointSets {
     fn new(length: usize) -> Result<Self, OrderError> {
         if length > MAX_DEP_ATOMS {
-            return Err(resource("dependency atom count exceeds 100000"));
+            return Err(resource(format!(
+                "dependency atom count exceeds {MAX_DEP_ATOMS}"
+            )));
         }
         let mut parent = Vec::new();
         parent.try_reserve_exact(length).map_err(resource_display)?;

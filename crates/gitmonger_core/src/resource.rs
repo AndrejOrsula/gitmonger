@@ -131,6 +131,10 @@ fn account_plan_assignment(
     };
     *path_bytes = next_path_bytes;
     if *assignments > max_assignments || *path_bytes > max_path_bytes {
+        const _: () = assert!(
+            MAX_PLAN_ASSIGNMENTS == 1_000_000 && MAX_PLAN_PATH_BYTES == 64 * 1024 * 1024,
+            "the message below spells the plan assignment limits"
+        );
         Some("plan exceeds one million assignments or 64 MiB of assignment path text")
     } else {
         None

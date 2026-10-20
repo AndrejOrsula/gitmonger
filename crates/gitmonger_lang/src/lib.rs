@@ -346,6 +346,10 @@ pub(crate) fn walk_nodes(
             .checked_add(1)
             .ok_or_else(|| resource("node count overflowed"))?;
         if count > MAX_NODES {
+            const _: () = assert!(
+                MAX_NODES == 1_000_000,
+                "the message below spells the node limit as one million"
+            );
             return Err(resource("syntax tree exceeds one million nodes"));
         }
         visit(cursor.node())?;
@@ -392,7 +396,10 @@ pub(crate) fn add_reference(
     end_line: usize,
 ) -> Result<(), ExtractError> {
     if module.len() > MAX_ITEM_TEXT_BYTES {
-        return Err(resource("module reference text exceeds 16 KiB"));
+        return Err(resource(format!(
+            "module reference text exceeds {}",
+            BinarySize(MAX_ITEM_TEXT_BYTES)
+        )));
     }
     add_text_budget(output, module.len(), "module reference")?;
     reserve_one(&mut output.references, "module references")?;
@@ -413,7 +420,10 @@ pub(crate) fn add_symbol(
     end_line: usize,
 ) -> Result<(), ExtractError> {
     if name.len() > MAX_ITEM_TEXT_BYTES {
-        return Err(resource("symbol text exceeds 16 KiB"));
+        return Err(resource(format!(
+            "symbol text exceeds {}",
+            BinarySize(MAX_ITEM_TEXT_BYTES)
+        )));
     }
     add_text_budget(output, name.len(), "symbol")?;
     reserve_one(&mut output.symbols, "symbols")?;
@@ -432,7 +442,10 @@ pub(crate) fn add_diagnostic(
     start_line: usize,
 ) -> Result<(), ExtractError> {
     if message.len() > MAX_ITEM_TEXT_BYTES {
-        return Err(resource("diagnostic text exceeds 16 KiB"));
+        return Err(resource(format!(
+            "diagnostic text exceeds {}",
+            BinarySize(MAX_ITEM_TEXT_BYTES)
+        )));
     }
     add_text_budget(output, message.len(), "diagnostic")?;
     reserve_one(&mut output.diagnostics, "diagnostics")?;
@@ -445,7 +458,7 @@ pub(crate) fn add_diagnostic(
 
 fn reserve_one<T>(values: &mut Vec<T>, label: &'static str) -> Result<(), ExtractError> {
     if values.len() >= MAX_OUTPUT_ITEMS {
-        return Err(resource(label.to_owned() + " exceed 100000 items"));
+        return Err(resource(format!("{label} exceed {MAX_OUTPUT_ITEMS} items")));
     }
     values
         .try_reserve(1)
@@ -470,7 +483,10 @@ fn add_text_budget(
         .checked_add(item_bytes)
         .ok_or_else(|| resource(format!("{label} text aggregate overflowed")))?;
     if total > MAX_OUTPUT_TEXT_BYTES {
-        return Err(resource(format!("{label} text aggregate exceeds 64 MiB")));
+        return Err(resource(format!(
+            "{label} text aggregate exceeds {}",
+            BinarySize(MAX_OUTPUT_TEXT_BYTES)
+        )));
     }
     output.output_text_bytes = total;
     Ok(())
@@ -479,6 +495,40 @@ fn add_text_budget(
 fn resource(message: impl Into<String>) -> ExtractError {
     ExtractError::Resource {
         message: message.into(),
+    }
+}
+
+/// A byte limit rendered for a resource message: whole binary units, as in
+/// `16 KiB` or `64 MiB`, else grouped bytes.
+///
+/// Extractor messages format their limit constants with this rather than
+/// spelling the values, so the text follows the constant.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BinarySize(pub(crate) usize);
+
+impl std::fmt::Display for BinarySize {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+        let bytes = self.0;
+        if bytes != 0 && bytes.is_multiple_of(MIB) {
+            write!(formatter, "{} MiB", bytes / MIB)
+        } else if bytes != 0 && bytes.is_multiple_of(KIB) {
+            write!(formatter, "{} KiB", bytes / KIB)
+        } else {
+            write_grouped(formatter, bytes)?;
+            formatter.write_str(" bytes")
+        }
+    }
+}
+
+/// Write a count with comma thousands separators, as in `1,000`.
+fn write_grouped(formatter: &mut std::fmt::Formatter<'_>, count: usize) -> std::fmt::Result {
+    if count < 1000 {
+        write!(formatter, "{count}")
+    } else {
+        write_grouped(formatter, count / 1000)?;
+        write!(formatter, ",{:03}", count % 1000)
     }
 }
 
@@ -569,5 +619,44 @@ mod tests {
             Ok(()) => return Err(ExtractError::ParseFailed),
         }
         Ok(())
+    }
+
+    #[test]
+    fn item_limit_messages_format_their_constants() {
+        for (bytes, rendered) in [
+            (0, "0 bytes"),
+            (999, "999 bytes"),
+            (1_000, "1,000 bytes"),
+            (1_234_567, "1,234,567 bytes"),
+            (16 * 1024, "16 KiB"),
+            (1024 * 1024, "1 MiB"),
+            (64 * 1024 * 1024, "64 MiB"),
+        ] {
+            assert_eq!(BinarySize(bytes).to_string(), rendered);
+        }
+
+        let oversized = "r".repeat(MAX_ITEM_TEXT_BYTES + 1);
+        let error = add_reference(
+            &mut Extraction::default(),
+            &oversized,
+            ReferenceKind::Import,
+            0,
+            1,
+        )
+        .expect_err("an oversized module reference is rejected");
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "extraction resource limit exceeded: module reference text exceeds {}",
+                BinarySize(MAX_ITEM_TEXT_BYTES)
+            )
+        );
+
+        let mut items = vec![(); MAX_OUTPUT_ITEMS];
+        let error = reserve_one(&mut items, "symbols").expect_err("a full item list is rejected");
+        assert_eq!(
+            error.to_string(),
+            format!("extraction resource limit exceeded: symbols exceed {MAX_OUTPUT_ITEMS} items")
+        );
     }
 }

@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
 use crate::{
-    ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol, line_span,
-    node_text, walk_nodes,
+    BinarySize, ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol,
+    line_span, node_text, walk_nodes,
 };
 
 pub(crate) fn extract(
@@ -101,7 +101,10 @@ fn insert_dynamic_name(
             .ok_or_else(|| resource("Python import alias length overflow"))?
     };
     if length > crate::limits::MAX_ITEM_TEXT_BYTES {
-        return Err(resource("Python import alias exceeds 16 KiB"));
+        return Err(resource(format!(
+            "Python import alias exceeds {}",
+            BinarySize(crate::limits::MAX_ITEM_TEXT_BYTES)
+        )));
     }
     let mut name = String::new();
     name.try_reserve_exact(length)
@@ -405,6 +408,10 @@ fn collect_binding_pattern(
             .checked_add(1)
             .ok_or_else(|| resource("Python binding pattern node count overflowed"))?;
         if visited > crate::limits::MAX_NODES {
+            const _: () = assert!(
+                crate::limits::MAX_NODES == 1_000_000,
+                "the message below spells the node limit as one million"
+            );
             return Err(resource("Python binding pattern exceeds one million nodes"));
         }
         match current.kind() {
@@ -449,14 +456,20 @@ fn insert_relative_submodule(
     let module = node_text(module, bytes)?;
     for name in [binding, module] {
         if name.len() > crate::limits::MAX_ITEM_TEXT_BYTES {
-            return Err(resource("Python package export name exceeds 16 KiB"));
+            return Err(resource(format!(
+                "Python package export name exceeds {}",
+                BinarySize(crate::limits::MAX_ITEM_TEXT_BYTES)
+            )));
         }
         *export_text_bytes = export_text_bytes
             .checked_add(name.len())
             .ok_or_else(|| resource("Python package export text overflow"))?;
     }
     if *export_text_bytes > crate::limits::MAX_OUTPUT_TEXT_BYTES {
-        return Err(resource("Python package export text exceeds 64 MiB"));
+        return Err(resource(format!(
+            "Python package export text exceeds {}",
+            BinarySize(crate::limits::MAX_OUTPUT_TEXT_BYTES)
+        )));
     }
     submodules
         .try_reserve(1)
@@ -474,7 +487,10 @@ fn insert_export_text(
     name: &str,
 ) -> Result<(), ExtractError> {
     if name.len() > crate::limits::MAX_ITEM_TEXT_BYTES {
-        return Err(resource("Python package export name exceeds 16 KiB"));
+        return Err(resource(format!(
+            "Python package export name exceeds {}",
+            BinarySize(crate::limits::MAX_ITEM_TEXT_BYTES)
+        )));
     }
     if exports.len() >= crate::limits::MAX_OUTPUT_ITEMS {
         return Err(resource("too many Python package exports"));
@@ -483,7 +499,10 @@ fn insert_export_text(
         .checked_add(name.len())
         .ok_or_else(|| resource("Python package export text overflow"))?;
     if *export_text_bytes > crate::limits::MAX_OUTPUT_TEXT_BYTES {
-        return Err(resource("Python package export text exceeds 64 MiB"));
+        return Err(resource(format!(
+            "Python package export text exceeds {}",
+            BinarySize(crate::limits::MAX_OUTPUT_TEXT_BYTES)
+        )));
     }
     exports
         .try_reserve(1)
@@ -542,7 +561,10 @@ fn from_import(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
             .and_then(|length| length.checked_add(1))
             .ok_or_else(|| resource("Python module name length overflow"))?;
         if length > crate::limits::MAX_ITEM_TEXT_BYTES {
-            return Err(resource("Python module name exceeds 16 KiB"));
+            return Err(resource(format!(
+                "Python module name exceeds {}",
+                BinarySize(crate::limits::MAX_ITEM_TEXT_BYTES)
+            )));
         }
         let mut candidate = String::new();
         candidate

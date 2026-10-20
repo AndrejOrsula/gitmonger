@@ -4,6 +4,7 @@
 //! decision in one place so read-only checking and replay cannot disagree
 //! about the selected author or inherited attribution.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use gitmonger_vcs::Snapshot;
@@ -12,6 +13,7 @@ use gitmonger_vcs::write::Signature;
 use crate::check::final_trailer_block;
 use crate::limits::{MAX_RANGE_MESSAGE_BYTES, MAX_RANGE_TRAILER_BYTES, MAX_RANGE_TRAILERS};
 use crate::model::{Plan, Policy};
+use crate::order::{BinarySize, Grouped};
 
 /// A resolved author policy failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,7 +110,7 @@ pub(crate) fn resolve_author(
 /// The source range is the authority for `Co-Authored-By` attribution.  A
 /// denied trailer is intentionally omitted, and an existing identical trailer
 /// in a unit is not duplicated.
-pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, &'static str> {
+pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, Cow<'static, str>> {
     let inherited = inherited_trailers_for_plan(snapshot, &plan.policy)?;
     let mut total = 0usize;
     for unit in &plan.units {
@@ -120,7 +122,12 @@ pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, &
         total = bytes
             .and_then(|value| total.checked_add(value))
             .filter(|value| *value <= MAX_RANGE_MESSAGE_BYTES)
-            .ok_or("range message expansion exceeds 64 MiB")?;
+            .ok_or_else(|| {
+                format!(
+                    "range message expansion exceeds {}",
+                    BinarySize(MAX_RANGE_MESSAGE_BYTES)
+                )
+            })?;
     }
 
     let mut effective = plan.clone();
@@ -151,7 +158,7 @@ pub(crate) fn missing_inherited_trailers(body: &str, inherited: &[String]) -> Ve
 pub(crate) fn inherited_trailers_for_plan(
     snapshot: &Snapshot,
     policy: &Policy,
-) -> Result<Vec<String>, &'static str> {
+) -> Result<Vec<String>, Cow<'static, str>> {
     if snapshot.range.is_none() || denied(policy, "co-authored-by") {
         return Ok(Vec::new());
     }
@@ -177,12 +184,20 @@ pub(crate) fn inherited_trailers_for_plan(
                 continue;
             }
             if value.len() > MAX_RANGE_TRAILER_BYTES - "Co-Authored-By: ".len() {
-                return Err("inherited range trailer exceeds 16 KiB");
+                return Err(format!(
+                    "inherited range trailer exceeds {}",
+                    BinarySize(MAX_RANGE_TRAILER_BYTES)
+                )
+                .into());
             }
             let key = value.to_ascii_lowercase();
             if seen.insert(key) {
                 if trailers.len() >= MAX_RANGE_TRAILERS {
-                    return Err("range contains more than 1,024 distinct coauthor trailers");
+                    return Err(format!(
+                        "range contains more than {} distinct coauthor trailers",
+                        Grouped(MAX_RANGE_TRAILERS)
+                    )
+                    .into());
                 }
                 trailers
                     .try_reserve(1)
@@ -273,4 +288,86 @@ fn append_trailer(body: &mut Option<String>, trailer: &str) {
         }
     }
     body.push_str(trailer);
+}
+
+#[cfg(test)]
+mod tests {
+    use gitmonger_fixtures::docs::{binary_size, grouped};
+    use gitmonger_vcs::write::Signature;
+    use gitmonger_vcs::{RangeInput, RangeSource, Snapshot};
+
+    use super::inherited_trailers_for_plan;
+    use crate::limits::{MAX_RANGE_TRAILER_BYTES, MAX_RANGE_TRAILERS};
+    use crate::model::Policy;
+    use crate::order::{BinarySize, Grouped};
+
+    fn author() -> Signature {
+        Signature {
+            name: "Author".into(),
+            email: "author@example.com".into(),
+            seconds: 0,
+            offset: 0,
+        }
+    }
+
+    fn range_snapshot(trailers: &[String]) -> Snapshot {
+        Snapshot {
+            head: Some("target".into()),
+            branch: Some("main".into()),
+            target: "target".into(),
+            base: "base".into(),
+            range: Some(RangeInput {
+                commits: vec![RangeSource {
+                    oid: "source".into(),
+                    author: author(),
+                    message: format!("subject\n\n{}\n", trailers.join("\n")),
+                }],
+                base_author: author(),
+            }),
+            descendants: None,
+            target_tree: "target-tree".into(),
+            base_tree: "base-tree".into(),
+            parent_count: 1,
+            target_parent: Some("base".into()),
+            dirty: false,
+            changes: Vec::new(),
+            renames: Vec::new(),
+            subjects: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn range_trailer_limit_messages_format_their_constants() {
+        for value in [0, 999, 1_000, 1_024, 4_096, 100_000, 1_000_000, 16_777_216] {
+            assert_eq!(Grouped(value).to_string(), grouped(value as u64));
+            assert_eq!(BinarySize(value).to_string(), binary_size(value as u64));
+        }
+
+        let oversized = [format!(
+            "Co-Authored-By: Author <{}@example.com>",
+            "a".repeat(MAX_RANGE_TRAILER_BYTES)
+        )];
+        let error = inherited_trailers_for_plan(&range_snapshot(&oversized), &Policy::default())
+            .expect_err("an oversized trailer is rejected");
+        assert_eq!(
+            error,
+            format!(
+                "inherited range trailer exceeds {}",
+                binary_size(MAX_RANGE_TRAILER_BYTES as u64)
+            )
+        );
+
+        let many = (0..=MAX_RANGE_TRAILERS)
+            .map(|index| format!("Co-Authored-By: Author {index} <a{index}@example.com>"))
+            .collect::<Vec<_>>();
+        let error = inherited_trailers_for_plan(&range_snapshot(&many), &Policy::default())
+            .expect_err("too many distinct trailers are rejected");
+        assert_eq!(
+            error,
+            format!(
+                "range contains more than {} distinct coauthor trailers",
+                grouped(MAX_RANGE_TRAILERS as u64)
+            )
+        );
+    }
 }

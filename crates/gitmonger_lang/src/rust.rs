@@ -6,8 +6,8 @@ use tree_sitter::Node;
 
 use crate::limits::MAX_USE_TASKS;
 use crate::{
-    ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol, line_span,
-    node_text, walk_nodes,
+    BinarySize, ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol,
+    line_span, node_text, walk_nodes,
 };
 
 pub(crate) fn extract(
@@ -224,7 +224,9 @@ fn push_use_task<'tree>(
     prefix: Arc<str>,
 ) -> Result<(), ExtractError> {
     if tasks.len() >= MAX_USE_TASKS {
-        return Err(resource("use traversal exceeds 100000 tasks"));
+        return Err(resource(format!(
+            "use traversal exceeds {MAX_USE_TASKS} tasks"
+        )));
     }
     tasks
         .try_reserve(1)
@@ -367,7 +369,10 @@ fn join_module(prefix: &str, path: &str) -> Result<String, ExtractError> {
         .and_then(|value| value.checked_add(path.len()))
         .ok_or_else(|| resource("module reference length overflowed"))?;
     if length > crate::limits::MAX_ITEM_TEXT_BYTES {
-        return Err(resource("module reference text exceeds 16 KiB"));
+        return Err(resource(format!(
+            "module reference text exceeds {}",
+            BinarySize(crate::limits::MAX_ITEM_TEXT_BYTES)
+        )));
     }
     let mut joined = String::new();
     joined

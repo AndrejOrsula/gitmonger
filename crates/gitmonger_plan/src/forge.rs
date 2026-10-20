@@ -402,6 +402,12 @@ fn append_command(
     rendered_text_bytes: &mut usize,
     command: ForgeCommand,
 ) -> Result<(), ForgeError> {
+    // `ForgeError::Resources` carries static text, so this message spells the
+    // limit and the assertion keeps it in step with the constant.
+    const _: () = assert!(
+        MAX_FORGE_OUTPUT_BYTES == 128 * 1024 * 1024,
+        "the forge output message spells this limit as 128 MiB"
+    );
     let command_bytes = command
         .argv
         .iter()
@@ -422,6 +428,12 @@ fn append_command(
 }
 
 fn validate_options(options: &ForgeOptions) -> Result<(), ForgeError> {
+    // `ForgeError::Resources` carries static text, so these messages spell the
+    // limit and the assertion keeps them in step with the constant.
+    const _: () = assert!(
+        MAX_FORGE_OPTION_BYTES == 16 * 1024,
+        "the forge option messages spell this limit as 16 KiB"
+    );
     if options.remote.len() > MAX_FORGE_OPTION_BYTES {
         return Err(ForgeError::Resources {
             message: "remote exceeds 16 KiB",
