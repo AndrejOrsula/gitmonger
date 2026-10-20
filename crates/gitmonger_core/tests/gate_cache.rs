@@ -13,7 +13,7 @@ mod tests {
         ApplyOptions, ApplyReport, CacheMode, GateOptions, GateReport, GateRun, GateStage, Plan,
         PlanFormat, Severity, apply, model, undo,
     };
-    use gitmonger_fixtures::{GitRepository, blob_fixture};
+    use gitmonger_fixtures::{GitRepository, blob_fixture, skip_without_host_tool};
     use gitmonger_vcs::{Storage, VcsBackend, Writer};
     use tempfile::{TempDir, tempdir};
 
@@ -118,6 +118,12 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn changed_unit_41_invalidates_only_its_tree_and_keeps_baselines_cached() {
+        if skip_without_host_tool(
+            "changed_unit_41_invalidates_only_its_tree_and_keeps_baselines_cached",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
@@ -160,6 +166,9 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn changed_gate_argv_misses_every_cached_stage() {
+        if skip_without_host_tool("changed_gate_argv_misses_every_cached_stage", &["python3"]) {
+            return;
+        }
         let fixture = blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
@@ -192,6 +201,12 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn bypass_reruns_every_stage_without_changing_existing_notes() {
+        if skip_without_host_tool(
+            "bypass_reruns_every_stage_without_changing_existing_notes",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
@@ -228,6 +243,12 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn malformed_tree_note_is_a_cache_miss_for_that_tree_only() {
+        if skip_without_host_tool(
+            "malformed_tree_note_is_a_cache_miss_for_that_tree_only",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
@@ -325,6 +346,12 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn other_host_and_version_two_failures_are_rerun_not_honoured() {
+        if skip_without_host_tool(
+            "other_host_and_version_two_failures_are_rerun_not_honoured",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();

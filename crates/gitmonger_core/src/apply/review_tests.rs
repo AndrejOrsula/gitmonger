@@ -1,7 +1,7 @@
 //! Regressions for writer/verifier agreement and provenance publication.
 
 use super::*;
-use gitmonger_fixtures::{BlobFixture, GitRepository, blob_fixture};
+use gitmonger_fixtures::{BlobFixture, GitRepository, blob_fixture, skip_without_host_tool};
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -416,6 +416,18 @@ fn commit_over_limit_in_any_signing_mode_leaves_branch_and_run_ref_bounded() {
         (true, model::Signer::Git),
     ] {
         let label = format!("sign={sign} signer={signer:?}");
+        // Only the signed cases need `ssh-keygen`; the unsigned case runs
+        // everywhere.
+        if sign
+            && skip_without_host_tool(
+                &format!(
+                    "commit_over_limit_in_any_signing_mode_leaves_branch_and_run_ref_bounded ({label})"
+                ),
+                &["ssh-keygen"],
+            )
+        {
+            continue;
+        }
         let (repository, mut plan) = two_unit_split().expect("fixture");
         plan.policy.sign = Some(sign);
         plan.policy.signer = signer;

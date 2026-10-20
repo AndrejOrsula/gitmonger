@@ -9,7 +9,7 @@ use std::process::Command;
 
 use gitmonger_core::verify::verify_with_backend;
 use gitmonger_core::{CacheMode, GateOptions, VerifyOptions, verify};
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use gitmonger_vcs::{Storage, Writer};
 use tempfile::{TempDir, tempdir};
 
@@ -151,6 +151,12 @@ fn signed_history() -> Result<SignedHistory> {
 
 #[test]
 fn gated_verify_restores_detached_head_and_writes_no_gate_notes() -> Result {
+    if skip_without_host_tool(
+        "gated_verify_restores_detached_head_and_writes_no_gate_notes",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let history = signed_history()?;
     let repository = &history.repository;
     repository.git(&["checkout", "--quiet", "--detach", &history.head])?;
@@ -212,6 +218,12 @@ fn gated_verify_restores_detached_head_and_writes_no_gate_notes() -> Result {
 
 #[test]
 fn gated_verify_refuses_dirty_working_copy_before_checkout() -> Result {
+    if skip_without_host_tool(
+        "gated_verify_refuses_dirty_working_copy_before_checkout",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let history = signed_history()?;
     let repository = &history.repository;
     repository.write_file("untracked.txt", b"keep\n")?;
@@ -258,6 +270,12 @@ fn gated_verify_refuses_dirty_working_copy_before_checkout() -> Result {
 
 #[test]
 fn backend_verify_rejects_explicit_gate_options() -> Result {
+    if skip_without_host_tool(
+        "backend_verify_rejects_explicit_gate_options",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let history = signed_history()?;
     let backend = Writer::open(history.repository.path(), Storage::Memory)?;
     let Err(error) = verify_with_backend(

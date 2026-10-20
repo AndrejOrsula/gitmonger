@@ -10,7 +10,7 @@ mod tests {
     use gitmonger_core::{
         ApplyError, ApplyOptions, CacheMode, GateOptions, GateStage, Plan, Severity, apply, model,
     };
-    use gitmonger_fixtures::GitRepository;
+    use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
     use tempfile::{TempDir, tempdir};
 
     const GATE: &str = r"
@@ -286,6 +286,12 @@ if stage in fail:
 
     #[test]
     fn base_failure_reports_raw_status_and_restores_branch_and_files() {
+        if skip_without_host_tool(
+            "base_failure_reports_raw_status_and_restores_branch_and_files",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
@@ -321,6 +327,12 @@ if stage in fail:
 
     #[test]
     fn target_baseline_failure_is_exit_five_and_restores_original_checkout() {
+        if skip_without_host_tool(
+            "target_baseline_failure_is_exit_five_and_restores_original_checkout",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
@@ -356,6 +368,12 @@ if stage in fail:
 
     #[test]
     fn keep_going_reports_all_failing_units_and_counts_raw_invocations() {
+        if skip_without_host_tool(
+            "keep_going_reports_all_failing_units_and_counts_raw_invocations",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
@@ -399,6 +417,12 @@ if stage in fail:
 
     #[test]
     fn failing_unit_stops_without_keep_going_and_restores_branch_and_files() {
+        if skip_without_host_tool(
+            "failing_unit_stops_without_keep_going_and_restores_branch_and_files",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
@@ -440,6 +464,12 @@ if stage in fail:
 
     #[test]
     fn tracked_gate_mutation_is_exit_three_and_tracked_bytes_are_restored() {
+        if skip_without_host_tool(
+            "tracked_gate_mutation_is_exit_three_and_tracked_bytes_are_restored",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
@@ -478,6 +508,12 @@ if stage in fail:
 
     #[test]
     fn staged_gate_addition_is_refused_as_tracked_mutation_but_bytes_remain_untracked() {
+        if skip_without_host_tool(
+            "staged_gate_addition_is_refused_as_tracked_mutation_but_bytes_remain_untracked",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
@@ -537,6 +573,12 @@ if stage in fail:
 
     #[test]
     fn unrelated_untracked_gate_output_is_reported_and_publication_is_allowed() {
+        if skip_without_host_tool(
+            "unrelated_untracked_gate_output_is_reported_and_publication_is_allowed",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let log = GateLog::new();
         let report = apply(
@@ -836,6 +878,12 @@ if stage in fail:
 
     #[test]
     fn gate_branch_move_refuses_to_overwrite_the_moved_branch() {
+        if skip_without_host_tool(
+            "gate_branch_move_refuses_to_overwrite_the_moved_branch",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let log = GateLog::new();
         let error = apply(
@@ -877,6 +925,12 @@ if stage in fail:
 
     #[test]
     fn unexpected_gate_checkout_stops_without_restoring_foreign_head_or_bytes() {
+        if skip_without_host_tool(
+            "unexpected_gate_checkout_stops_without_restoring_foreign_head_or_bytes",
+            &["python3"],
+        ) {
+            return;
+        }
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();

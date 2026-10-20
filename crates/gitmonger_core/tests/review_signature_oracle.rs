@@ -9,7 +9,7 @@ use gitmonger_core::model::{Meta, Policy, Signer, Unit};
 use gitmonger_core::{
     ApplyOptions, Plan, Severity, Timestamps, VerifyOptions, apply, undo, verify,
 };
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use gitmonger_vcs::{CommitSpec, SignMode, Storage, VcsBackend, Writer};
 use tempfile::TempDir;
 
@@ -106,6 +106,12 @@ fn oracle_status(repository: &GitRepository, oid: &str) -> Result<String> {
 
 #[test]
 fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures() -> Result {
+    if skip_without_host_tool(
+        "strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     for signer in [Signer::Gix, Signer::Git] {
         let (repository, mut plan) = fixture()?;
         plan.policy.signer = signer;
@@ -189,6 +195,12 @@ fn signed_alternative(repository: &GitRepository, target: &str) -> Result<String
 
 #[test]
 fn foreign_verify_preserves_untrusted_status_under_signature_display() -> Result {
+    if skip_without_host_tool(
+        "foreign_verify_preserves_untrusted_status_under_signature_display",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let (repository, plan) = fixture()?;
     let keys = configure_ssh(&repository)?;
     let signed = signed_alternative(&repository, &plan.meta.target)?;
@@ -233,6 +245,12 @@ fn foreign_verify_preserves_untrusted_status_under_signature_display() -> Result
 
 #[test]
 fn foreign_verify_rejects_unsigned_object_despite_good_signed_replacement() -> Result {
+    if skip_without_host_tool(
+        "foreign_verify_rejects_unsigned_object_despite_good_signed_replacement",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let (repository, plan) = fixture()?;
     let _keys = configure_ssh(&repository)?;
     let signed = signed_alternative(&repository, &plan.meta.target)?;

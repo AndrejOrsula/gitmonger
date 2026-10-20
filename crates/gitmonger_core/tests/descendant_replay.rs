@@ -13,7 +13,7 @@ mod tests {
         ApplyOptions, CacheMode, GateOptions, GateStage, Plan, PlanFormat, Signer, Timestamps,
         VerifyOptions, apply, backups, model, undo, verify,
     };
-    use gitmonger_fixtures::GitRepository;
+    use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
     use gitmonger_vcs::GitBackend;
     use tempfile::TempDir;
 
@@ -455,6 +455,12 @@ if Path("new.txt").exists():
 
     #[test]
     fn signed_reparent_recreates_good_descendant_signatures() {
+        if skip_without_host_tool(
+            "signed_reparent_recreates_good_descendant_signatures",
+            &["ssh-keygen"],
+        ) {
+            return;
+        }
         let result = (|| -> Result<(), Box<dyn StdError>> {
             let fixture = fixture(1)?;
             assert!(
@@ -574,6 +580,12 @@ if Path("new.txt").exists():
 
     #[test]
     fn two_descendants_are_gated_as_a_preserved_suffix() {
+        if skip_without_host_tool(
+            "two_descendants_are_gated_as_a_preserved_suffix",
+            &["python3"],
+        ) {
+            return;
+        }
         let result = (|| -> Result<(), Box<dyn StdError>> {
             let fixture = fixture(2)?;
             let directory = tempfile::tempdir()?;
@@ -605,6 +617,12 @@ if Path("new.txt").exists():
 
     #[test]
     fn failing_descendant_gate_restores_the_original_checkout() {
+        if skip_without_host_tool(
+            "failing_descendant_gate_restores_the_original_checkout",
+            &["python3"],
+        ) {
+            return;
+        }
         let result = (|| -> Result<(), Box<dyn StdError>> {
             let fixture = fixture(2)?;
             let before = repository_state(&fixture.repository)?;

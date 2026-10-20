@@ -11,7 +11,7 @@ use gitmonger_core::{
     ApplyOptions, Hunk, Plan, Timestamps, VerifyOptions, apply, check_repository, hunks, undo,
     verify,
 };
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -64,6 +64,12 @@ fn repeated_lines_plan(repository: &GitRepository, order: &[usize]) -> Result<Pl
 
 #[test]
 fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
+    if skip_without_host_tool(
+        "repeated_line_hunk_series_verifies_with_and_without_provenance",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     for order in [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1], [3, 5, 2, 1, 4]] {
         let repository = GitRepository::new()?;
         let plan = repeated_lines_plan(&repository, &order)?;
@@ -136,6 +142,12 @@ fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
 
 #[test]
 fn repeated_path_overlap_names_the_actual_output_commit() -> Result {
+    if skip_without_host_tool(
+        "repeated_path_overlap_names_the_actual_output_commit",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let repository = GitRepository::new()?;
     repository.write_file("lib.rs", b"// a\n")?;
     repository.add_all()?;

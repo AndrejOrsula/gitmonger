@@ -11,7 +11,7 @@ use gitmonger_core::{
     ApplyOptions, Hunk, Plan, Timestamps, VerifyOptions, apply, check_repository, hunks, undo,
     verify,
 };
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -71,6 +71,12 @@ fn large_hunk_plan(repository: &GitRepository) -> Result<(Plan, usize)> {
 
 #[test]
 fn signed_hunk_intermediate_larger_than_endpoint_cap_verifies_and_undoes() -> Result {
+    if skip_without_host_tool(
+        "signed_hunk_intermediate_larger_than_endpoint_cap_verifies_and_undoes",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let repository = GitRepository::new()?;
     let (plan, endpoint_capacity) = large_hunk_plan(&repository)?;
     let base = plan.meta.base.as_str();
