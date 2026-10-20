@@ -119,6 +119,10 @@ pub(crate) const MAX_CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
 /// `.cargo` directories searched for configuration files for the gate host
 /// fingerprint: the working copy, its ancestors and `CARGO_HOME`.
 pub(crate) const MAX_CARGO_CONFIG_DIRECTORIES: usize = 256;
+/// Aggregate bytes of the names and values of the environment variables the
+/// gate host fingerprint digests: every `CARGO_*`, `RUSTC*` and `RUSTDOC*`
+/// variable and `RUSTFLAGS`. Above it the session reads and writes no notes.
+pub(crate) const MAX_BUILD_ENV_BYTES: usize = 1024 * 1024;
 /// Evidence entries in one gate-cache note.
 pub(crate) const MAX_GATE_EVIDENCE_ENTRIES: usize = 100_000;
 /// Source paths of one gate-cache evidence entry.
@@ -152,8 +156,8 @@ mod tests {
     use gitmonger_fixtures::docs::{binary_size, grouped, prose};
 
     use super::{
-        MAX_CARGO_CONFIG_BYTES, MAX_PROVENANCE_COMMITS, MAX_RUSTC_PROBE_OUTPUT_BYTES,
-        MAX_SCHEDULE_FILE_BYTES, RUSTC_PROBE_TIMEOUT,
+        MAX_BUILD_ENV_BYTES, MAX_CARGO_CONFIG_BYTES, MAX_PROVENANCE_COMMITS,
+        MAX_RUSTC_PROBE_OUTPUT_BYTES, MAX_SCHEDULE_FILE_BYTES, RUSTC_PROBE_TIMEOUT,
     };
 
     #[test]
@@ -176,8 +180,12 @@ mod tests {
                 binary_size(MAX_RUSTC_PROBE_OUTPUT_BYTES as u64)
             ),
             format!(
-                "configuration file exists but cannot be read or exceeds {},",
+                "configuration file exists but cannot be read, exceeds {} or cannot be parsed,",
                 binary_size(MAX_CARGO_CONFIG_BYTES)
+            ),
+            format!(
+                "if the names and values of those variables together exceed {},",
+                binary_size(MAX_BUILD_ENV_BYTES as u64)
             ),
             format!(
                 "Administrative refs are read at most {} per prefix, symbolic refs included.",

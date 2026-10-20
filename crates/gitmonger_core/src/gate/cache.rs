@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use super::process::{ProcessResult, ProcessStatus};
 use crate::limits::{
-    MAX_CAPTURE_BYTES, MAX_CARGO_CONFIG_BYTES, MAX_CARGO_CONFIG_DIRECTORIES,
+    MAX_BUILD_ENV_BYTES, MAX_CAPTURE_BYTES, MAX_CARGO_CONFIG_BYTES, MAX_CARGO_CONFIG_DIRECTORIES,
     MAX_GATE_EVIDENCE_ENTRIES, MAX_GATE_SOURCES_PER_EVIDENCE, MAX_GATE_TOTAL_SOURCES,
     MAX_RUSTC_PROBE_OUTPUT_BYTES, RUSTC_PROBE_TIMEOUT,
 };
@@ -32,21 +32,29 @@ pub const CACHE_VERSION: u32 = 3;
 /// Release and host recorded when the compiler is not installed.
 const ABSENT_COMPILER: &str = "absent";
 
-/// Environment variables covered by [`HostFingerprint::build_env_sha256`] in
-/// addition to every variable that starts with [`BUILD_ENV_PREFIX`].
-const BUILD_ENV_VARIABLES: [&str; 4] = [
-    "RUSTFLAGS",
-    "CARGO_ENCODED_RUSTFLAGS",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-];
+/// Name prefixes of the environment variables covered by
+/// [`HostFingerprint::build_env_sha256`]. Cargo reads every configuration key
+/// from a `CARGO_*` variable and also takes its home, network, registry and
+/// unstable settings from them; `RUSTC*` and `RUSTDOC*` variables select,
+/// wrap or configure the compiler and rustdoc.
+///
+/// No selected variable is excluded. Gitmonger cannot change its own
+/// environment: the workspace forbids `unsafe`, which `std::env::set_var`
+/// requires. The Cargo target-directory overrides of
+/// [`super::process::run_with_target_dir`] are set on the gate child only, so
+/// they never reach the environment this module reads.
+const BUILD_ENV_PREFIXES: [&str; 3] = ["CARGO_", "RUSTC", "RUSTDOC"];
 
-/// Prefix of the Cargo `build.*` configuration environment variables covered
-/// by [`HostFingerprint::build_env_sha256`].
-const BUILD_ENV_PREFIX: &str = "CARGO_BUILD_";
+/// Environment variable covered by [`HostFingerprint::build_env_sha256`] in
+/// addition to every variable that starts with one of [`BUILD_ENV_PREFIXES`].
+const BUILD_ENV_VARIABLE: &str = "RUSTFLAGS";
 
-/// Domain separator of the build-environment digest encoding.
-const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v1\0";
+/// Domain separator of the build-environment digest encoding. Version one
+/// covered only `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`,
+/// `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_*`; the new separator keeps the
+/// notes it fingerprinted from matching a wider environment that happens to
+/// select the same variables.
+const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v2\0";
 
 /// Separator between the variables and the Cargo configuration files in the
 /// build-environment digest encoding.
@@ -93,10 +101,11 @@ pub struct SourceEvidence {
 /// Toolchain and build environment under which a gate result was recorded.
 ///
 /// A note is honoured only when its fingerprint equals the current session's,
-/// so a verdict produced under one compiler release, host triple, set of
-/// build-flag variables or Cargo configuration is not reused where they
-/// differ. Files a Cargo configuration includes, `LD_PRELOAD`, locale and
-/// other tools are not covered.
+/// so a verdict produced under one compiler release, host triple, set of Cargo
+/// and compiler variables or Cargo configuration is not reused where they
+/// differ. A Cargo configuration file with an `include` key yields no
+/// fingerprint, because the files it includes are not digested. `LD_PRELOAD`,
+/// locale and other tools are not covered.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFingerprint {
@@ -104,11 +113,10 @@ pub struct HostFingerprint {
     pub rustc_release: String,
     /// Value of the `host:` line printed by `rustc -vV`.
     pub rustc_host: String,
-    /// Lowercase hexadecimal SHA-256 of the names and values of `RUSTFLAGS`,
-    /// `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`
-    /// and every `CARGO_BUILD_*` variable, sorted by name and value, followed
-    /// by the path and content digest of each Cargo configuration file in
-    /// Cargo's search order.
+    /// Lowercase hexadecimal SHA-256 of the names and values of `RUSTFLAGS`
+    /// and every variable whose name starts with `CARGO_`, `RUSTC` or
+    /// `RUSTDOC`, sorted by name and value, followed by the path and content
+    /// digest of each Cargo configuration file in Cargo's search order.
     pub build_env_sha256: String,
 }
 
@@ -161,19 +169,19 @@ pub enum FingerprintError {
         /// Key of the absent, repeated or invalid line.
         key: &'static str,
     },
-    /// The build environment could not be digested.
+    /// The build environment could not be digested or exceeds its bound.
     #[error("could not digest the build environment: {reason}")]
     Environment {
-        /// Resource or hashing failure.
+        /// Resource, bound or hashing failure.
         reason: String,
     },
     /// A Cargo configuration file exists but could not be read within its
-    /// bound.
-    #[error("could not read Cargo configuration `{path}`: {reason}")]
+    /// bound or parsed, or it includes other files.
+    #[error("could not fingerprint Cargo configuration `{path}`: {reason}")]
     CargoConfig {
         /// Configuration file path.
         path: String,
-        /// Read failure or exceeded bound.
+        /// Read or parse failure, exceeded bound or `include` key.
         reason: String,
     },
 }
@@ -193,18 +201,35 @@ pub enum FingerprintError {
 /// Returns an error when the compiler cannot run, is interrupted, does not exit
 /// successfully within the deadline, prints more than 4 KiB, or does not print
 /// exactly one valid `release:` and `host:` line, when the environment cannot
-/// be digested, or when a Cargo configuration file exists but cannot be read
-/// or exceeds 1 MiB. Callers must then treat every note as a cache miss. A
-/// compiler that is not installed is not an error: both fields read `absent`,
-/// so notes recorded without a compiler match only while it stays absent.
+/// be digested or the names and values of its `CARGO_*`, `RUSTC*`, `RUSTDOC*`
+/// and `RUSTFLAGS` variables exceed 1 MiB together, or when a Cargo
+/// configuration file exists but cannot be read, exceeds 1 MiB, is not valid
+/// UTF-8 TOML or has a top-level `include` key. Callers must then treat every
+/// note as a cache miss. A compiler that is not installed is not an error:
+/// both fields read `absent`, so notes recorded without a compiler match only
+/// while it stays absent.
 pub fn host_fingerprint(work_dir: &Path) -> Result<HostFingerprint, FingerprintError> {
+    fingerprint_host(work_dir, std::env::vars_os(), std::env::home_dir())
+}
+
+/// Fingerprint the host as [`host_fingerprint`] does, with `variables` as the
+/// environment and `home_dir` as the user's home directory.
+///
+/// The Cargo home and the compiler are read from the same selected variables
+/// the digest covers.
+pub(crate) fn fingerprint_host(
+    work_dir: &Path,
+    variables: impl IntoIterator<Item = (OsString, OsString)>,
+    home_dir: Option<PathBuf>,
+) -> Result<HostFingerprint, FingerprintError> {
     let environment = |error: io::Error| FingerprintError::Environment {
         reason: error.to_string(),
     };
-    let cargo_home = std::env::var_os("CARGO_HOME")
+    let selected = build_env_variables(variables)?;
+    let cargo_home = build_env_value(&selected, "CARGO_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".cargo")))
+        .or_else(|| home_dir.map(|home| home.join(".cargo")))
         .map(std::path::absolute)
         .transpose()
         .map_err(environment)?;
@@ -214,10 +239,10 @@ pub fn host_fingerprint(work_dir: &Path) -> Result<HostFingerprint, FingerprintE
         &work_dir.canonicalize().map_err(environment)?,
         cargo_home.as_deref(),
     )?;
-    let build_env_sha256 = build_env_digest(std::env::vars_os(), &configs)?;
+    let build_env_sha256 = build_env_digest(&selected, &configs)?;
     let program = rustc_program(
-        std::env::var_os("RUSTC"),
-        std::env::var_os("CARGO_BUILD_RUSTC"),
+        build_env_value(&selected, "RUSTC"),
+        build_env_value(&selected, "CARGO_BUILD_RUSTC"),
     );
     let (rustc_release, rustc_host) = probe_rustc(work_dir, &program, RUSTC_PROBE_TIMEOUT)?;
     Ok(HostFingerprint {
@@ -355,7 +380,8 @@ fn cargo_config_digests(
 }
 
 /// Digest one Cargo configuration file, or return `None` when no regular file
-/// exists at `path`.
+/// exists at `path`. A file that has, or may have, an `include` key is an
+/// error; see [`reject_include`].
 fn cargo_config_digest(path: &Path) -> Result<Option<String>, FingerprintError> {
     let failure = |reason: String| FingerprintError::CargoConfig {
         path: path.display().to_string(),
@@ -393,40 +419,111 @@ fn cargo_config_digest(path: &Path) -> Result<Option<String>, FingerprintError> 
     if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CARGO_CONFIG_BYTES) {
         return Err(oversized());
     }
+    reject_include(&contents).map_err(failure)?;
     gitmonger_vcs::hash::sha256([contents.as_slice()])
         .map(Some)
         .map_err(|error| failure(error.to_string()))
 }
 
-/// Digest the build-flag variables among `variables`, independent of order,
-/// and the Cargo configuration files in `configs`, in their search order.
+/// The top-level `include` key of a Cargo configuration file, if present.
+#[derive(Deserialize)]
+struct CargoConfigInclude {
+    include: Option<serde::de::IgnoredAny>,
+}
+
+/// Refuse a Cargo configuration file that has a top-level `include` key, or
+/// that cannot be parsed and so might have one.
 ///
-/// Each selected variable contributes its name and value, each prefixed with
-/// its length, after sorting by name and then value. Names are compared in
-/// upper case on Windows, where environment names are case-insensitive. Each
-/// configuration file then contributes its path and content digest, each
-/// prefixed with its length.
-fn build_env_digest(
+/// Cargo loads the files an `include` key names before the including file
+/// (behind `-Zconfig-include` until Cargo 1.93, stable since), relative to
+/// the including file and recursively. Their contents are not digested:
+/// mirroring every Cargo release's include forms, optional entries and nesting
+/// would let a release whose rules differ reuse a stale note, so an include
+/// disables the fingerprint instead. The parser is bounded by the file size
+/// and the TOML parser's recursion limit.
+fn reject_include(contents: &[u8]) -> Result<(), String> {
+    let text = std::str::from_utf8(contents).map_err(|error| {
+        format!("is not UTF-8, so an `include` key cannot be ruled out: {error}")
+    })?;
+    let keys = toml::from_str::<CargoConfigInclude>(text).map_err(|error| {
+        format!(
+            "is not valid TOML, so an `include` key cannot be ruled out: {}",
+            error.message()
+        )
+    })?;
+    if keys.include.is_some() {
+        return Err("has an `include` key; included files are not fingerprinted".to_owned());
+    }
+    Ok(())
+}
+
+/// Select the build-environment variables among `variables`, sorted by name
+/// and then value.
+///
+/// Names are compared in upper case on Windows, where environment names are
+/// case-insensitive.
+///
+/// # Errors
+///
+/// Fails when the selected names and values exceed [`MAX_BUILD_ENV_BYTES`]
+/// together, so the caller keeps no fingerprint, or cannot be reserved.
+fn build_env_variables(
     variables: impl IntoIterator<Item = (OsString, OsString)>,
-    configs: &[(PathBuf, String)],
-) -> Result<String, FingerprintError> {
+) -> Result<Vec<(OsString, OsString)>, FingerprintError> {
     let resources = || FingerprintError::Environment {
         reason: "could not reserve the build environment".to_owned(),
     };
+    let oversized = || FingerprintError::Environment {
+        reason: format!(
+            "the names and values of the `CARGO_*`, `RUSTC*`, `RUSTDOC*` and `RUSTFLAGS` \
+             variables exceed {MAX_BUILD_ENV_BYTES} bytes"
+        ),
+    };
     let mut selected = Vec::new();
+    let mut bytes = 0_usize;
     for (name, value) in variables {
         let name = if cfg!(windows) {
             name.to_ascii_uppercase()
         } else {
             name
         };
-        if is_build_env_variable(&name) {
-            selected.try_reserve(1).map_err(|_| resources())?;
-            selected.push((name, value));
+        if !is_build_env_variable(&name) {
+            continue;
         }
+        bytes = bytes
+            .checked_add(name.len())
+            .and_then(|total| total.checked_add(value.len()))
+            .filter(|total| *total <= MAX_BUILD_ENV_BYTES)
+            .ok_or_else(oversized)?;
+        selected.try_reserve(1).map_err(|_| resources())?;
+        selected.push((name, value));
     }
     selected.sort_unstable();
+    Ok(selected)
+}
 
+/// Return the value of the first variable named `name` in `selected`.
+fn build_env_value(selected: &[(OsString, OsString)], name: &str) -> Option<OsString> {
+    selected
+        .iter()
+        .find(|(candidate, _)| candidate == name)
+        .map(|(_, value)| value.clone())
+}
+
+/// Digest the `selected` build-environment variables, in the order
+/// [`build_env_variables`] sorts them, and the Cargo configuration files in
+/// `configs`, in their search order.
+///
+/// Each variable contributes its name and value, each prefixed with its
+/// length. Each configuration file then contributes its path and content
+/// digest, each prefixed with its length.
+fn build_env_digest(
+    selected: &[(OsString, OsString)],
+    configs: &[(PathBuf, String)],
+) -> Result<String, FingerprintError> {
+    let resources = || FingerprintError::Environment {
+        reason: "could not reserve the build environment".to_owned(),
+    };
     let mut encoded = Vec::new();
     append_bytes(&mut encoded, BUILD_ENV_DOMAIN).map_err(|()| resources())?;
     let pairs = selected
@@ -451,10 +548,10 @@ fn build_env_digest(
 
 fn is_build_env_variable(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
-    name.starts_with(BUILD_ENV_PREFIX.as_bytes())
-        || BUILD_ENV_VARIABLES
+    name == BUILD_ENV_VARIABLE.as_bytes()
+        || BUILD_ENV_PREFIXES
             .iter()
-            .any(|variable| name == variable.as_bytes())
+            .any(|prefix| name.starts_with(prefix.as_bytes()))
 }
 
 fn append_length_prefixed(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
@@ -756,9 +853,10 @@ mod tests {
     use std::ffi::OsString;
 
     use super::{
-        CACHE_VERSION, FingerprintError, HostFingerprint, MAX_CARGO_CONFIG_BYTES,
-        MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES, SourceEvidence, build_env_digest,
-        cargo_config_digests, decode, encode, new, parse_rustc_version, rustc_program, valid_hash,
+        CACHE_VERSION, FingerprintError, HostFingerprint, MAX_BUILD_ENV_BYTES,
+        MAX_CARGO_CONFIG_BYTES, MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES, SourceEvidence,
+        build_env_digest, build_env_variables, cargo_config_digests, decode, encode,
+        fingerprint_host, new, parse_rustc_version, rustc_program, valid_hash,
     };
     use crate::gate::process::{MAX_CAPTURE_BYTES, ProcessResult, ProcessStatus};
 
@@ -1119,7 +1217,7 @@ mod tests {
     }
 
     fn env_digest(variables: Vec<(OsString, OsString)>) -> Result<String, FingerprintError> {
-        build_env_digest(variables, &[])
+        build_env_digest(&build_env_variables(variables)?, &[])
     }
 
     /// The configuration files `work_dir` and `cargo_home` yield below
@@ -1167,7 +1265,7 @@ mod tests {
             std::fs::create_dir_all(&directory).expect("config directory");
             std::fs::write(directory.join(name), contents).expect("config file");
             let configs = configs_below(root.path(), &work_dir, Some(&cargo_home));
-            let digest = build_env_digest(Vec::new(), &configs).expect("digest");
+            let digest = build_env_digest(&[], &configs).expect("digest");
             assert!(valid_hash(&digest));
             assert!(
                 seen.insert(digest),
@@ -1246,8 +1344,11 @@ mod tests {
         unrelated.retain(|(name, _)| name != "HOME");
         unrelated.extend(variables(&[
             ("LD_PRELOAD", "/opt/lib.so"),
-            ("CARGO_TARGET_DIR", "/tmp/target"),
             ("LC_ALL", "C"),
+            ("CARGO", "/usr/bin/cargo"),
+            ("MY_RUSTFLAGS", "-g"),
+            ("XCARGO_HOME", "/tmp"),
+            ("RUSTFLAGS_EXTRA", "-g"),
         ]));
         assert_eq!(env_digest(unrelated).expect("digest"), digest);
 
@@ -1258,6 +1359,7 @@ mod tests {
             "RUSTC_WORKSPACE_WRAPPER",
             "CARGO_BUILD_JOBS",
             "CARGO_BUILD_RUSTC",
+            "CARGO_TARGET_DIR",
         ] {
             let mut changed = forward.clone();
             changed.retain(|(existing, _)| existing != name);
@@ -1272,6 +1374,181 @@ mod tests {
         assert_ne!(
             env_digest(Vec::new()).expect("digest"),
             env_digest(variables(&[("RUSTFLAGS", "")])).expect("digest"),
+        );
+    }
+
+    #[test]
+    fn every_cargo_rustc_and_rustdoc_variable_changes_the_digest() {
+        let base = variables(&[("RUSTFLAGS", "-g"), ("HOME", "/fixture/home")]);
+        let digest = env_digest(base.clone()).expect("digest");
+        let mut seen = BTreeSet::from([digest.clone()]);
+        for name in [
+            "CARGO_PROFILE_DEV_OPT_LEVEL",
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
+            "RUSTDOCFLAGS",
+            "CARGO_ENCODED_RUSTDOCFLAGS",
+            "CARGO_INCREMENTAL",
+            "CARGO_UNSTABLE_CONFIG_INCLUDE",
+            "CARGO_REGISTRIES_CRATES_IO_PROTOCOL",
+            "CARGO_NET_OFFLINE",
+            "CARGO_HOME",
+            "RUSTC",
+            "RUSTDOC",
+            "RUSTC_BOOTSTRAP",
+        ] {
+            for value in ["1", "2"] {
+                let mut changed = base.clone();
+                changed.push((OsString::from(name), OsString::from(value)));
+                let changed = env_digest(changed).expect("digest");
+                assert!(valid_hash(&changed));
+                assert!(
+                    seen.insert(changed),
+                    "{name}={value} did not change the digest"
+                );
+            }
+        }
+        assert_eq!(env_digest(base).expect("digest"), digest);
+    }
+
+    #[test]
+    fn version_one_build_env_digests_are_not_reproduced() {
+        // Digests the version-one encoding produced for these environments,
+        // which notes recorded before the wider variable set still carry.
+        for (environment, version_one) in [
+            (
+                Vec::new(),
+                "df5a3acb871fda01c247619798fd7c6fda14ad7c92402668a63ff1ca36141929",
+            ),
+            (
+                variables(&[("RUSTFLAGS", "-g")]),
+                "e23497ae2ed1a1cef19b02544a0b9ea351f68758d0e570a3048479edf76385ea",
+            ),
+        ] {
+            assert_ne!(env_digest(environment).expect("digest"), version_one);
+        }
+    }
+
+    #[test]
+    fn an_environment_over_its_bound_yields_no_fingerprint() {
+        let value = |length: usize| OsString::from("x".repeat(length));
+        let name = "RUSTFLAGS".len();
+        let at_bound = vec![(
+            OsString::from("RUSTFLAGS"),
+            value(MAX_BUILD_ENV_BYTES - name),
+        )];
+        assert_eq!(
+            build_env_variables(at_bound).expect("at the bound").len(),
+            1
+        );
+        let over = |length: usize| {
+            vec![
+                (OsString::from("RUSTFLAGS"), value(length)),
+                (OsString::from("CARGO_PROFILE_DEV_OPT_LEVEL"), value(1)),
+            ]
+        };
+        let fits = MAX_BUILD_ENV_BYTES - name - "CARGO_PROFILE_DEV_OPT_LEVEL".len() - 1;
+        assert_eq!(
+            build_env_variables(over(fits)).expect("at the bound").len(),
+            2
+        );
+        let error = build_env_variables(over(fits + 1)).expect_err("one byte over the bound");
+        assert!(
+            matches!(&error, FingerprintError::Environment { reason }
+                if reason.contains(&MAX_BUILD_ENV_BYTES.to_string())),
+            "{error:?}"
+        );
+        let unrelated = vec![
+            (OsString::from("HOME"), value(MAX_BUILD_ENV_BYTES + 1)),
+            (OsString::from("RUSTFLAGS"), value(1)),
+        ];
+        assert_eq!(build_env_variables(unrelated).expect("unrelated").len(), 1);
+
+        // The bound fails the whole fingerprint before any compiler runs.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let error = fingerprint_host(directory.path(), over(fits + 1), None)
+            .expect_err("over-bound environment");
+        assert!(
+            matches!(error, FingerprintError::Environment { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn a_cargo_config_that_may_include_files_yields_no_fingerprint() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let work_dir = root.path().join("project");
+        let config_dir = work_dir.join(".cargo");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(config_dir.join("shared.toml"), "[build]\njobs = 1\n")
+            .expect("included file");
+        for (name, contents, reason) in [
+            (
+                "config.toml",
+                "include = [\"shared.toml\"]\n",
+                "`include` key",
+            ),
+            (
+                "config.toml",
+                "include = \"shared.toml\"\n",
+                "`include` key",
+            ),
+            (
+                "config.toml",
+                "include = [{ path = \"shared.toml\", optional = true }]\n[build]\njobs = 2\n",
+                "`include` key",
+            ),
+            ("config.toml", "\"\\u0069nclude\" = []\n", "`include` key"),
+            ("config.toml", "'include' = []\n", "`include` key"),
+            ("config", "include = [\"shared.toml\"]\n", "`include` key"),
+            ("config.toml", "[build\n", "not valid TOML"),
+        ] {
+            let path = config_dir.join(name);
+            std::fs::write(&path, contents).expect("config file");
+            let outcome = cargo_config_digests(&work_dir, None);
+            std::fs::remove_file(&path).expect("remove config");
+            let error = outcome.expect_err(contents);
+            assert!(
+                matches!(&error, FingerprintError::CargoConfig { path: reported, reason: why }
+                    if reported.ends_with(name) && why.contains(reason)),
+                "{contents}: {error:?}"
+            );
+        }
+
+        let path = config_dir.join("config.toml");
+        std::fs::write(&path, b"a = \"\xff\"\n").expect("non-UTF-8 config");
+        let error = cargo_config_digests(&work_dir, None).expect_err("non-UTF-8 config");
+        assert!(
+            matches!(&error, FingerprintError::CargoConfig { reason, .. }
+                if reason.contains("not UTF-8")),
+            "{error:?}"
+        );
+        std::fs::write(&path, "[alias]\ninclude = \"build\"\n[build]\njobs = 1\n")
+            .expect("nested include key");
+        assert_eq!(configs_below(root.path(), &work_dir, None).len(), 1);
+        std::fs::remove_file(&path).expect("remove config");
+
+        // The Cargo home comes from the environment the fingerprint digests.
+        let cargo_home = root.path().join("cargo-home");
+        std::fs::create_dir_all(&cargo_home).expect("Cargo home");
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            "include = [\"other.toml\"]\n",
+        )
+        .expect("Cargo home config");
+        let error = fingerprint_host(
+            &work_dir,
+            vec![(
+                OsString::from("CARGO_HOME"),
+                cargo_home.clone().into_os_string(),
+            )],
+            None,
+        )
+        .expect_err("included Cargo home config");
+        assert!(
+            matches!(&error, FingerprintError::CargoConfig { path, reason }
+                if path.starts_with(&cargo_home.display().to_string())
+                    && reason.contains("`include` key")),
+            "{error:?}"
         );
     }
 

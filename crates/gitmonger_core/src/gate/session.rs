@@ -675,7 +675,16 @@ fn check_branch<B: VcsBackend>(backend: &B, original: &CheckoutState) -> Result<
 /// Fingerprint the host for this session's cache, or report why the cache is
 /// disabled. The gates run either way.
 fn session_host(work_dir: &Path, report: &mut GateReport) -> Option<cache::HostFingerprint> {
-    match cache::host_fingerprint(work_dir) {
+    usable_host(cache::host_fingerprint(work_dir), report)
+}
+
+/// Keep a host fingerprint for the session's cache, or report why it failed
+/// and disable the cache.
+fn usable_host(
+    fingerprint: Result<cache::HostFingerprint, cache::FingerprintError>,
+    report: &mut GateReport,
+) -> Option<cache::HostFingerprint> {
+    match fingerprint {
         Ok(host) => Some(host),
         Err(error) => {
             push_finding(
@@ -1045,8 +1054,10 @@ mod tests {
     use std::fs;
     use std::sync::{Arc, Barrier};
 
-    use super::cache_covers_paths;
-    use crate::gate::cache::SourceEvidence;
+    use super::{GateReport, cache_covers_paths, usable_host};
+    use crate::Severity;
+    use crate::gate::cache::{self, SourceEvidence};
+    use crate::limits::MAX_BUILD_ENV_BYTES;
 
     #[test]
     fn rust_cache_coverage_is_specific_to_requested_paths() {
@@ -1070,6 +1081,35 @@ mod tests {
             &evidence,
             &["crates/b/src/orphan.rs".into()]
         ));
+    }
+
+    #[test]
+    fn an_over_bound_build_environment_disables_the_session_cache() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let environment = [
+            ("RUSTFLAGS", "x".repeat(MAX_BUILD_ENV_BYTES)),
+            ("CARGO_PROFILE_DEV_OPT_LEVEL", "3".to_owned()),
+        ]
+        .map(|(name, value)| (name.into(), value.into()));
+        let mut report = GateReport::default();
+        let host = usable_host(
+            cache::fingerprint_host(directory.path(), environment, None),
+            &mut report,
+        );
+        assert_eq!(host, None);
+        let [finding] = report.findings.as_slice() else {
+            panic!("one finding expected: {:?}", report.findings);
+        };
+        assert_eq!(finding.code, "gate.cache_read");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert!(
+            finding
+                .message
+                .contains("gate cache disabled for this session")
+                && finding.message.contains(&MAX_BUILD_ENV_BYTES.to_string()),
+            "{}",
+            finding.message
+        );
     }
 
     #[test]

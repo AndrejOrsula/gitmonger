@@ -66,6 +66,14 @@ could notice.
 - Python import probes put the repository's `src` directory, when present,
   on the import path after the repository root, so `src`-layout packages that
   import themselves by absolute name are no longer reported unresolved.
+- Gate-cache notes are keyed by every `CARGO_*`, `RUSTC*` and `RUSTDOC*`
+  environment variable and `RUSTFLAGS`, among them `CARGO_PROFILE_*`,
+  `CARGO_TARGET_<triple>_*`, `RUSTDOCFLAGS`, `CARGO_HOME` and `RUSTC`, so
+  changing one reruns the gate instead of reusing a stale pass. A Cargo
+  configuration file with an `include` key or that cannot be parsed, or more
+  than 1 MiB of those variables, disables the cache for the session with a
+  `gate.cache_read` warning; notes recorded under the earlier fingerprint
+  become misses.
 
 ### Security
 

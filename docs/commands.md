@@ -388,30 +388,34 @@ indefinitely.
 
 Gate notes are host-scoped. Each note records the `release:` and `host:`
 lines of `rustc -vV` and a SHA-256 digest of the sorted names and values of
-`RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`,
-`RUSTC_WORKSPACE_WRAPPER` and every `CARGO_BUILD_*` variable in gitmonger's
-environment, together with the path and contents of every Cargo configuration
-file Cargo reads from the repository root: `.cargo/config.toml` and
-`.cargo/config` in that directory and each ancestor, then in `CARGO_HOME`
-(default `~/.cargo`). A note is honoured only under the same fingerprint;
-notes from another fingerprint and version-two notes are cache misses, so
-those gates rerun. The compiler is `RUSTC`, else `CARGO_BUILD_RUSTC`, else
-`rustc`; it runs once per gated session from the repository root, with a
-10-second limit and 4 KiB output captures. A compiler that is not installed
-records `absent` for both lines, so hosts without Rust keep the cache for other
-gates. If the compiler fails, times out or does not print each line once, or a
-configuration file exists but cannot be read or exceeds 1 MiB, the session
-reads and writes no notes and reports a `gate.cache_read` warning; the gates
-still run.
+`RUSTFLAGS` and every variable in gitmonger's environment whose name starts
+with `CARGO_`, `RUSTC` or `RUSTDOC`, such as `CARGO_PROFILE_*`,
+`CARGO_TARGET_<triple>_*`, `CARGO_HOME`, `RUSTC_WRAPPER` and `RUSTDOCFLAGS`,
+together with the path and contents of every Cargo configuration file Cargo
+reads from the repository root: `.cargo/config.toml` and `.cargo/config` in
+that directory and each ancestor, then in `CARGO_HOME` (default `~/.cargo`).
+A note is honoured only under the same fingerprint; notes from another
+fingerprint and version-two notes are cache misses, so those gates rerun. The
+compiler is `RUSTC`, else `CARGO_BUILD_RUSTC`, else `rustc`; it runs once per
+gated session from the repository root, with a 10-second limit and 4 KiB
+output captures. A compiler that is not installed records `absent` for both
+lines, so hosts without Rust keep the cache for other gates. If the compiler
+fails, times out or does not print each line once, if the names and values of
+those variables together exceed 1 MiB, or if a configuration file exists but
+cannot be read, exceeds 1 MiB or cannot be parsed, or has a top-level
+`include` key, the session reads and writes no notes and reports a
+`gate.cache_read` warning; the gates still run. Files that a configuration
+includes are not part of the fingerprint, so any `include` key turns the cache
+off rather than risk a stale pass.
 
 **Host environment.** Gate subprocesses inherit gitmonger's environment and
 the host's tool configuration. Flags from a global `~/.cargo/config.toml`, such
 as `-Ctarget-cpu=native` or a `mold` linker, `RUSTC_WRAPPER` (for example
 `sccache`), `LD_PRELOAD` and locale variables such as `LANG` and `LC_ALL` all
-reach gate subprocesses and can change their results. Files that a Cargo
-configuration includes, `LD_PRELOAD` and locale are not part of the
-fingerprint. When the host differs from CI, launch gitmonger without
-`LD_PRELOAD` and bypass the cache:
+reach gate subprocesses and can change their results. `LD_PRELOAD`, locale and
+other variables outside the prefixes above are not part of the fingerprint.
+When the host differs from CI, launch gitmonger without `LD_PRELOAD` and
+bypass the cache:
 
 ```console
 env -u LD_PRELOAD gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
