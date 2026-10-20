@@ -14,7 +14,8 @@ use thiserror::Error as ThisError;
 
 use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeDiffBounds, TreeEntry};
 use crate::limits::{
-    MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES, MAX_TAG_DEPTH, TREE_DIFF_BOUNDS,
+    MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES, MAX_PUBLICATION_COMMITS,
+    MAX_REMOTE_REFS, MAX_TAG_DEPTH, TREE_DIFF_BOUNDS,
 };
 use crate::{CheckoutState, Dirty, OperationLock};
 
@@ -327,6 +328,16 @@ fn resource_error(message: impl Into<String>) -> BackendError {
     BackendError::new("repo.resources", message)
 }
 
+/// Whether `name` is a commit signature header, `gpgsig` or `gpgsig-sha256`,
+/// compared ASCII case-insensitively as core compares it.
+///
+/// Every write path that drops, admits, counts or compares signature headers
+/// uses this one predicate, so a mixed-case name from decoded source headers
+/// or [`CommitSpec::extra_headers`] is never kept beside a fresh signature.
+fn is_signature_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("gpgsig") || name.eq_ignore_ascii_case("gpgsig-sha256")
+}
+
 /// Reject a commit whose known text alone exceeds [`MAX_COMMIT_BYTES`], before
 /// it is copied into a commit object, serialized or handed to a signer.
 fn ensure_commit_input(spec: &CommitSpec) -> Result<(), BackendError> {
@@ -336,7 +347,7 @@ fn ensure_commit_input(spec: &CommitSpec) -> Result<(), BackendError> {
     let headers = spec
         .extra_headers
         .iter()
-        .filter(|(name, _)| name != "gpgsig" && name != "gpgsig-sha256")
+        .filter(|(name, _)| !is_signature_header(name))
         .flat_map(|(name, value)| [name.len(), value.len()]);
     let bytes = std::iter::once(spec.message.len())
         .chain(identities)
@@ -862,10 +873,10 @@ impl Writer {
 mod tests {
     use super::backend::parse_signature_status;
     use super::{
-        CommitSpec, SignMode, Storage, TreeDiffBounds, TreeEntry, VcsBackend, Writer,
-        serialized_tree_entry_bytes,
+        CommitSpec, RefValue, SignMode, Storage, TreeDiffBounds, TreeEntry, VcsBackend, Writer,
+        is_signature_header, serialized_tree_entry_bytes,
     };
-    use gitmonger_fixtures::GitRepository;
+    use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
@@ -923,6 +934,12 @@ mod tests {
             assert!(result.is_ok(), "{result:?}");
             return;
         }
+        if skip_without_host_tool(
+            "gix_and_git_subprocesses_read_the_same_config_sources",
+            &["ssh-keygen"],
+        ) {
+            return;
+        }
 
         let result = (|| -> Result<(), Box<dyn Error>> {
             let repository = GitRepository::new()?;
@@ -932,20 +949,10 @@ mod tests {
 
             let home = tempdir()?;
             let key = home.path().join("signing-key");
-            let generated = match Command::new("ssh-keygen")
+            let generated = Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
                 .arg(&key)
-                .output()
-            {
-                Ok(output) => output,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!(
-                        "skipped custom config signing regression: ssh-keygen is unavailable"
-                    );
-                    return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            };
+                .output()?;
             if !generated.status.success() {
                 return Err(format!(
                     "ssh-keygen failed: {}",
@@ -1284,6 +1291,170 @@ mod tests {
         assert_eq!(
             serialized_tree_entry_bytes("tree", "a", &custom).expect("custom size"),
             33
+        );
+    }
+
+    #[test]
+    fn signature_headers_match_ascii_case_insensitively() {
+        for name in [
+            "gpgsig",
+            "GPGSIG",
+            "GpgSig",
+            "gpgsig-sha256",
+            "GpgSig-SHA256",
+        ] {
+            assert!(is_signature_header(name), "{name}");
+        }
+        for name in [
+            "",
+            "gpgsi",
+            "gpgsig-sha1",
+            "gpgsig ",
+            "mergetag",
+            "encoding",
+        ] {
+            assert!(!is_signature_header(name), "{name}");
+        }
+    }
+
+    /// Write a commit with `parents` whose committer time is `seconds`.
+    fn dated_commit(writer: &Writer, parents: &[gix::ObjectId], seconds: i64) -> gix::ObjectId {
+        let signature = gix::actor::Signature {
+            name: "Fixture".into(),
+            email: "fixture@example.invalid".into(),
+            time: gix::date::Time { seconds, offset: 0 },
+        };
+        writer
+            .repo
+            .write_object(gix::objs::Commit {
+                tree: gix::ObjectId::empty_tree(writer.repo.object_hash()),
+                parents: parents.iter().copied().collect(),
+                author: signature.clone(),
+                committer: signature,
+                encoding: None,
+                message: format!("commit at {seconds}\n").into(),
+                extra_headers: Vec::new(),
+            })
+            .expect("commit")
+            .detach()
+    }
+
+    fn remote_refs(tips: &[gix::ObjectId]) -> Vec<RefValue> {
+        tips.iter()
+            .enumerate()
+            .map(|(index, tip)| RefValue {
+                name: format!("refs/remotes/origin/r{index:02}"),
+                oid: tip.to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn publication_search_matches_reachability_under_clock_skew() {
+        let repository = GitRepository::new().expect("repository");
+        let writer = Writer::open(repository.path(), Storage::Memory).expect("writer");
+        // A deterministic DAG of 80 commits with up to three parents each and
+        // committer times that often run backwards along an edge.
+        let mut state = 0x9e37_79b9_u64;
+        let mut next = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).expect("31-bit value") % bound
+        };
+        let mut commits = Vec::new();
+        let mut ancestors: Vec<BTreeSet<usize>> = Vec::new();
+        for index in 0..80 {
+            let mut parents = BTreeSet::new();
+            if index > 0 {
+                for _ in 0..=next(3) {
+                    parents.insert(index - 1 - next(index.min(12)));
+                }
+            }
+            let mut history = BTreeSet::new();
+            for parent in &parents {
+                history.insert(*parent);
+                history.extend(ancestors[*parent].iter().copied());
+            }
+            let parent_ids = parents
+                .iter()
+                .map(|parent| commits[*parent])
+                .collect::<Vec<_>>();
+            let seconds = 1_700_000_000 + i64::try_from(next(1_000)).expect("small time");
+            commits.push(dated_commit(&writer, &parent_ids, seconds));
+            ancestors.push(history);
+        }
+        let tip_indices = [79, 77, 70, 64, 50, 41, 33, 20, 9, 0];
+        let tips = tip_indices.map(|index| commits[index]);
+        for (target, id) in commits.iter().enumerate() {
+            let expected = tip_indices
+                .iter()
+                .enumerate()
+                .filter(|(_, tip)| **tip == target || ancestors[**tip].contains(&target))
+                .map(|(order, _)| format!("refs/remotes/origin/r{order:02}"))
+                .collect::<Vec<_>>();
+            let actual = writer
+                .remote_refs_containing(*id, remote_refs(&tips), 10_000)
+                .expect("publication search");
+            assert_eq!(actual, expected, "target c{target}");
+        }
+    }
+
+    #[test]
+    fn publication_walk_stops_near_the_target_and_fails_closed() {
+        let repository = GitRepository::new().expect("repository");
+        let writer = Writer::open(repository.path(), Storage::Memory).expect("writer");
+        let mut chain = vec![dated_commit(&writer, &[], 1_700_000_000)];
+        for index in 1..300 {
+            let parent = chain[index - 1];
+            chain.push(dated_commit(
+                &writer,
+                &[parent],
+                1_700_000_000 + i64::try_from(index).expect("small index"),
+            ));
+        }
+        let local = dated_commit(&writer, &[chain[299]], 1_700_001_000);
+        let main = remote_refs(&[chain[299]]);
+
+        // The remote tip is the target's parent: one commit decides it.
+        assert_eq!(
+            writer
+                .remote_refs_containing(local, main.clone(), 1)
+                .expect("one commit fits"),
+            [] as [String; 0]
+        );
+        // A published target is found by walking down to it, not to the root.
+        assert_eq!(
+            writer
+                .remote_refs_containing(chain[250], main.clone(), 60)
+                .expect("the walk to the target fits"),
+            ["refs/remotes/origin/r00"]
+        );
+        // A tip that left the main line at its root commit leaves the
+        // target's whole ancestry to mark; a bound below it refuses instead
+        // of reporting the target unpublished.
+        let fork = dated_commit(&writer, &[chain[0]], 1_700_002_000);
+        let both = remote_refs(&[chain[299], fork]);
+        assert_eq!(
+            writer
+                .remote_refs_containing(local, both.clone(), 400)
+                .expect("the whole history fits"),
+            [] as [String; 0]
+        );
+        let error = writer
+            .remote_refs_containing(local, both, 100)
+            .expect_err("an incomplete walk must not report unpublished");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(
+            error.message(),
+            "the publication check exceeds 100 commits of history under `refs/remotes/`; it \
+             cannot prove the target unpublished"
+        );
+        assert_eq!(
+            writer
+                .remote_refs_containing(chain[299], main, 1)
+                .expect("a tip equal to the target marks only its parent"),
+            ["refs/remotes/origin/r00"]
         );
     }
 

@@ -4,13 +4,15 @@
 
 use std::collections::BTreeSet;
 use std::error::Error as StdError;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use gitmonger_vcs::{
-    BackendError, CommitRecord, CommitSpec, RefEdit, SignMode, Storage, VcsBackend, Writer,
+    BackendError, CommitRecord, CommitSpec, HunkEdit, RefEdit, SignMode, Storage, VcsBackend,
+    Writer,
 };
 use tempfile::{NamedTempFile, TempDir, tempdir};
 
@@ -18,6 +20,13 @@ type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
 
 /// The commit-object size the writer's own reads accept.
 const COMMIT_LIMIT: u64 = 16 * 1024 * 1024;
+/// The remote-tracking references one publication check lists.
+const REMOTE_REF_LIMIT: usize = 65_536;
+/// The tree-object size replay loads.
+const TREE_LIMIT: u64 = 16 * 1024 * 1024;
+/// The paths, and bytes of path text, one replay tree build accepts.
+const REPLAY_PATH_LIMIT: usize = 1_000_000;
+const REPLAY_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 fn fixture_with_file_changes() -> Result<(GitRepository, String, String)> {
     let repository = GitRepository::new()?;
@@ -348,6 +357,12 @@ fn unsigned_commit_preserves_extra_headers_and_encoding() {
 
 #[test]
 fn writer_signing_modes_create_readable_good_ssh_signatures() {
+    if skip_without_host_tool(
+        "writer_signing_modes_create_readable_good_ssh_signatures",
+        &["ssh-keygen"],
+    ) {
+        return;
+    }
     let result = (|| -> Result {
         let (repository, _base, target) = fixture_with_file_changes()?;
         let _signing_home = configure_ssh_signer(&repository)?;
@@ -428,6 +443,12 @@ fn open_reports_missing_repository_with_stable_code() {
 
 #[test]
 fn signing_ignores_ambient_repository_and_object_redirects() {
+    if skip_without_host_tool(
+        "signing_ignores_ambient_repository_and_object_redirects",
+        &["ssh-keygen"],
+    ) {
+        return;
+    }
     let result: Result = (|| {
         let (repository, _, target) = fixture_with_file_changes()?;
         let _keys = configure_ssh_signer(&repository)?;
@@ -538,6 +559,12 @@ fn unsigned_commit_writes_stop_at_the_read_limit() {
 
 #[test]
 fn signed_commit_writes_count_the_signature_against_the_read_limit() {
+    if skip_without_host_tool(
+        "signed_commit_writes_count_the_signature_against_the_read_limit",
+        &["ssh-keygen"],
+    ) {
+        return;
+    }
     let result: Result = (|| {
         let (repository, _, target) = fixture_with_file_changes()?;
         let _signing_home = configure_ssh_signer(&repository)?;
@@ -817,6 +844,387 @@ fn annotated_tag_depth_is_bounded_for_reads_and_inspection() {
                 .code(),
             "repo.resources"
         );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// Run Git with `input` on stdin and return its stdout.
+fn git_with_input(repository: &GitRepository, args: &[&str], input: &[u8]) -> Result<String> {
+    let mut child = repository
+        .command()
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .ok_or("git stdin was not piped")?
+        .write_all(input)?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+/// Write a commit object with any number of parents through Git.
+fn write_commit_with_parents(
+    repository: &GitRepository,
+    tree: &str,
+    parents: &[&str],
+    message: &str,
+) -> Result<String> {
+    let identity = "Fixture Author <fixture@example.invalid> 1700000000 +0000";
+    let mut body = format!("tree {tree}\n");
+    for parent in parents {
+        writeln!(body, "parent {parent}")?;
+    }
+    write!(
+        body,
+        "author {identity}\ncommitter {identity}\n\n{message}\n"
+    )?;
+    Ok(git_with_input(
+        repository,
+        &["hash-object", "-t", "commit", "-w", "--stdin"],
+        body.as_bytes(),
+    )?
+    .trim()
+    .to_owned())
+}
+
+#[test]
+fn published_lists_exactly_the_remote_refs_that_contain_the_target() {
+    let result: Result = (|| {
+        let (repository, base, target) = fixture_with_file_changes()?;
+        let tree = repository.tree_oid(&base)?;
+        let side = write_commit_with_parents(&repository, &tree, &[&base], "side")?;
+        // The first parent's history misses the target; the second has it.
+        let merged = write_commit_with_parents(&repository, &tree, &[&side, &target], "merge")?;
+        for (name, oid) in [
+            ("refs/remotes/origin/main", &target),
+            ("refs/remotes/origin/side", &side),
+            ("refs/remotes/origin/merged", &merged),
+            ("refs/remotes/upstream/old", &base),
+        ] {
+            repository.git(&["update-ref", name, oid])?;
+        }
+        repository.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ])?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        assert_eq!(
+            writer.published(&target, "refs/heads/main")?.remote_refs,
+            ["refs/remotes/origin/main", "refs/remotes/origin/merged"]
+        );
+        assert_eq!(
+            writer.published(&base, "refs/heads/main")?.remote_refs,
+            [
+                "refs/remotes/origin/main",
+                "refs/remotes/origin/merged",
+                "refs/remotes/origin/side",
+                "refs/remotes/upstream/old",
+            ]
+        );
+        assert_eq!(
+            writer.published(&merged, "refs/heads/main")?.remote_refs,
+            ["refs/remotes/origin/merged"]
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn published_treats_shallow_commits_as_history_roots() {
+    let result: Result = (|| {
+        let (origin, base, target) = fixture_with_file_changes()?;
+        let clone = GitRepository::new()?;
+        let source = origin.path().to_str().ok_or("origin path is not UTF-8")?;
+        clone.git(&[
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            source,
+            "main:refs/remotes/origin/main",
+        ])?;
+        // The shallow boundary's parent is absent from the clone.
+        if clone.git(&["cat-file", "-e", &base]).is_ok() {
+            return Err("the shallow fetch copied the base commit".into());
+        }
+        let tree = clone.tree_oid(&target)?;
+        let local = write_commit_with_parents(&clone, &tree, &[&target], "local")?;
+        let writer = Writer::open(clone.path(), Storage::Memory)?;
+        assert_eq!(
+            writer.published(&local, "refs/heads/main")?.remote_refs,
+            [] as [String; 0]
+        );
+        assert_eq!(
+            writer.published(&target, "refs/heads/main")?.remote_refs,
+            ["refs/remotes/origin/main"]
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn published_refuses_more_remote_refs_than_the_limit() {
+    let result: Result = (|| {
+        let (repository, base, target) = fixture_with_file_changes()?;
+        let mut input = String::new();
+        for index in 0..REMOTE_REF_LIMIT {
+            writeln!(input, "create refs/remotes/origin/branch-{index:05} {base}")?;
+        }
+        git_with_input(&repository, &["update-ref", "--stdin"], input.as_bytes())?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        assert_eq!(
+            writer.published(&target, "refs/heads/main")?.remote_refs,
+            [] as [String; 0]
+        );
+        assert_eq!(
+            writer
+                .published(&base, "refs/heads/main")?
+                .remote_refs
+                .len(),
+            REMOTE_REF_LIMIT
+        );
+
+        // A symbolic reference counts toward the limit too.
+        repository.git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/branch-00000",
+        ])?;
+        let writer = Writer::open(repository.path(), Storage::Memory)?;
+        let error = writer
+            .published(&target, "refs/heads/main")
+            .expect_err("one reference beyond the limit must refuse");
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(
+            error.message(),
+            format!(
+                "more than {REMOTE_REF_LIMIT} references exist under `refs/remotes/`; the limit \
+                 is {REMOTE_REF_LIMIT}"
+            )
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn tree_builds_check_tree_headers_before_loading() {
+    let result: Result = (|| {
+        let (repository, base, target) = fixture_with_file_changes()?;
+        let base_tree = repository.tree_oid(&base)?;
+        let target_tree = repository.tree_oid(&target)?;
+        // A loose tree whose header declares one byte beyond the limit; its
+        // body is too short to load, so only a header check can refuse it.
+        let oversized = "0123456789012345678901234567890123456789";
+        write_loose_object(
+            &repository,
+            oversized,
+            format!("tree {}\0short", TREE_LIMIT + 1).as_bytes(),
+        )?;
+        let nested = git_with_input(
+            &repository,
+            &["mktree", "--missing"],
+            format!("040000 tree {oversized}\tdir\n").as_bytes(),
+        )?;
+        let nested = nested.trim();
+        let paths = ["changed.txt".to_owned()];
+        let hunk = HunkEdit {
+            path: "added.txt".to_owned(),
+            mode: 0o100_644,
+            bytes: Some(b"added\n".to_vec()),
+        };
+        let mut writer = Writer::open(repository.path(), Storage::Memory)?;
+        for (role, result) in [
+            (
+                "base tree",
+                writer.build_tree(oversized, &target_tree, &paths),
+            ),
+            (
+                "target tree",
+                writer.build_tree(&base_tree, oversized, &paths),
+            ),
+            (
+                "base tree",
+                writer.build_tree_with_hunks(
+                    oversized,
+                    &target_tree,
+                    &paths,
+                    std::slice::from_ref(&hunk),
+                ),
+            ),
+            (
+                "target tree",
+                writer.build_tree_with_hunks(
+                    &base_tree,
+                    oversized,
+                    &paths,
+                    std::slice::from_ref(&hunk),
+                ),
+            ),
+            (
+                "subtree",
+                writer.build_tree(nested, &target_tree, &["dir/file.txt".to_owned()]),
+            ),
+        ] {
+            let error = result.expect_err("an oversized tree must be refused");
+            assert_eq!(error.code(), "repo.resources", "{error}");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "{role} `{oversized}` has {} bytes; limit is {TREE_LIMIT} bytes",
+                    TREE_LIMIT + 1
+                )
+            );
+        }
+        // A path through a blob ends the lookup without loading the blob.
+        let error = writer
+            .build_tree(&base_tree, &target_tree, &["keep.txt/child".to_owned()])
+            .expect_err("a path below a blob conflicts");
+        assert_eq!(error.code(), "replay.path_conflict", "{error}");
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn tree_builds_refuse_paths_beyond_the_replay_budget() {
+    let result: Result = (|| {
+        let (repository, base, target) = fixture_with_file_changes()?;
+        let base_tree = repository.tree_oid(&base)?;
+        let target_tree = repository.tree_oid(&target)?;
+        let mut writer = Writer::open(repository.path(), Storage::Memory)?;
+        let count_error = format!("replay names more than {REPLAY_PATH_LIMIT} paths");
+        let bytes_error = format!("replay paths exceed {REPLAY_PATH_BYTES} bytes of path text");
+
+        let mut paths = vec!["changed.txt".to_owned(); REPLAY_PATH_LIMIT];
+        let hunk = HunkEdit {
+            path: "added.txt".to_owned(),
+            mode: 0o100_644,
+            bytes: Some(b"added\n".to_vec()),
+        };
+        let error = writer
+            .build_tree_with_hunks(
+                &base_tree,
+                &target_tree,
+                &paths,
+                std::slice::from_ref(&hunk),
+            )
+            .expect_err("paths and hunk edits together exceed the count");
+        assert_eq!(error.code(), "repo.resources", "{error}");
+        assert_eq!(error.message(), count_error);
+        paths.push("changed.txt".to_owned());
+        let error = writer
+            .build_tree(&base_tree, &target_tree, &paths)
+            .expect_err("paths exceed the count");
+        assert_eq!(error.code(), "repo.resources", "{error}");
+        assert_eq!(error.message(), count_error);
+        drop(paths);
+
+        let long = vec!["a".repeat(REPLAY_PATH_BYTES + 1)];
+        let error = writer
+            .build_tree(&base_tree, &target_tree, &long)
+            .expect_err("path text exceeds the bytes");
+        assert_eq!(error.code(), "repo.resources", "{error}");
+        assert_eq!(error.message(), bytes_error);
+        drop(long);
+        let long_hunk = HunkEdit {
+            path: "a".repeat(REPLAY_PATH_BYTES),
+            ..hunk
+        };
+        let error = writer
+            .build_tree_with_hunks(
+                &base_tree,
+                &target_tree,
+                &["b".to_owned()],
+                std::slice::from_ref(&long_hunk),
+            )
+            .expect_err("path and hunk text together exceed the bytes");
+        assert_eq!(error.code(), "repo.resources", "{error}");
+        assert_eq!(error.message(), bytes_error);
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn commits_drop_mixed_case_signature_headers_from_bytes_and_output() {
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let source = writer.read_commit(&target)?;
+        let mut spec = signed_spec(&source, SignMode::Off);
+        spec.extra_headers = vec![
+            ("x-gitmonger".to_owned(), b"kept".to_vec()),
+            ("GpgSig".to_owned(), b"stale".to_vec()),
+            // Larger than a commit object may be: dropped headers do not count.
+            (
+                "GPGSIG-SHA256".to_owned(),
+                vec![b'x'; usize::try_from(COMMIT_LIMIT)? + 1],
+            ),
+        ];
+        let oid = writer.commit(&spec)?;
+        assert_eq!(
+            writer.read_commit(&oid)?.extra_headers,
+            [("x-gitmonger".to_owned(), b"kept".to_vec())]
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn signing_modes_replace_mixed_case_signature_headers() {
+    if skip_without_host_tool(
+        "signing_modes_replace_mixed_case_signature_headers",
+        &["ssh-keygen"],
+    ) {
+        return;
+    }
+    let result: Result = (|| {
+        let (repository, _, target) = fixture_with_file_changes()?;
+        let _signing_home = configure_ssh_signer(&repository)?;
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let source = writer.read_commit(&target)?;
+        for mode in [SignMode::Native, SignMode::GitBinary] {
+            let mut spec = signed_spec(&source, mode);
+            spec.extra_headers = vec![
+                ("GpgSig".to_owned(), b"stale".to_vec()),
+                ("gpgSIG-sha256".to_owned(), b"stale".to_vec()),
+            ];
+            let oid = writer.commit(&spec)?;
+            let record = writer.read_commit(&oid)?;
+            let [(name, value)] = record.extra_headers.as_slice() else {
+                return Err(format!("{mode:?} headers: {:?}", record.extra_headers).into());
+            };
+            assert_eq!(name, "gpgsig", "{mode:?}");
+            assert_ne!(value.as_slice(), b"stale", "{mode:?}");
+            assert_eq!(writer.signature_state(&oid)?, 'G', "{mode:?}");
+        }
+        // Git signing still refuses headers it cannot preserve.
+        let mut spec = signed_spec(&source, SignMode::GitBinary);
+        spec.extra_headers = vec![
+            ("GPGSIG".to_owned(), b"stale".to_vec()),
+            ("x-gitmonger".to_owned(), b"kept".to_vec()),
+        ];
+        let error = writer
+            .commit(&spec)
+            .expect_err("Git signing cannot keep extra headers");
+        assert_eq!(error.code(), "repo.unsupported", "{error}");
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");

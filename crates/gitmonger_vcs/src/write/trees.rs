@@ -2,8 +2,8 @@
 //! validation.
 
 use super::{
-    BTreeSet, BackendError, Bound, HunkEdit, Path, TREE_DIFF_BOUNDS, TreeDiffBounds, TreeEntry,
-    Writer, resource_error,
+    BTreeSet, BackendError, Bound, HunkEdit, TREE_DIFF_BOUNDS, TreeDiffBounds, TreeEntry, Writer,
+    resource_error,
 };
 
 #[derive(Clone, Copy)]
@@ -15,22 +15,94 @@ pub(super) struct EntryInfo {
 pub(super) type TreeChange = (String, Option<EntryInfo>, Option<EntryInfo>);
 
 impl Writer {
+    /// Resolve an exact tree object id from its header, without loading the
+    /// tree.
     pub(super) fn tree_id(&self, tree: &str) -> Result<gix::ObjectId, BackendError> {
         let oid = Self::object_id(tree)?;
-        let object = self
+        let header = self
             .repo
-            .find_object(oid)
+            .find_header(oid)
             .map_err(|source| BackendError::InvalidObject {
                 oid: tree.to_owned(),
                 message: format!("tree `{tree}` could not be read: {source}"),
             })?;
-        if object.kind != gix::objs::Kind::Tree {
+        if header.kind() != gix::objs::Kind::Tree {
             return Err(BackendError::InvalidObject {
                 oid: tree.to_owned(),
-                message: format!("object `{tree}` is {}, expected tree", object.kind),
+                message: format!("object `{tree}` is {}, expected tree", header.kind()),
             });
         }
         Ok(oid)
+    }
+
+    /// Load the tree `id`, named `role` in errors (`base tree`, `subtree`),
+    /// only after its header shows a tree within the per-tree bound of
+    /// [`TREE_DIFF_BOUNDS`], so a caller-named tree cannot force an unbounded
+    /// load.
+    pub(super) fn bounded_tree(
+        &self,
+        id: gix::ObjectId,
+        role: &str,
+    ) -> Result<gix::Tree<'_>, BackendError> {
+        let header = self
+            .repo
+            .find_header(id)
+            .map_err(|source| BackendError::Repository {
+                code: "repo.tree".to_owned(),
+                message: format!("could not read {role} header `{id}`: {source}"),
+            })?;
+        if header.kind() != gix::objs::Kind::Tree {
+            return Err(BackendError::Repository {
+                code: "repo.tree".to_owned(),
+                message: format!("{role} `{id}` is {}, expected tree", header.kind()),
+            });
+        }
+        let limit = TREE_DIFF_BOUNDS.object_bytes;
+        if header.size() > limit {
+            return Err(resource_error(format!(
+                "{role} `{id}` has {} bytes; limit is {limit} bytes",
+                header.size()
+            )));
+        }
+        self.repo
+            .find_tree(id)
+            .map_err(|source| BackendError::Repository {
+                code: "repo.tree".to_owned(),
+                message: format!("could not read {role} `{id}`: {source}"),
+            })
+    }
+
+    /// Refuse caller paths, and hunk-edit paths, beyond the replay bounds
+    /// before any is validated or copied: more than [`TREE_DIFF_BOUNDS`]'
+    /// entry visits, or more than its path-text bytes in total. Both equal
+    /// core's per-plan assignment and assignment path-text caps, so a unit
+    /// core accepts always fits.
+    pub(super) fn ensure_path_budget<'a>(
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), BackendError> {
+        let mut count = 0_usize;
+        let mut bytes = 0_usize;
+        for path in paths {
+            count = count
+                .checked_add(1)
+                .filter(|count| *count <= TREE_DIFF_BOUNDS.visits)
+                .ok_or_else(|| {
+                    resource_error(format!(
+                        "replay names more than {} paths",
+                        TREE_DIFF_BOUNDS.visits
+                    ))
+                })?;
+            bytes = bytes
+                .checked_add(path.len())
+                .filter(|bytes| *bytes <= TREE_DIFF_BOUNDS.path_bytes)
+                .ok_or_else(|| {
+                    resource_error(format!(
+                        "replay paths exceed {} bytes of path text",
+                        TREE_DIFF_BOUNDS.path_bytes
+                    ))
+                })?;
+        }
+        Ok(())
     }
 }
 
@@ -125,17 +197,35 @@ impl Writer {
 }
 
 impl Writer {
-    fn lookup_entry(tree: &gix::Tree<'_>, path: &str) -> Result<Option<EntryInfo>, BackendError> {
-        let entry = tree
-            .lookup_entry_by_path(Path::new(path))
-            .map_err(|source| BackendError::Repository {
-                code: "repo.tree".to_owned(),
-                message: format!("could not look up `{path}`: {source}"),
-            })?;
-        Ok(entry.map(|entry| EntryInfo {
-            oid: entry.object_id(),
-            mode: entry.mode(),
-        }))
+    /// Look up the entry at `path` below `root`, one `/`-separated component
+    /// at a time. Each intermediate tree is loaded through
+    /// [`Self::bounded_tree`]; an intermediate entry that is not a tree ends
+    /// the lookup without loading its object.
+    fn lookup_entry(
+        &self,
+        root: &gix::Tree<'_>,
+        path: &str,
+    ) -> Result<Option<EntryInfo>, BackendError> {
+        let mut components = path.split('/').peekable();
+        let mut subtree = None;
+        while let Some(component) = components.next() {
+            let tree = subtree.as_ref().unwrap_or(root);
+            let Some(entry) = tree.find_entry(component.as_bytes()) else {
+                return Ok(None);
+            };
+            let info = EntryInfo {
+                oid: entry.object_id(),
+                mode: entry.mode(),
+            };
+            if components.peek().is_none() {
+                return Ok(Some(info));
+            }
+            if !info.mode.is_tree() {
+                return Ok(None);
+            }
+            subtree = Some(self.bounded_tree(info.oid, "subtree")?);
+        }
+        Ok(None)
     }
 
     fn collect_leaves(
@@ -365,6 +455,7 @@ impl Writer {
     }
 
     pub(super) fn validate_hunk_edits(
+        &self,
         base: &gix::Tree<'_>,
         target: &gix::Tree<'_>,
         full_paths: &BTreeSet<String>,
@@ -387,8 +478,8 @@ impl Writer {
                     format!("hunk path `{}` overlaps a whole-path edit", hunk.path),
                 ));
             }
-            let base_entry = Self::lookup_entry(base, &hunk.path)?;
-            let target_entry = Self::lookup_entry(target, &hunk.path)?;
+            let base_entry = self.lookup_entry(base, &hunk.path)?;
+            let target_entry = self.lookup_entry(target, &hunk.path)?;
             if base_entry.is_none() && target_entry.is_none() {
                 return Err(Self::path_conflict(
                     &hunk.path,
@@ -404,8 +495,11 @@ impl Writer {
                 ));
             }
             for ancestor in Self::ancestors(&hunk.path) {
-                if Self::lookup_entry(base, ancestor)?.is_some_and(|entry| !entry.mode.is_tree())
-                    || Self::lookup_entry(target, ancestor)?
+                if self
+                    .lookup_entry(base, ancestor)?
+                    .is_some_and(|entry| !entry.mode.is_tree())
+                    || self
+                        .lookup_entry(target, ancestor)?
                         .is_some_and(|entry| !entry.mode.is_tree())
                 {
                     return Err(Self::path_conflict(
@@ -437,10 +531,10 @@ impl Writer {
     ) -> Result<Vec<TreeChange>, BackendError> {
         let mut changes = Vec::new();
         for path in paths {
-            let base_entry = Self::lookup_entry(base, path)?;
-            let target_entry = Self::lookup_entry(target, path)?;
+            let base_entry = self.lookup_entry(base, path)?;
+            let target_entry = self.lookup_entry(target, path)?;
             for ancestor in Self::ancestors(path) {
-                if let Some(entry) = Self::lookup_entry(target, ancestor)?
+                if let Some(entry) = self.lookup_entry(target, ancestor)?
                     && !entry.mode.is_tree()
                     && !(target_entry.is_none() && paths.contains(ancestor))
                 {
@@ -449,7 +543,7 @@ impl Writer {
                         format!("target file `{ancestor}` would be clobbered by child `{path}`"),
                     ));
                 }
-                if let Some(entry) = Self::lookup_entry(base, ancestor)?
+                if let Some(entry) = self.lookup_entry(base, ancestor)?
                     && !entry.mode.is_tree()
                     && !paths.contains(ancestor)
                 {

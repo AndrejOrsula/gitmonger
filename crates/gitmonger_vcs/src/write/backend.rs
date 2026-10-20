@@ -3,8 +3,9 @@
 use super::trees::path_depth;
 use super::{
     BackendError, CheckoutState, CommitRecord, CommitSpec, Dirty, HunkEdit, MAX_GIT_STDERR_BYTES,
-    MAX_GIT_STDOUT_BYTES, OperationLock, PathBuf, Published, RefEdit, RefValue, RepoState,
-    SignMode, Signature, Snapshot, TreeEntry, VcsBackend, Writer, ensure_commit_bytes,
+    MAX_GIT_STDOUT_BYTES, MAX_PUBLICATION_COMMITS, MAX_REMOTE_REFS, OperationLock, PathBuf,
+    Published, RefEdit, RefValue, RepoState, SignMode, Signature, Snapshot, TreeEntry, VcsBackend,
+    Writer, ensure_commit_bytes,
 };
 
 impl VcsBackend for Writer {
@@ -141,22 +142,11 @@ impl VcsBackend for Writer {
         target_tree: &str,
         paths: &[String],
     ) -> Result<String, BackendError> {
+        Self::ensure_path_budget(paths.iter().map(String::as_str))?;
         let base_id = self.tree_id(base_tree)?;
         let target_id = self.tree_id(target_tree)?;
-        let base = self
-            .repo
-            .find_tree(base_id)
-            .map_err(|source| BackendError::Repository {
-                code: "repo.tree".to_owned(),
-                message: format!("could not read base tree `{base_tree}`: {source}"),
-            })?;
-        let target = self
-            .repo
-            .find_tree(target_id)
-            .map_err(|source| BackendError::Repository {
-                code: "repo.tree".to_owned(),
-                message: format!("could not read target tree `{target_tree}`: {source}"),
-            })?;
+        let base = self.bounded_tree(base_id, "base tree")?;
+        let target = self.bounded_tree(target_id, "target tree")?;
         let paths = Self::normalized_paths(paths)?;
         let changes = self.validate_tree_changes(&base, &target, &paths)?;
 
@@ -217,25 +207,19 @@ impl VcsBackend for Writer {
             return self.build_tree(base_tree, target_tree, paths);
         }
 
+        Self::ensure_path_budget(
+            paths
+                .iter()
+                .map(String::as_str)
+                .chain(hunks.iter().map(|hunk| hunk.path.as_str())),
+        )?;
         let full_paths = Self::normalized_paths_strict(paths)?;
         let order = {
             let base_id = self.tree_id(base_tree)?;
             let target_id = self.tree_id(target_tree)?;
-            let base = self
-                .repo
-                .find_tree(base_id)
-                .map_err(|source| BackendError::Repository {
-                    code: "repo.tree".to_owned(),
-                    message: format!("could not read base tree `{base_tree}`: {source}"),
-                })?;
-            let target =
-                self.repo
-                    .find_tree(target_id)
-                    .map_err(|source| BackendError::Repository {
-                        code: "repo.tree".to_owned(),
-                        message: format!("could not read target tree `{target_tree}`: {source}"),
-                    })?;
-            Self::validate_hunk_edits(&base, &target, &full_paths, hunks)?
+            let base = self.bounded_tree(base_id, "base tree")?;
+            let target = self.bounded_tree(target_id, "target tree")?;
+            self.validate_hunk_edits(&base, &target, &full_paths, hunks)?
         };
 
         // Build all whole-path edits first. The second editor only changes
@@ -509,14 +493,9 @@ impl VcsBackend for Writer {
 
     fn published(&self, target: &str, branch: &str) -> Result<Published, BackendError> {
         let target = self.resolve_commit_id(target)?;
-        let remote_values = self.refs_with_prefix("refs/remotes/", usize::MAX)?;
-        let mut remote_refs = Vec::new();
-        for value in remote_values {
-            let remote = Self::object_id(&value.oid)?;
-            if self.reachable(remote, target)? {
-                remote_refs.push(value.name);
-            }
-        }
+        let remote_values = self.refs_with_prefix("refs/remotes/", MAX_REMOTE_REFS)?;
+        let mut remote_refs =
+            self.remote_refs_containing(target, remote_values, MAX_PUBLICATION_COMMITS)?;
         remote_refs.sort_unstable();
         let upstream = self
             .repo

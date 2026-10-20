@@ -821,7 +821,10 @@ impl GitBackend {
                 .checked_add(subject.len())
                 .filter(|bytes| *bytes <= MAX_SAMPLED_SUBJECT_BYTES)
                 .ok_or_else(|| Error::Resources {
-                    message: "sampled subject text exceeds 64 MiB".into(),
+                    message: format!(
+                        "sampled subject text exceeds {} MiB",
+                        MAX_SAMPLED_SUBJECT_BYTES / MIB
+                    ),
                 })?;
             subjects.push(subject.to_owned());
             next = commit.parent_ids().next().map(gix::Id::detach);
@@ -1063,6 +1066,14 @@ fn nonlinear_range(range: impl Into<String>, message: impl Into<String>) -> Erro
     }
 }
 
+/// Bytes per MiB, the unit in which two retention messages state their
+/// limits; both limits are whole MiB.
+const MIB: usize = 1024 * 1024;
+const _: () = assert!(
+    MAX_SAMPLED_SUBJECT_BYTES.is_multiple_of(MIB)
+        && MAX_RANGE_MESSAGE_TOTAL_BYTES.is_multiple_of(MIB)
+);
+
 fn account_range_identity(
     range: &str,
     retained_bytes: &mut usize,
@@ -1072,7 +1083,15 @@ fn account_range_identity(
         .checked_add(author.name.len())
         .and_then(|bytes| bytes.checked_add(author.email.len()))
         .filter(|bytes| *bytes <= MAX_RANGE_MESSAGE_TOTAL_BYTES)
-        .ok_or_else(|| invalid_range(range, "range messages and identities exceed 64 MiB"))?;
+        .ok_or_else(|| {
+            invalid_range(
+                range,
+                format!(
+                    "range messages and identities exceed {} MiB",
+                    MAX_RANGE_MESSAGE_TOTAL_BYTES / MIB
+                ),
+            )
+        })?;
     Ok(())
 }
 

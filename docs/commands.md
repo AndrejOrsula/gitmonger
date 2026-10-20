@@ -208,7 +208,15 @@ invent timestamps. Schedule files are limited to 16,777,216 bytes; larger
 files fail with `plan.schedule` before their contents are parsed. Published
 targets warn by default. If a target is reachable
 from multiple remote refs or a remote branch other than the current upstream,
-applying requires `--published`.
+applying requires `--published`. The publication check reads at most 65,536
+refs under `refs/remotes/`, symbolic refs included. It walks history from
+those refs and from the target's parents together, newest commit first, and
+stops once every commit the refs reach is expanded or is an ancestor of the
+target, so it usually ends near the target's merge bases; a remote branch that
+diverged long ago extends it back to the divergence. Like Git, it treats
+shallow commits as having no parents. More refs, or more than 1,000,000
+commits in the walk, fail with `repo.resources`, exit 5, rather than report
+the target unpublished.
 
 Range plans preserve inherited `Co-authored-by` trailers, and those lines count
 toward `policy.body_wrap` (default 80). `check` or `explain` may report an
@@ -477,7 +485,11 @@ worktree or host; the preview prints its path.
   `--no-gate-cache` to bypass reads and writes. Version-three notes are keyed
   by tree, gate argv and the host fingerprint described in
   [Safety](#3--safety); version-two notes are misses. Other tools and
-  environment, metadata and refs are outside the cache key.
+  environment, metadata and refs are outside the cache key. A notes root
+  tree over 1 MiB is neither read nor extended: reads report
+  `gate.cache_read` and writes `gate.cache_write` warnings, and the gates
+  run. Git and gitmonger keep the root small by moving notes into fanout
+  subtrees.
 - **Recovery:** `gitmonger backups` lists backup and run refs. Preserve them
   after write or restoration failures.
 - **Operation lock:** `gitmonger-gate.lock` in the common Git directory exists

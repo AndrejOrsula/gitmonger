@@ -4,6 +4,7 @@
 use super::{
     BackendError, CommitRecord, CommitSpec, MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES,
     MAX_GIT_STDOUT_BYTES, Signature, VcsBackend, Writer, ensure_commit_bytes, ensure_commit_input,
+    is_signature_header,
 };
 
 impl Writer {
@@ -208,7 +209,7 @@ impl Writer {
         let extra_headers = spec
             .extra_headers
             .iter()
-            .filter(|(name, _)| name != "gpgsig" && name != "gpgsig-sha256")
+            .filter(|(name, _)| !is_signature_header(name))
             .map(|(name, value)| (name.clone().into(), value.clone().into()))
             .collect();
         Ok(gix::objs::Commit {
@@ -243,7 +244,7 @@ impl Writer {
         if spec
             .extra_headers
             .iter()
-            .any(|(name, _)| name != "gpgsig" && name != "gpgsig-sha256")
+            .any(|(name, _)| !is_signature_header(name))
         {
             return Err(BackendError::Unsupported {
                 operation: "GitBinary signing".to_owned(),
@@ -334,12 +335,12 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
     let expected_headers = spec
         .extra_headers
         .iter()
-        .filter(|(name, _)| name != "gpgsig" && name != "gpgsig-sha256")
+        .filter(|(name, _)| !is_signature_header(name))
         .collect::<Vec<_>>();
     let actual_headers = actual
         .extra_headers
         .iter()
-        .filter(|(name, _)| name != "gpgsig" && name != "gpgsig-sha256")
+        .filter(|(name, _)| !is_signature_header(name))
         .collect::<Vec<_>>();
     if actual.tree != spec.tree
         || actual_parents != expected_parents

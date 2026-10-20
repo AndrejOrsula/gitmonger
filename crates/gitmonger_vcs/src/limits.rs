@@ -36,6 +36,21 @@ pub(crate) const MAX_RANGE_IDENTITY_BYTES: usize = 1024 * 1024;
 pub const MAX_DESCENDANT_COMMITS: usize = 4096;
 /// Aggregate object bytes of the descendant suffix inspected above a target.
 pub(crate) const MAX_DESCENDANT_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
+/// Remote-tracking references, direct or symbolic, one publication check
+/// lists under `refs/remotes/`. Each listed reference retains a name and an
+/// object id and seeds the publication walk; the bound leaves room for remotes
+/// that fetch a branch per pull request or contributor.
+pub(crate) const MAX_REMOTE_REFS: usize = 65_536;
+/// Distinct commits one publication check records, and commits and parent ids
+/// its attribution holds. The check walks from the remote tips and the
+/// target's parents together, newest commit first, and stops once every commit
+/// a tip reaches is expanded or is an ancestor of the target, so it usually
+/// ends near the target's merge bases. A tip that diverged from the target's
+/// history long ago makes it read that whole span of history, so the bound
+/// matches [`TREE_DIFF_BOUNDS`]' entry visits and core's plan assignment cap.
+/// A check that reaches it refuses instead of treating the unexplored history
+/// as unpublished.
+pub(crate) const MAX_PUBLICATION_COMMITS: usize = 1_000_000;
 /// Base-to-target tree comparison, also reused by replay's leaf collection:
 /// bytes of one tree, of all trees and similarity blobs, entries decoded and
 /// retained path text.
@@ -57,6 +72,12 @@ pub(crate) const MAX_GIT_PATH_RECORDS: usize = 100_000;
 /// Bytes of one serialized gate-cache note read from or written to the notes
 /// ref.
 pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes of the gate-notes root tree object, checked from its header before
+/// the notes plumbing loads and indexes it. Git and gix-note move notes into
+/// two-hex-digit fanout subtrees as the tree fills, so a root they maintain
+/// holds at most 256 subtrees (about 11 KiB with SHA-256 ids) plus a few
+/// hundred flat notes before fanout begins.
+pub(crate) const MAX_NOTES_ROOT_TREE_BYTES: u64 = 1024 * 1024;
 /// Bytes of the owner record read from one operation lock file.
 pub(crate) const MAX_LOCK_PAYLOAD_BYTES: u64 = 4096;
 

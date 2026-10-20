@@ -74,6 +74,23 @@ could notice.
   than 1 MiB of those variables, disables the cache for the session with a
   `gate.cache_read` warning; notes recorded under the earlier fingerprint
   become misses.
+- The publication check no longer walks each remote ref's whole history in
+  turn. It walks from the remote refs and the target's parents together,
+  newest commit first, and stops once every remote commit is expanded or is
+  an ancestor of the target, usually near the target's merge bases. It reads
+  at most 65,536 refs under `refs/remotes/` and 1,000,000 commits; beyond
+  either it fails with `repo.resources` rather than report the target
+  unpublished.
+- A gate-notes root tree over 1 MiB is refused from its header before it is
+  loaded: the cache read or write is skipped with a `gate.cache_read` or
+  `gate.cache_write` warning and the notes ref is left unchanged.
+- `gitmonger_vcs::Writer` tree builds check every tree they load, at the root
+  and along each looked-up path, against 16 MiB from its header, and refuse
+  more than 1,000,000 paths or 64 MiB of path text, the bounds core's plans
+  already had.
+- The writer matches `gpgsig` and `gpgsig-sha256` headers ignoring ASCII case,
+  as core does, so a mixed-case source signature is dropped and replaced
+  instead of kept beside the new one.
 
 ### Security
 

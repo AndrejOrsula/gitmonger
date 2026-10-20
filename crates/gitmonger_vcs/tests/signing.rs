@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use tempfile::{TempDir, tempdir};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -501,24 +501,42 @@ fn assert_both_backends_error(signer: &Signer) -> Result {
 
 #[test]
 fn native_and_git_openpgp_signatures_match() -> Result {
+    if skip_without_host_tool("native_and_git_openpgp_signatures_match", &["gpg"]) {
+        return Ok(());
+    }
     let signer = gpg_signer()?;
     compare_paths(&signer, true, Some("G"), true)
 }
 
 #[test]
 fn native_and_git_ssh_signatures_match() -> Result {
+    if skip_without_host_tool("native_and_git_ssh_signatures_match", &["ssh-keygen"]) {
+        return Ok(());
+    }
     let signer = ssh_signer()?;
     compare_paths(&signer, true, Some("G"), true)
 }
 
 #[test]
 fn untrusted_ssh_signature_is_the_d2_warning_state() -> Result {
+    if skip_without_host_tool(
+        "untrusted_ssh_signature_is_the_d2_warning_state",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let signer = ssh_signer()?;
     compare_paths(&signer, false, None, false)
 }
 
 #[test]
 fn runtime_signature_status_aborts_on_unsigned_and_tampered_commits() -> Result {
+    if skip_without_host_tool(
+        "runtime_signature_status_aborts_on_unsigned_and_tampered_commits",
+        &["gpg"],
+    ) {
+        return Ok(());
+    }
     let signer = gpg_signer()?;
     let (repository, _parent, source) = fixture()?;
     configure_signer(&repository, &signer, true)?;
@@ -549,6 +567,12 @@ fn runtime_signature_status_aborts_on_unsigned_and_tampered_commits() -> Result 
 
 #[test]
 fn unavailable_openpgp_key_is_an_error_for_both_backends() -> Result {
+    if skip_without_host_tool(
+        "unavailable_openpgp_key_is_an_error_for_both_backends",
+        &["gpg"],
+    ) {
+        return Ok(());
+    }
     let home = tempdir()?;
     let signer = Signer::OpenPgp {
         home,
@@ -559,6 +583,12 @@ fn unavailable_openpgp_key_is_an_error_for_both_backends() -> Result {
 
 #[test]
 fn unavailable_ssh_key_is_an_error_for_both_backends() -> Result {
+    if skip_without_host_tool(
+        "unavailable_ssh_key_is_an_error_for_both_backends",
+        &["ssh-keygen"],
+    ) {
+        return Ok(());
+    }
     let home = tempdir()?;
     let signer = Signer::Ssh {
         private_key: home.path().join("missing-signing-key"),
