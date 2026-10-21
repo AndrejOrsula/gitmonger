@@ -115,11 +115,29 @@ impl OperationLock {
     }
 }
 
+impl OperationLock {
+    /// Remove the lock file with `remove` if it still holds this guard's
+    /// payload. `Drop` cannot return a failed removal, so it is logged: the
+    /// lock stays until `gitmonger unlock --apply` removes it after this
+    /// process exits.
+    fn release_with(&self, remove: impl FnOnce(&Path) -> std::io::Result<()>) {
+        if !read_payload(&self.path).is_ok_and(|payload| payload == self.payload) {
+            return;
+        }
+        if let Err(error) = remove(&self.path) {
+            tracing::warn!(
+                path = %self.path.display(),
+                %error,
+                "could not remove the operation lock; `gitmonger unlock --apply` removes it \
+                 once this process has exited"
+            );
+        }
+    }
+}
+
 impl Drop for OperationLock {
     fn drop(&mut self) {
-        if read_payload(&self.path).is_ok_and(|payload| payload == self.payload) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        self.release_with(|path| std::fs::remove_file(path));
     }
 }
 
@@ -387,6 +405,60 @@ mod tests {
 
     fn this_process() -> LockOwner {
         super::current_owner()
+    }
+
+    /// Collects what a `tracing` subscriber writes.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("poisoned capture"))?
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_lock_removal_is_logged_and_leaves_the_lock() {
+        let result = (|| -> Result {
+            let repository = GitRepository::new()?;
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let lock = writer.acquire_operation_lock()?;
+            let captured = Captured::default();
+            let sink = captured.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || sink.clone())
+                .with_ansi(false)
+                .without_time()
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                lock.release_with(|_| Err(std::io::Error::other("injected removal failure")));
+            });
+            let logged = String::from_utf8(captured.0.lock().map_err(|_| "poisoned")?.clone())?;
+            assert!(logged.contains("WARN"), "no warning logged: {logged}");
+            assert!(logged.contains("injected removal failure"), "{logged}");
+            assert!(
+                logged.contains(&lock.path().display().to_string()),
+                "{logged}"
+            );
+            assert!(logged.contains("gitmonger unlock --apply"), "{logged}");
+            assert!(
+                lock.path().is_file(),
+                "the lock must stay after a failed removal"
+            );
+            let path = lock.path().to_owned();
+            drop(lock);
+            assert!(!path.exists());
+            Ok(())
+        })();
+        result.expect("operation lock fixture");
     }
 
     #[test]

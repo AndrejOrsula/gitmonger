@@ -108,6 +108,9 @@ could notice.
   write, is refused from its header with a `gate.cache_read` or
   `gate.cache_write` warning, and the gates run. A refused write leaves the
   notes ref and the object store unchanged.
+- An operation lock that cannot be removed when its operation ends is
+  reported as a warning naming its path instead of being left silently;
+  `gitmonger unlock --apply` removes it once the operation has exited.
 
 ### Security
 
