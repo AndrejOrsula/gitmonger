@@ -24,6 +24,15 @@ pub enum Error {
     /// The source layout is not the documented workspace layout.
     #[error("cannot locate the workspace root from gitmonger_dev")]
     Layout,
+    /// A schema write failed and cleanup could not restore or remove every
+    /// file it had touched.
+    #[error("schema I/O failed: {error}; could not restore or remove {paths:?}")]
+    Cleanup {
+        /// The failure that started the cleanup.
+        error: std::io::Error,
+        /// Targets left replaced and staged files left behind.
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// Generate the versioned plan schema from the actual public plan type.
@@ -56,12 +65,15 @@ fn schema_json_for(schema: schemars::Schema, source: &str) -> Result<String, Err
 /// The schema is generated before any file is read or written, so a
 /// generation failure leaves every file unchanged. In write mode each file is
 /// staged next to its target and renamed into place only after every staged
-/// write succeeded.
+/// write succeeded. If a rename fails, the targets already replaced get their
+/// previous content back and the remaining staged files are removed, so a
+/// failure leaves every target as it was.
 ///
 /// # Errors
 ///
-/// Returns a layout, serialization or I/O error, or [`Error::Drift`] for the
-/// first out-of-date file in check mode.
+/// Returns a layout, serialization or I/O error, [`Error::Drift`] for the
+/// first out-of-date file in check mode, or [`Error::Cleanup`] when a failed
+/// write could not be undone.
 pub fn workspace_schemas(check: bool) -> Result<(), Error> {
     let files = [(workspace_schema()?, schema_json()?)];
     if check {
@@ -87,25 +99,91 @@ fn staged_path(path: &Path) -> PathBuf {
 }
 
 fn replace_files(files: &[(PathBuf, String)]) -> Result<(), Error> {
-    let mut staged = Vec::with_capacity(files.len());
+    replace_files_with(files, |from, to| std::fs::rename(from, to))
+}
+
+/// [`replace_files`] with the rename step injectable, so tests can fail a
+/// rename after an earlier one succeeded.
+fn replace_files_with(
+    files: &[(PathBuf, String)],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), Error> {
+    let originals = files
+        .iter()
+        .map(|(path, _)| match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut staged = 0;
     let result = files.iter().try_for_each(|(path, generated)| {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let partial = staged_path(path);
-        staged.push(partial.clone());
-        std::fs::write(&partial, generated)
+        staged += 1;
+        std::fs::write(staged_path(path), generated)
     });
     if let Err(error) = result {
-        for partial in &staged {
-            let _ = std::fs::remove_file(partial);
-        }
-        return Err(error.into());
+        let paths = files
+            .iter()
+            .take(staged)
+            .filter_map(|(path, _)| remove_staged(path))
+            .collect();
+        return Err(cleanup_error(error, paths));
     }
-    for (path, _) in files {
-        std::fs::rename(staged_path(path), path)?;
+    for (index, (path, _)) in files.iter().enumerate() {
+        if let Err(error) = rename(&staged_path(path), path) {
+            let mut paths = Vec::new();
+            for ((path, _), original) in files.iter().zip(&originals).take(index) {
+                if restore(path, original.as_deref(), &mut rename).is_err() {
+                    paths.push(path.clone());
+                    paths.extend(remove_staged(path));
+                }
+            }
+            paths.extend(
+                files
+                    .iter()
+                    .skip(index)
+                    .filter_map(|(path, _)| remove_staged(path)),
+            );
+            return Err(cleanup_error(error, paths));
+        }
     }
     Ok(())
+}
+
+/// Put a replaced target back: its previous bytes, or no file if it had none.
+fn restore(
+    path: &Path,
+    original: Option<&[u8]>,
+    rename: &mut impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match original {
+        Some(bytes) => {
+            let staged = staged_path(path);
+            std::fs::write(&staged, bytes)?;
+            rename(&staged, path)
+        }
+        None => std::fs::remove_file(path),
+    }
+}
+
+/// Remove a staged file, returning its path if it is still there.
+fn remove_staged(path: &Path) -> Option<PathBuf> {
+    let staged = staged_path(path);
+    match std::fs::remove_file(&staged) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Some(staged),
+        _ => None,
+    }
+}
+
+fn cleanup_error(error: std::io::Error, paths: Vec<PathBuf>) -> Error {
+    if paths.is_empty() {
+        Error::Io(error)
+    } else {
+        Error::Cleanup { error, paths }
+    }
 }
 
 fn workspace_schema() -> Result<PathBuf, Error> {
@@ -223,10 +301,10 @@ fn run_links() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::ExitCode;
 
-    use super::{check_files, replace_files, run_with, staged_path};
+    use super::{Error, check_files, replace_files, replace_files_with, run_with, staged_path};
 
     #[test]
     fn missing_or_unknown_subcommands_fail() {
@@ -258,38 +336,87 @@ mod tests {
         let second = dir.path().join("second.json");
         std::fs::write(&first, "old first\n").expect("seed first");
         std::fs::write(&second, "old second\n").expect("seed second");
-
-        // A second target whose parent is a regular file cannot be staged; the
-        // first target must stay untouched and no staged file may remain.
-        let blocker = dir.path().join("blocker");
-        std::fs::write(&blocker, "").expect("seed blocker");
-        let unwritable = blocker.join("second.json");
-        let failing = [
-            (first.clone(), String::from("new first\n")),
-            (unwritable, String::from("new second\n")),
-        ];
-        assert!(replace_files(&failing).is_err());
-        assert_eq!(
-            std::fs::read_to_string(&first).expect("read first"),
-            "old first\n"
-        );
-        assert!(!staged_path(&first).exists(), "staged file left behind");
-
         let files: [(PathBuf, String); 2] = [
             (first.clone(), String::from("new first\n")),
             (second.clone(), String::from("new second\n")),
         ];
+        let read = |path: &PathBuf| std::fs::read_to_string(path).expect("read target");
+
+        // A directory where the second file would be staged makes staging
+        // fail; the first target must stay untouched and its staged file go.
+        let blocker = staged_path(&second);
+        std::fs::create_dir(&blocker).expect("seed blocker");
+        assert!(replace_files(&files).is_err());
+        assert_eq!(read(&first), "old first\n");
+        assert!(!staged_path(&first).exists(), "staged file left behind");
+        std::fs::remove_dir(&blocker).expect("remove blocker");
+
         assert!(check_files(&files).is_err(), "stale files passed the check");
         replace_files(&files).expect("replace both");
-        assert_eq!(
-            std::fs::read_to_string(&first).expect("read first"),
-            "new first\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&second).expect("read second"),
-            "new second\n"
-        );
+        assert_eq!(read(&first), "new first\n");
+        assert_eq!(read(&second), "new second\n");
         assert!(!staged_path(&first).exists() && !staged_path(&second).exists());
         assert!(check_files(&files).is_ok());
+    }
+
+    /// A rename that fails on the given calls (1-based) and succeeds otherwise.
+    fn failing_rename(fail: &[usize]) -> impl FnMut(&Path, &Path) -> std::io::Result<()> + '_ {
+        let mut calls = 0;
+        move |from, to| {
+            calls += 1;
+            if fail.contains(&calls) {
+                Err(std::io::Error::other("injected rename failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_schema_rename_restores_the_targets_already_replaced() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        let fresh = dir.path().join("fresh.json");
+        std::fs::write(&first, "old first\n").expect("seed first");
+        std::fs::write(&second, "old second\n").expect("seed second");
+        let read = |path: &PathBuf| std::fs::read_to_string(path).expect("read target");
+        let no_staged = |paths: &[&PathBuf]| paths.iter().all(|path| !staged_path(path).exists());
+
+        // The second rename fails after the first target was replaced.
+        let files = [
+            (first.clone(), String::from("new first\n")),
+            (second.clone(), String::from("new second\n")),
+        ];
+        let error = replace_files_with(&files, failing_rename(&[2])).expect_err("rename failed");
+        assert!(matches!(error, Error::Io(_)), "unexpected error: {error}");
+        assert_eq!(read(&first), "old first\n");
+        assert_eq!(read(&second), "old second\n");
+        assert!(no_staged(&[&first, &second]), "staged file left behind");
+
+        // A target that did not exist before is removed again.
+        let files = [
+            (fresh.clone(), String::from("new fresh\n")),
+            (second.clone(), String::from("new second\n")),
+        ];
+        let error = replace_files_with(&files, failing_rename(&[2])).expect_err("rename failed");
+        assert!(matches!(error, Error::Io(_)), "unexpected error: {error}");
+        assert!(!fresh.exists(), "new target left behind");
+        assert_eq!(read(&second), "old second\n");
+        assert!(no_staged(&[&fresh, &second]), "staged file left behind");
+
+        // When restoring fails too, the error names the target left replaced.
+        let files = [
+            (first.clone(), String::from("new first\n")),
+            (second.clone(), String::from("new second\n")),
+        ];
+        let error = replace_files_with(&files, failing_rename(&[2, 3])).expect_err("rename failed");
+        let Error::Cleanup { paths, .. } = error else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!(paths, std::slice::from_ref(&first));
+        assert_eq!(read(&first), "new first\n");
+        assert_eq!(read(&second), "old second\n");
+        assert!(no_staged(&[&first, &second]), "staged file left behind");
     }
 }
