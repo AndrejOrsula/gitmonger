@@ -32,6 +32,7 @@ fn cache_entries_from_shared_target_attribution_are_rejected() {
     .expect("old gate identity");
     let host = cache::HostFingerprint {
         rustc_release: "1.92.0".to_owned(),
+        rustc_commit_hash: "ded5c06cf21d2b93bffd5d884aa6e96934ee4234".to_owned(),
         rustc_host: "x86_64-unknown-linux-gnu".to_owned(),
         build_env_sha256: "0".repeat(64),
     };

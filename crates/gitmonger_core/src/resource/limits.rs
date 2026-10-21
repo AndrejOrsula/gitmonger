@@ -107,7 +107,7 @@ pub(crate) const MAX_GO_MODULE_BYTES: usize = 1024 * 1024;
 /// misbehaving command from growing memory without limit while both pipes are
 /// drained concurrently.
 pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
-/// Maximum length of the `rustc -vV` release and host values in a
+/// Maximum length of the `rustc -vV` release, commit-hash and host values in a
 /// [`HostFingerprint`](crate::gate::cache::HostFingerprint).
 pub const MAX_FINGERPRINT_FIELD_BYTES: usize = 256;
 /// Wall-clock limit of the `rustc -vV` probe behind the gate host fingerprint.
@@ -121,7 +121,8 @@ pub(crate) const MAX_CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_CARGO_CONFIG_DIRECTORIES: usize = 256;
 /// Aggregate bytes of the names and values of the environment variables the
 /// gate host fingerprint digests: every `CARGO_*`, `RUSTC*` and `RUSTDOC*`
-/// variable and `RUSTFLAGS`. Above it the session reads and writes no notes.
+/// variable, `RUSTFLAGS` and the C toolchain variables. Above it the session
+/// reads and writes no notes.
 pub(crate) const MAX_BUILD_ENV_BYTES: usize = 1024 * 1024;
 /// Evidence entries in one gate-cache note.
 pub(crate) const MAX_GATE_EVIDENCE_ENTRIES: usize = 100_000;

@@ -30,6 +30,11 @@ could notice.
 - Gate-cache notes are scoped to the Rust host, toolchain, build flags and
   Cargo configuration files, so a mismatch becomes a cache miss and the gate
   reruns.
+- Gate-cache notes are version four: the host fingerprint also records the
+  `commit-hash:` line of `rustc -vV`, so two builds of one compiler release no
+  longer share notes, and digests the C toolchain variables the `cc` crate
+  reads (`CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, with their
+  `_<target>`, `HOST_` and `TARGET_` forms). Earlier notes are misses.
 - `check` reports repository state before plan resource-limit findings.
 - Planning, `explain`, `import-todo`, backup pruning and tree-edit validation
   use indexed lookups instead of repeated linear scans.

@@ -197,7 +197,7 @@ mod tests {
             &rustc,
             b"#!/bin/sh\n\
               printf x >> \"$GITMONGER_TEST_RUSTC_CALLS\"\n\
-              printf 'host: %s\\nrelease: 0.0.0-test\\n' \"$GITMONGER_TEST_RUSTC_HOST\"\n",
+              printf 'host: %s\\nrelease: 0.0.0-test\\ncommit-hash: unknown\\n' \"$GITMONGER_TEST_RUSTC_HOST\"\n",
         )
         .expect("fake rustc");
         let missing = tools.path().join("missing-rustc");

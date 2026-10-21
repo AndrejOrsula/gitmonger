@@ -195,7 +195,7 @@ const CATALOG: &[CodeExplanation] = &[
     entry(
         "gate.cache_read",
         "The gate cache could not be read, or the host could not be fingerprinted and the cache was disabled for the session.",
-        "Inspect the cache error; execution evidence remains authoritative and can be rerun without the cache. A missing fingerprint means `rustc -vV` did not report its release and host.",
+        "Inspect the cache error; execution evidence remains authoritative and can be rerun without the cache. A missing fingerprint means `rustc -vV` did not report its release, commit hash and host.",
     ),
     entry(
         "gate.cache_write",

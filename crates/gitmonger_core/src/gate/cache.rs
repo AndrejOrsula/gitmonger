@@ -27,16 +27,18 @@ pub use crate::limits::{MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES};
 use crate::process as supervisor;
 
 /// Version of the gate-note payload understood by this crate.
-pub const CACHE_VERSION: u32 = 3;
+pub const CACHE_VERSION: u32 = 4;
 
-/// Release and host recorded when the compiler is not installed.
+/// Release, commit hash and host recorded when the compiler is not installed.
 const ABSENT_COMPILER: &str = "absent";
 
 /// Name prefixes of the environment variables covered by
-/// [`HostFingerprint::build_env_sha256`]. Cargo reads every configuration key
-/// from a `CARGO_*` variable and also takes its home, network, registry and
-/// unstable settings from them; `RUSTC*` and `RUSTDOC*` variables select,
-/// wrap or configure the compiler and rustdoc.
+/// [`HostFingerprint::build_env_sha256`] in addition to
+/// [`BUILD_ENV_VARIABLE`] and the C toolchain variables of
+/// [`C_TOOLCHAIN_VARIABLES`]. Cargo reads every configuration key from a
+/// `CARGO_*` variable and also takes its home, network, registry and unstable
+/// settings from them; `RUSTC*` and `RUSTDOC*` variables select, wrap or
+/// configure the compiler and rustdoc.
 ///
 /// No selected variable is excluded. Gitmonger cannot change its own
 /// environment: the workspace forbids `unsafe`, which `std::env::set_var`
@@ -46,15 +48,30 @@ const ABSENT_COMPILER: &str = "absent";
 const BUILD_ENV_PREFIXES: [&str; 3] = ["CARGO_", "RUSTC", "RUSTDOC"];
 
 /// Environment variable covered by [`HostFingerprint::build_env_sha256`] in
-/// addition to every variable that starts with one of [`BUILD_ENV_PREFIXES`].
+/// addition to every variable that starts with one of [`BUILD_ENV_PREFIXES`]
+/// and the C toolchain variables of [`C_TOOLCHAIN_VARIABLES`].
 const BUILD_ENV_VARIABLE: &str = "RUSTFLAGS";
+
+/// Base names of the C and C++ toolchain variables covered by
+/// [`HostFingerprint::build_env_sha256`]. The `cc` crate, which build scripts
+/// use to compile C and C++ code, reads each base as `<base>_<target>`, with
+/// the target triple as given or with underscores for its separators, as
+/// `HOST_<base>` or `TARGET_<base>`, and as `<base>` itself; it also reads
+/// switches such as `CC_ENABLE_DEBUG_OUTPUT`. For each base the digest
+/// therefore covers the exact name, every name that starts with `<base>_`,
+/// `HOST_<base>` and `TARGET_<base>`, but not other names that merely start
+/// with the base, such as `CCACHE_DIR`. Other `cc` variables, such as
+/// `RANLIB`, `CXXSTDLIB` and `CRATE_CC_NO_DEFAULTS`, are not covered.
+const C_TOOLCHAIN_VARIABLES: [&str; 6] = ["CC", "CFLAGS", "CXX", "CXXFLAGS", "AR", "ARFLAGS"];
 
 /// Domain separator of the build-environment digest encoding. Version one
 /// covered only `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`,
-/// `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_*`; the new separator keeps the
-/// notes it fingerprinted from matching a wider environment that happens to
-/// select the same variables.
-const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v2\0";
+/// `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_*`. Version two covered
+/// `RUSTFLAGS` and every `CARGO_*`, `RUSTC*` and `RUSTDOC*` variable but no C
+/// toolchain variable. Each new separator keeps the notes the previous one
+/// fingerprinted from matching a wider environment that happens to select the
+/// same variables.
+const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v3\0";
 
 /// Separator between the variables and the Cargo configuration files in the
 /// build-environment digest encoding.
@@ -101,21 +118,27 @@ pub struct SourceEvidence {
 /// Toolchain and build environment under which a gate result was recorded.
 ///
 /// A note is honoured only when its fingerprint equals the current session's,
-/// so a verdict produced under one compiler release, host triple, set of Cargo
-/// and compiler variables or Cargo configuration is not reused where they
-/// differ. A Cargo configuration file with an `include` key yields no
-/// fingerprint, because the files it includes are not digested. `LD_PRELOAD`,
-/// locale and other tools are not covered.
+/// so a verdict produced under one compiler release or commit, host triple,
+/// set of Cargo, compiler and C toolchain variables or Cargo configuration is
+/// not reused where they differ. A Cargo configuration file with an `include`
+/// key yields no fingerprint, because the files it includes are not digested.
+/// `LD_PRELOAD`, locale and other tools are not covered.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFingerprint {
     /// Value of the `release:` line printed by `rustc -vV`.
     pub rustc_release: String,
+    /// Value of the `commit-hash:` line printed by `rustc -vV`, which reads
+    /// `unknown` for a compiler built without its Git commit.
+    pub rustc_commit_hash: String,
     /// Value of the `host:` line printed by `rustc -vV`.
     pub rustc_host: String,
-    /// Lowercase hexadecimal SHA-256 of the names and values of `RUSTFLAGS`
-    /// and every variable whose name starts with `CARGO_`, `RUSTC` or
-    /// `RUSTDOC`, sorted by name and value, followed by the path and content
+    /// Lowercase hexadecimal SHA-256 of the names and values of `RUSTFLAGS`,
+    /// every variable whose name starts with `CARGO_`, `RUSTC` or `RUSTDOC`
+    /// and the C toolchain variables the `cc` crate reads (`CC`, `CFLAGS`,
+    /// `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, each also followed by `_` and
+    /// any suffix, such as a target triple, or preceded by `HOST_` or
+    /// `TARGET_`), sorted by name and value, followed by the path and content
     /// digest of each Cargo configuration file in Cargo's search order.
     pub build_env_sha256: String,
 }
@@ -166,7 +189,8 @@ pub enum FingerprintError {
     MissingLine {
         /// Compiler that was invoked.
         program: String,
-        /// Key of the absent, repeated or invalid line.
+        /// Key of the absent, repeated or invalid line: `release`,
+        /// `commit-hash` or `host`.
         key: &'static str,
     },
     /// The build environment could not be digested or exceeds its bound.
@@ -200,14 +224,15 @@ pub enum FingerprintError {
 ///
 /// Returns an error when the compiler cannot run, is interrupted, does not exit
 /// successfully within the deadline, prints more than 4 KiB, or does not print
-/// exactly one valid `release:` and `host:` line, when the environment cannot
-/// be digested or the names and values of its `CARGO_*`, `RUSTC*`, `RUSTDOC*`
-/// and `RUSTFLAGS` variables exceed 1 MiB together, or when a Cargo
-/// configuration file exists but cannot be read, exceeds 1 MiB, is not valid
-/// UTF-8 TOML or has a top-level `include` key. Callers must then treat every
-/// note as a cache miss. A compiler that is not installed is not an error:
-/// both fields read `absent`, so notes recorded without a compiler match only
-/// while it stays absent.
+/// exactly one valid `release:`, `commit-hash:` and `host:` line, when the
+/// environment cannot be digested or the names and values of its `CARGO_*`,
+/// `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS` and C toolchain variables (see
+/// [`HostFingerprint::build_env_sha256`]) exceed 1 MiB together, or when a
+/// Cargo configuration file exists but cannot be read, exceeds 1 MiB, is not
+/// valid UTF-8 TOML or has a top-level `include` key. Callers must then treat
+/// every note as a cache miss. A compiler that is not installed is not an
+/// error: all three compiler fields read `absent`, so notes recorded without
+/// a compiler match only while it stays absent.
 pub fn host_fingerprint(work_dir: &Path) -> Result<HostFingerprint, FingerprintError> {
     fingerprint_host(work_dir, std::env::vars_os(), std::env::home_dir())
 }
@@ -244,9 +269,11 @@ pub(crate) fn fingerprint_host(
         build_env_value(&selected, "RUSTC"),
         build_env_value(&selected, "CARGO_BUILD_RUSTC"),
     );
-    let (rustc_release, rustc_host) = probe_rustc(work_dir, &program, RUSTC_PROBE_TIMEOUT)?;
+    let (rustc_release, rustc_commit_hash, rustc_host) =
+        probe_rustc(work_dir, &program, RUSTC_PROBE_TIMEOUT)?;
     Ok(HostFingerprint {
         rustc_release,
+        rustc_commit_hash,
         rustc_host,
         build_env_sha256,
     })
@@ -260,11 +287,14 @@ fn rustc_program(rustc: Option<OsString>, cargo_build_rustc: Option<OsString>) -
         .unwrap_or_else(|| OsString::from("rustc"))
 }
 
+/// Run `<program> -vV` from `work_dir` and return the values of its
+/// `release:`, `commit-hash:` and `host:` lines, or `absent` for each when the
+/// program is not installed.
 fn probe_rustc(
     work_dir: &Path,
     program: &OsStr,
     deadline: Duration,
-) -> Result<(String, String), FingerprintError> {
+) -> Result<(String, String, String), FingerprintError> {
     let name = || program.to_string_lossy().into_owned();
     let mut command = Command::new(program);
     command
@@ -281,7 +311,11 @@ fn probe_rustc(
         // A host without the compiler still fingerprints: its notes match only
         // while the compiler stays absent, so non-Rust gates keep the cache.
         Err(supervisor::Error::Spawn { source }) if source.kind() == io::ErrorKind::NotFound => {
-            return Ok((ABSENT_COMPILER.to_owned(), ABSENT_COMPILER.to_owned()));
+            return Ok((
+                ABSENT_COMPILER.to_owned(),
+                ABSENT_COMPILER.to_owned(),
+                ABSENT_COMPILER.to_owned(),
+            ));
         }
         Err(source) => {
             return Err(FingerprintError::Run {
@@ -308,15 +342,18 @@ fn probe_rustc(
     })
 }
 
-/// Return the `release:` and `host:` values of `rustc -vV` output, or the key
-/// of the first line that is absent, repeated or invalid.
-fn parse_rustc_version(stdout: &[u8]) -> Result<(String, String), &'static str> {
+/// Return the `release:`, `commit-hash:` and `host:` values of `rustc -vV`
+/// output, or the key of the first line that is absent, repeated or invalid.
+fn parse_rustc_version(stdout: &[u8]) -> Result<(String, String, String), &'static str> {
     let mut release = None;
+    let mut commit_hash = None;
     let mut host = None;
     for line in stdout.split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let (slot, key, value) = if let Some(value) = line.strip_prefix(b"release: ") {
             (&mut release, "release", value)
+        } else if let Some(value) = line.strip_prefix(b"commit-hash: ") {
+            (&mut commit_hash, "commit-hash", value)
         } else if let Some(value) = line.strip_prefix(b"host: ") {
             (&mut host, "host", value)
         } else {
@@ -327,8 +364,11 @@ fn parse_rustc_version(stdout: &[u8]) -> Result<(String, String), &'static str> 
         }
     }
     let release = release.and_then(fingerprint_field).ok_or("release")?;
+    let commit_hash = commit_hash
+        .and_then(fingerprint_field)
+        .ok_or("commit-hash")?;
     let host = host.and_then(fingerprint_field).ok_or("host")?;
-    Ok((release, host))
+    Ok((release, commit_hash, host))
 }
 
 fn fingerprint_field(value: &[u8]) -> Option<String> {
@@ -475,8 +515,8 @@ fn build_env_variables(
     };
     let oversized = || FingerprintError::Environment {
         reason: format!(
-            "the names and values of the `CARGO_*`, `RUSTC*`, `RUSTDOC*` and `RUSTFLAGS` \
-             variables exceed {MAX_BUILD_ENV_BYTES} bytes"
+            "the names and values of the `CARGO_*`, `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS` and C \
+             toolchain variables exceed {MAX_BUILD_ENV_BYTES} bytes"
         ),
     };
     let mut selected = Vec::new();
@@ -552,6 +592,19 @@ fn is_build_env_variable(name: &OsStr) -> bool {
         || BUILD_ENV_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix.as_bytes()))
+        || C_TOOLCHAIN_VARIABLES
+            .iter()
+            .any(|base| is_c_toolchain_variable(name, base.as_bytes()))
+}
+
+/// Whether `name` is `base`, starts with `<base>_`, or is `HOST_<base>` or
+/// `TARGET_<base>`; see [`C_TOOLCHAIN_VARIABLES`].
+fn is_c_toolchain_variable(name: &[u8], base: &[u8]) -> bool {
+    name.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"_"))
+        || [b"HOST_".as_slice(), b"TARGET_".as_slice()]
+            .iter()
+            .any(|kind| name.strip_prefix(*kind) == Some(base))
 }
 
 fn append_length_prefixed(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
@@ -566,7 +619,7 @@ fn append_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-/// Construct a version-three cache entry.
+/// Construct a version-four cache entry.
 #[must_use]
 pub fn new(
     hash: String,
@@ -589,7 +642,7 @@ pub fn new(
 ///
 /// # Errors
 ///
-/// Returns a descriptive error when the entry is not a version-three payload,
+/// Returns a descriptive error when the entry is not a version-four payload,
 /// contains an invalid gate identity, host fingerprint, status, output capture,
 /// source path, or evidence bound, or serializes beyond [`MAX_NOTE_BYTES`].
 pub fn encode(entry: &CacheEntry) -> Result<Vec<u8>, String> {
@@ -604,10 +657,11 @@ pub fn encode(entry: &CacheEntry) -> Result<Vec<u8>, String> {
 
 /// Decode a gate-note payload for the expected gate identity and host.
 ///
-/// Malformed, unknown-version (including version-two), oversized, invalid,
-/// differently keyed, or other-host payloads are cache misses.  The caller
-/// must still compare the returned source evidence with the current unit
-/// before treating the result as a hit.
+/// Malformed, unknown-version (including version-three and earlier, which do
+/// not record the compiler commit hash or digest the C toolchain variables),
+/// oversized, invalid, differently keyed, or other-host payloads are cache
+/// misses.  The caller must still compare the returned source evidence with
+/// the current unit before treating the result as a hit.
 #[must_use]
 pub fn decode(
     bytes: &[u8],
@@ -644,6 +698,7 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
     let mut total_text_bytes = entry.argv_hash.len();
     for field in [
         &entry.host.rustc_release,
+        &entry.host.rustc_commit_hash,
         &entry.host.rustc_host,
         &entry.host.build_env_sha256,
     ] {
@@ -723,6 +778,11 @@ fn validate_host_fingerprint(host: &HostFingerprint) -> Result<(), String> {
     if !valid_fingerprint_field(host.rustc_release.as_bytes()) {
         return Err(format!(
             "gate cache rustc release must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
+        ));
+    }
+    if !valid_fingerprint_field(host.rustc_commit_hash.as_bytes()) {
+        return Err(format!(
+            "gate cache rustc commit hash must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
         ));
     }
     if !valid_fingerprint_field(host.rustc_host.as_bytes()) {
@@ -862,10 +922,12 @@ mod tests {
 
     const HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     const ENV_HASH: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const COMMIT_HASH: &str = "ded5c06cf21d2b93bffd5d884aa6e96934ee4234";
 
     fn host() -> HostFingerprint {
         HostFingerprint {
             rustc_release: "1.92.0".to_owned(),
+            rustc_commit_hash: COMMIT_HASH.to_owned(),
             rustc_host: "x86_64-unknown-linux-gnu".to_owned(),
             build_env_sha256: ENV_HASH.to_owned(),
         }
@@ -1130,12 +1192,16 @@ mod tests {
             result(success_status()),
             vec![evidence()],
         );
-        let bytes = encode(&entry).expect("version-three note");
+        let bytes = encode(&entry).expect("version-four note");
         assert_eq!(decode(&bytes, HASH, &host()), Some(entry));
 
         for other in [
             HostFingerprint {
                 rustc_release: "1.93.0".to_owned(),
+                ..host()
+            },
+            HostFingerprint {
+                rustc_commit_hash: "unknown".to_owned(),
                 ..host()
             },
             HostFingerprint {
@@ -1149,6 +1215,34 @@ mod tests {
         ] {
             assert!(decode(&bytes, HASH, &other).is_none(), "{other:?}");
         }
+    }
+
+    #[test]
+    fn notes_differing_only_in_the_compiler_commit_hash_do_not_decode_each_other() {
+        let nightly = |commit_hash: &str| HostFingerprint {
+            rustc_release: "1.95.0-nightly".to_owned(),
+            rustc_commit_hash: commit_hash.to_owned(),
+            ..host()
+        };
+        let first = nightly("0123456789abcdef0123456789abcdef01234567");
+        let second = nightly("89abcdef0123456789abcdef0123456789abcdef");
+        let note = |host: &HostFingerprint| {
+            let entry = new(
+                HASH.to_owned(),
+                host.clone(),
+                0,
+                result(success_status()),
+                vec![evidence()],
+            );
+            let bytes = encode(&entry).expect("version-four note");
+            (entry, bytes)
+        };
+        let (first_entry, first_note) = note(&first);
+        let (second_entry, second_note) = note(&second);
+        assert_eq!(decode(&first_note, HASH, &first), Some(first_entry));
+        assert_eq!(decode(&second_note, HASH, &second), Some(second_entry));
+        assert!(decode(&first_note, HASH, &second).is_none());
+        assert!(decode(&second_note, HASH, &first).is_none());
     }
 
     #[test]
@@ -1166,7 +1260,7 @@ mod tests {
         let labelled_v2 = serde_json::to_vec(&value).expect("labelled version-two note");
         assert!(decode(&labelled_v2, HASH, &host()).is_none());
 
-        // The version-two wire format is version three without `host`.
+        // The version-two wire format is version four without `host`.
         value
             .as_object_mut()
             .expect("entry object")
@@ -1174,6 +1268,33 @@ mod tests {
             .expect("host fingerprint field");
         let v2 = serde_json::to_vec(&value).expect("version-two note");
         assert!(decode(&v2, HASH, &host()).is_none());
+    }
+
+    #[test]
+    fn version_three_notes_are_cache_misses() {
+        let entry = new(
+            HASH.to_owned(),
+            host(),
+            0,
+            result(success_status()),
+            vec![evidence()],
+        );
+        let mut value = serde_json::to_value(entry).expect("entry value");
+        let object = value.as_object_mut().expect("entry object");
+        object.insert("version".to_owned(), serde_json::json!(3));
+        let labelled_v3 = serde_json::to_vec(&value).expect("labelled version-three note");
+        assert!(decode(&labelled_v3, HASH, &host()).is_none());
+
+        // The version-three wire format is version four without the compiler
+        // commit hash in `host`.
+        value
+            .get_mut("host")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("host fingerprint object")
+            .remove("rustc_commit_hash")
+            .expect("compiler commit hash field");
+        let v3 = serde_json::to_vec(&value).expect("version-three note");
+        assert!(decode(&v3, HASH, &host()).is_none());
     }
 
     #[test]
@@ -1189,6 +1310,18 @@ mod tests {
             },
             HostFingerprint {
                 rustc_release: "1".repeat(MAX_FINGERPRINT_FIELD_BYTES + 1),
+                ..host()
+            },
+            HostFingerprint {
+                rustc_commit_hash: String::new(),
+                ..host()
+            },
+            HostFingerprint {
+                rustc_commit_hash: "ded5c06 cf21d".to_owned(),
+                ..host()
+            },
+            HostFingerprint {
+                rustc_commit_hash: "f".repeat(MAX_FINGERPRINT_FIELD_BYTES + 1),
                 ..host()
             },
             HostFingerprint {
@@ -1411,6 +1544,72 @@ mod tests {
     }
 
     #[test]
+    fn c_toolchain_variables_change_the_digest_but_lookalikes_do_not() {
+        let base = variables(&[("RUSTFLAGS", "-g"), ("HOME", "/fixture/home")]);
+        let digest = env_digest(base.clone()).expect("digest");
+        let mut seen = BTreeSet::from([digest.clone()]);
+        for name in [
+            "CC",
+            "CFLAGS_x86_64-unknown-linux-gnu",
+            "TARGET_CXX",
+            "CFLAGS",
+            "CXX",
+            "CXXFLAGS",
+            "AR",
+            "ARFLAGS",
+            "CC_x86_64_unknown_linux_gnu",
+            "CC_ENABLE_DEBUG_OUTPUT",
+            "CXX_aarch64-unknown-linux-gnu",
+            "CXXFLAGS_x86_64-unknown-linux-gnu",
+            "AR_x86_64-unknown-linux-gnu",
+            "ARFLAGS_x86_64-unknown-linux-gnu",
+            "HOST_CC",
+            "HOST_CFLAGS",
+            "HOST_CXXFLAGS",
+            "TARGET_CC",
+            "TARGET_AR",
+            "TARGET_ARFLAGS",
+        ] {
+            for value in ["1", "2"] {
+                let mut changed = base.clone();
+                changed.push((OsString::from(name), OsString::from(value)));
+                let changed = env_digest(changed).expect("digest");
+                assert!(valid_hash(&changed));
+                assert!(
+                    seen.insert(changed),
+                    "{name}={value} did not change the digest"
+                );
+            }
+        }
+
+        let mut lookalikes = base.clone();
+        lookalikes.extend(variables(&[
+            ("CCACHE_DIR", "/tmp/ccache"),
+            ("CCACHE_BASEDIR", "/fixture/home"),
+            ("ARCH", "x86_64"),
+            ("CFLAGSX", "-O2"),
+            ("MY_CC", "clang"),
+            ("HOST_CCACHE_DIR", "/tmp/ccache"),
+            ("TARGET_CCACHE", "1"),
+        ]));
+        assert_eq!(env_digest(lookalikes).expect("digest"), digest);
+
+        // The C toolchain variables count toward the environment bound.
+        let over = vec![
+            (
+                OsString::from("RUSTFLAGS"),
+                OsString::from("x".repeat(MAX_BUILD_ENV_BYTES - "RUSTFLAGS".len())),
+            ),
+            (OsString::from("CFLAGS"), OsString::from("-g")),
+        ];
+        let error = build_env_variables(over).expect_err("one C variable over the bound");
+        assert!(
+            matches!(error, FingerprintError::Environment { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
     fn version_one_build_env_digests_are_not_reproduced() {
         // Digests the version-one encoding produced for these environments,
         // which notes recorded before the wider variable set still carry.
@@ -1425,6 +1624,24 @@ mod tests {
             ),
         ] {
             assert_ne!(env_digest(environment).expect("digest"), version_one);
+        }
+    }
+
+    #[test]
+    fn version_two_build_env_digests_are_not_reproduced() {
+        // Digests the version-two encoding produced for environments whose
+        // variables the wider selection still covers unchanged.
+        for (environment, version_two) in [
+            (
+                Vec::new(),
+                "c8e2d3509a7c97c7230258487284f473e377c8951c86a1e4cd493476f3feb032",
+            ),
+            (
+                variables(&[("RUSTFLAGS", "-g")]),
+                "285fb9ad56ad54bb972fed865a651d8384bed6dd4908fb56e5e92ae8cbb0cc11",
+            ),
+        ] {
+            assert_ne!(env_digest(environment).expect("digest"), version_two);
         }
     }
 
@@ -1558,39 +1775,107 @@ mod tests {
             commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\n\
             commit-date: 2025-12-08\nhost: x86_64-unknown-linux-gnu\n\
             release: 1.92.0\nLLVM version: 21.1.3\n";
-        let expected = Ok(("1.92.0".to_owned(), "x86_64-unknown-linux-gnu".to_owned()));
+        let expected = Ok((
+            "1.92.0".to_owned(),
+            COMMIT_HASH.to_owned(),
+            "x86_64-unknown-linux-gnu".to_owned(),
+        ));
         assert_eq!(parse_rustc_version(output), expected);
         assert_eq!(
-            parse_rustc_version(b"host: x86_64-unknown-linux-gnu\r\nrelease: 1.92.0\r\n"),
+            parse_rustc_version(
+                b"host: x86_64-unknown-linux-gnu\r\n\
+                  commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\r\n\
+                  release: 1.92.0\r\n"
+            ),
             expected
         );
 
         assert_eq!(parse_rustc_version(b""), Err("release"));
         assert_eq!(parse_rustc_version(b"rustc 1.92.0\n"), Err("release"));
-        assert_eq!(parse_rustc_version(b"release: 1.92.0\n"), Err("host"));
-        assert_eq!(parse_rustc_version(b"host: h\n"), Err("release"));
         assert_eq!(
-            parse_rustc_version(b"release: 1.92.0\nrelease: 1.93.0\nhost: h\n"),
-            Err("release")
-        );
-        assert_eq!(
-            parse_rustc_version(b"release: 1.92.0\nhost: h\nhost: h\n"),
+            parse_rustc_version(b"release: 1.92.0\ncommit-hash: c\n"),
             Err("host")
         );
-        assert_eq!(parse_rustc_version(b"release: \nhost: h\n"), Err("release"));
         assert_eq!(
-            parse_rustc_version(b"release: 1.92 0\nhost: h\n"),
+            parse_rustc_version(b"commit-hash: c\nhost: h\n"),
             Err("release")
         );
         assert_eq!(
-            parse_rustc_version(b"release: 1.92.0\nhost: \xff\n"),
+            parse_rustc_version(b"release: 1.92.0\nrelease: 1.93.0\ncommit-hash: c\nhost: h\n"),
+            Err("release")
+        );
+        assert_eq!(
+            parse_rustc_version(b"release: 1.92.0\ncommit-hash: c\nhost: h\nhost: h\n"),
+            Err("host")
+        );
+        assert_eq!(
+            parse_rustc_version(b"release: \ncommit-hash: c\nhost: h\n"),
+            Err("release")
+        );
+        assert_eq!(
+            parse_rustc_version(b"release: 1.92 0\ncommit-hash: c\nhost: h\n"),
+            Err("release")
+        );
+        assert_eq!(
+            parse_rustc_version(b"release: 1.92.0\ncommit-hash: c\nhost: \xff\n"),
             Err("host")
         );
         let long = format!(
-            "release: {}\nhost: h\n",
+            "release: {}\ncommit-hash: c\nhost: h\n",
             "1".repeat(MAX_FINGERPRINT_FIELD_BYTES + 1)
         );
         assert_eq!(parse_rustc_version(long.as_bytes()), Err("release"));
+    }
+
+    #[test]
+    fn rustc_version_needs_one_valid_commit_hash_line() {
+        let parsed =
+            |commit_hash: &str| Ok(("1.92.0".to_owned(), commit_hash.to_owned(), "h".to_owned()));
+        assert_eq!(
+            parse_rustc_version(
+                b"release: 1.92.0\n\
+                  commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\n\
+                  host: h\n"
+            ),
+            parsed(COMMIT_HASH)
+        );
+        assert_eq!(
+            parse_rustc_version(
+                b"host: h\r\n\
+                  commit-hash: ded5c06cf21d2b93bffd5d884aa6e96934ee4234\r\n\
+                  commit-date: 2025-12-08\r\n\
+                  release: 1.92.0\r\n"
+            ),
+            parsed(COMMIT_HASH)
+        );
+        // A compiler built without its Git commit reports `unknown`.
+        assert_eq!(
+            parse_rustc_version(b"release: 1.92.0\ncommit-hash: unknown\nhost: h\n"),
+            parsed("unknown")
+        );
+
+        for output in [
+            b"release: 1.92.0\nhost: h\n".as_slice(),
+            b"release: 1.92.0\ncommit-date: 2025-12-08\nhost: h\n",
+            b"release: 1.92.0\ncommit-hash:abc\nhost: h\n",
+            b"release: 1.92.0\ncommit-hash: abc\ncommit-hash: abc\nhost: h\n",
+            b"release: 1.92.0\ncommit-hash: abc\ncommit-hash: def\nhost: h\n",
+            b"release: 1.92.0\ncommit-hash: \nhost: h\n",
+            b"release: 1.92.0\ncommit-hash: abc def\nhost: h\n",
+            b"release: 1.92.0\ncommit-hash: \xff\nhost: h\n",
+        ] {
+            assert_eq!(
+                parse_rustc_version(output),
+                Err("commit-hash"),
+                "{}",
+                String::from_utf8_lossy(output)
+            );
+        }
+        let long = format!(
+            "release: 1.92.0\ncommit-hash: {}\nhost: h\n",
+            "a".repeat(MAX_FINGERPRINT_FIELD_BYTES + 1)
+        );
+        assert_eq!(parse_rustc_version(long.as_bytes()), Err("commit-hash"));
     }
 
     #[test]
@@ -1615,7 +1900,14 @@ mod tests {
         let missing = directory.path().join("missing-rustc");
         let absent = probe_rustc(directory.path(), missing.as_os_str(), deadline)
             .expect("a missing compiler fingerprints as absent");
-        assert_eq!(absent, ("absent".to_owned(), "absent".to_owned()));
+        assert_eq!(
+            absent,
+            (
+                "absent".to_owned(),
+                "absent".to_owned(),
+                "absent".to_owned()
+            )
+        );
         let not_executable = directory.path().join("not-executable");
         std::fs::write(&not_executable, "release: 1.92.0\n").expect("plain file");
         assert!(matches!(
@@ -1629,10 +1921,18 @@ mod tests {
                 .expect("fake compiler");
             path
         };
-        let no_host = fake("no-host", "printf 'release: 1.92.0\\n'");
+        let no_host = fake("no-host", "printf 'release: 1.92.0\\ncommit-hash: c\\n'");
         assert!(matches!(
             probe_rustc(directory.path(), no_host.as_os_str(), deadline),
             Err(FingerprintError::MissingLine { key: "host", .. })
+        ));
+        let no_commit_hash = fake("no-commit-hash", "printf 'host: h\\nrelease: 1.92.0\\n'");
+        assert!(matches!(
+            probe_rustc(directory.path(), no_commit_hash.as_os_str(), deadline),
+            Err(FingerprintError::MissingLine {
+                key: "commit-hash",
+                ..
+            })
         ));
         let failing = fake("failing", "printf 'host: h\\nrelease: 1.92.0\\n'; exit 1");
         assert!(matches!(
@@ -1659,10 +1959,17 @@ mod tests {
         ));
         assert!(started.elapsed() < Duration::from_secs(10));
 
-        let valid = fake("valid", "printf 'host: test-host\\nrelease: 0.0.0-test\\n'");
+        let valid = fake(
+            "valid",
+            "printf 'host: test-host\\ncommit-hash: unknown\\nrelease: 0.0.0-test\\n'",
+        );
         assert_eq!(
             probe_rustc(directory.path(), valid.as_os_str(), deadline).expect("fingerprint"),
-            ("0.0.0-test".to_owned(), "test-host".to_owned())
+            (
+                "0.0.0-test".to_owned(),
+                "unknown".to_owned(),
+                "test-host".to_owned()
+            )
         );
     }
 

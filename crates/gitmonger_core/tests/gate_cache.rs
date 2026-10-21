@@ -389,7 +389,7 @@ counter.write_text(str(value + 1))
         let note = cache::encode(&foreign).expect("other-host cache note");
         write_gate_note(repository.path(), &base_tree, &note);
 
-        // Version two is version three without the host fingerprint.
+        // Version two is version four without the host fingerprint.
         let current = cache::new(hash, host, 1_700_000_000, failed, Vec::new());
         let mut version_two = serde_json::to_value(&current).expect("cache note value");
         let object = version_two.as_object_mut().expect("cache note object");
