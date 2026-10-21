@@ -187,13 +187,16 @@ impl VcsBackend for Writer {
                     .map_err(|source| Self::path_conflict(path, source.to_string()))?;
             }
         }
-        editor
-            .write()
-            .map(|id| id.detach().to_string())
-            .map_err(|source| BackendError::Repository {
-                code: "repo.write".to_owned(),
-                message: format!("could not write replay tree: {source}"),
-            })
+        let tree =
+            editor
+                .write()
+                .map(gix::Id::detach)
+                .map_err(|source| BackendError::Repository {
+                    code: "repo.write".to_owned(),
+                    message: format!("could not write replay tree: {source}"),
+                })?;
+        self.ensure_written_trees(tree, changes.iter().map(|(path, _, _)| path.as_str()))?;
+        Ok(tree.to_string())
     }
 
     fn build_tree_with_hunks(
@@ -260,13 +263,16 @@ impl VcsBackend for Writer {
                 }
             }
         }
-        editor
-            .write()
-            .map(|id| id.detach().to_string())
-            .map_err(|source| BackendError::Repository {
-                code: "repo.write".to_owned(),
-                message: format!("could not write hunk replay tree: {source}"),
-            })
+        let tree =
+            editor
+                .write()
+                .map(gix::Id::detach)
+                .map_err(|source| BackendError::Repository {
+                    code: "repo.write".to_owned(),
+                    message: format!("could not write hunk replay tree: {source}"),
+                })?;
+        self.ensure_written_trees(tree, hunks.iter().map(|hunk| hunk.path.as_str()))?;
+        Ok(tree.to_string())
     }
 
     fn commit(&mut self, spec: &CommitSpec) -> Result<String, BackendError> {
@@ -308,6 +314,19 @@ impl VcsBackend for Writer {
         text: &str,
         committer: &Signature,
     ) -> Result<String, BackendError> {
+        // Resolve the parent and size the commit (a plan commit is never
+        // signed) before the blob and tree are written, so a refused plan
+        // leaves no unreachable objects.
+        let mut spec = CommitSpec {
+            tree: String::new(),
+            parents: vec![self.resolve_commit_id(parent)?.to_string()],
+            author: committer.clone(),
+            committer: committer.clone(),
+            message: text.to_owned(),
+            extra_headers: Vec::new(),
+            sign: SignMode::Off,
+        };
+        self.ensure_unsigned_commit_fits(&spec, "plan commit")?;
         let blob = self
             .repo
             .write_blob(text.as_bytes())
@@ -331,15 +350,7 @@ impl VcsBackend for Writer {
                 message: format!("could not write plan tree: {source}"),
             })?
             .detach();
-        let spec = CommitSpec {
-            tree: tree.to_string(),
-            parents: vec![self.resolve_commit_id(parent)?.to_string()],
-            author: committer.clone(),
-            committer: committer.clone(),
-            message: text.to_owned(),
-            extra_headers: Vec::new(),
-            sign: SignMode::Off,
-        };
+        spec.tree = tree.to_string();
         self.commit(&spec)
     }
 

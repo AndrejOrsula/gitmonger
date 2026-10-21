@@ -91,6 +91,13 @@ could notice.
 - The writer matches `gpgsig` and `gpgsig-sha256` headers ignoring ASCII case,
   as core does, so a mixed-case source signature is dropped and replaced
   instead of kept beside the new one.
+- A replay tree build checks the trees it writes, the root and each directory
+  that holds a changed path, against the 16 MiB per-tree read limit and the
+  256 MiB and 1,000,000-entry totals, and fails with `repo.resources` instead
+  of returning a tree that gitmonger's own reads would refuse.
+- Storing a plan resolves its parent and checks the plan commit's size before
+  it writes the plan blob and tree, so a refused plan leaves no unreachable
+  objects.
 
 ### Security
 

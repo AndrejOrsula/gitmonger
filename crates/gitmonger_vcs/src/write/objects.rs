@@ -199,6 +199,29 @@ impl Writer {
     ) -> Result<gix::objs::Commit, BackendError> {
         ensure_commit_input(spec)?;
         let tree = self.tree_id(&spec.tree)?;
+        Self::commit_object_with_tree(spec, tree)
+    }
+
+    /// Refuse `spec` before any object it names is written when its unsigned
+    /// commit would exceed the size its later reads accept. `spec.tree` is not
+    /// looked up: a null id of the repository's hash has the same length.
+    pub(super) fn ensure_unsigned_commit_fits(
+        &self,
+        spec: &CommitSpec,
+        what: &str,
+    ) -> Result<(), BackendError> {
+        ensure_commit_input(spec)?;
+        let commit =
+            Self::commit_object_with_tree(spec, gix::ObjectId::null(self.repo.object_hash()))?;
+        ensure_commit_bytes(&commit, what)
+    }
+
+    /// Build the commit object `spec` describes around `tree`, which is
+    /// neither looked up nor required to exist.
+    fn commit_object_with_tree(
+        spec: &CommitSpec,
+        tree: gix::ObjectId,
+    ) -> Result<gix::objs::Commit, BackendError> {
         let parents = spec
             .parents
             .iter()

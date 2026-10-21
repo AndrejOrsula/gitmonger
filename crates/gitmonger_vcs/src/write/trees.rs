@@ -351,6 +351,129 @@ impl Writer {
         Ok(())
     }
 
+    /// Check the trees an edit wrote below `root` against
+    /// [`TREE_DIFF_BOUNDS`], so a replay tree that gitmonger's readers would
+    /// refuse is never returned.
+    pub(super) fn ensure_written_trees<'a>(
+        &self,
+        root: gix::ObjectId,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), BackendError> {
+        self.ensure_written_trees_bounded(root, paths, TREE_DIFF_BOUNDS)
+    }
+
+    /// Check `root` and each tree below it that holds a changed path, the
+    /// trees an edit of `paths` wrote, against `bounds`: each tree within its
+    /// object bytes, and together within its total bytes and entry visits.
+    /// Trees beside the changed paths are not read.
+    pub(super) fn ensure_written_trees_bounded<'a>(
+        &self,
+        root: gix::ObjectId,
+        paths: impl IntoIterator<Item = &'a str>,
+        bounds: TreeDiffBounds,
+    ) -> Result<(), BackendError> {
+        let reserve_error = |error: std::collections::TryReserveError| {
+            resource_error(format!("written trees cannot be checked: {error}"))
+        };
+        // Directories holding a changed path; the caller's path budget bounds them.
+        let mut directories = BTreeSet::new();
+        for path in paths {
+            for (index, _) in path.match_indices('/') {
+                if let Some(directory) = path.get(..index) {
+                    directories.insert(directory.as_bytes());
+                }
+            }
+        }
+        let mut tree_bytes = 0_u64;
+        let mut visits = 0_usize;
+        let mut child = Vec::new();
+        let mut pending = Vec::new();
+        pending.try_reserve(1).map_err(reserve_error)?;
+        pending.push((root, Vec::new()));
+        while let Some((current_id, prefix)) = pending.pop() {
+            let header =
+                self.repo
+                    .find_header(current_id)
+                    .map_err(|source| BackendError::Repository {
+                        code: "repo.tree".to_owned(),
+                        message: format!("could not read tree header `{current_id}`: {source}"),
+                    })?;
+            if header.kind() != gix::objs::Kind::Tree {
+                return Err(BackendError::Repository {
+                    code: "repo.tree".to_owned(),
+                    message: format!("object `{current_id}` is {}, expected tree", header.kind()),
+                });
+            }
+            if header.size() > bounds.object_bytes {
+                let name = if prefix.is_empty() {
+                    "root tree".to_owned()
+                } else {
+                    format!("tree `{}`", String::from_utf8_lossy(&prefix))
+                };
+                return Err(resource_error(format!(
+                    "written {name} has {} bytes; limit is {} bytes",
+                    header.size(),
+                    bounds.object_bytes
+                )));
+            }
+            tree_bytes = tree_bytes
+                .checked_add(header.size())
+                .filter(|bytes| *bytes <= bounds.total_bytes)
+                .ok_or_else(|| {
+                    resource_error(format!(
+                        "written trees exceed {} bytes of tree objects",
+                        bounds.total_bytes
+                    ))
+                })?;
+            let tree =
+                self.repo
+                    .find_tree(current_id)
+                    .map_err(|source| BackendError::Repository {
+                        code: "repo.tree".to_owned(),
+                        message: format!("could not read tree `{current_id}`: {source}"),
+                    })?;
+            let decoded = tree.decode().map_err(|source| BackendError::Repository {
+                code: "repo.tree".to_owned(),
+                message: format!("could not decode tree `{current_id}`: {source}"),
+            })?;
+            for entry in decoded.entries {
+                visits = visits
+                    .checked_add(1)
+                    .filter(|visits| *visits <= bounds.visits)
+                    .ok_or_else(|| {
+                        resource_error(format!(
+                            "written trees exceed {} tree entries",
+                            bounds.visits
+                        ))
+                    })?;
+                if !entry.mode.is_tree() {
+                    continue;
+                }
+                child.clear();
+                let separator = usize::from(!prefix.is_empty());
+                let length = prefix
+                    .len()
+                    .checked_add(separator)
+                    .and_then(|length| length.checked_add(entry.filename.len()))
+                    .ok_or_else(|| resource_error("written tree path overflows"))?;
+                child.try_reserve(length).map_err(reserve_error)?;
+                child.extend_from_slice(&prefix);
+                if separator == 1 {
+                    child.push(b'/');
+                }
+                child.extend_from_slice(entry.filename);
+                if directories.contains(child.as_slice()) {
+                    let mut path = Vec::new();
+                    path.try_reserve_exact(child.len()).map_err(reserve_error)?;
+                    path.extend_from_slice(&child);
+                    pending.try_reserve(1).map_err(reserve_error)?;
+                    pending.push((entry.oid.into(), path));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn normalized_paths(paths: &[String]) -> Result<BTreeSet<String>, BackendError> {
         let mut normalized = BTreeSet::new();
         for path in paths {

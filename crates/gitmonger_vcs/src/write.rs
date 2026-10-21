@@ -1267,6 +1267,112 @@ mod tests {
     }
 
     #[test]
+    fn written_tree_check_bounds_only_the_trees_an_edit_wrote() {
+        let repository = GitRepository::new().expect("repository");
+        repository
+            .write_file("dir/a.txt", b"a\n")
+            .expect("base leaf");
+        for index in 0..10 {
+            repository
+                .write_file(format!("big/f{index}.txt"), b"f\n")
+                .expect("untouched leaf");
+        }
+        repository.add_all().expect("stage base");
+        let base = repository.commit_at("base", 1_700_000_000).expect("base");
+        repository
+            .write_file("dir/b.txt", b"b\n")
+            .expect("added leaf");
+        repository
+            .write_file("dir/sub/c.txt", b"c\n")
+            .expect("nested leaf");
+        repository.add_all().expect("stage target");
+        let target = repository
+            .commit_at("target", 1_700_000_001)
+            .expect("target");
+        let tree_of = |commit: &str| {
+            repository
+                .rev_parse(&format!("{commit}^{{tree}}"))
+                .expect("tree")
+        };
+        let mut writer = Writer::open(repository.path(), Storage::Memory).expect("writer");
+        let paths = ["dir/b.txt".to_owned(), "dir/sub/c.txt".to_owned()];
+        let written = writer
+            .build_tree(&tree_of(&base), &tree_of(&target), &paths)
+            .expect("replay tree");
+        assert_eq!(written, tree_of(&target));
+        let size = |tree: &str| -> u64 {
+            repository
+                .git(&["cat-file", "-s", tree])
+                .expect("tree size")
+                .trim()
+                .parse()
+                .expect("decimal size")
+        };
+        let root_bytes = size(&written);
+        let dir_bytes = size(&format!("{written}:dir"));
+        let sub_bytes = size(&format!("{written}:dir/sub"));
+        let big_bytes = size(&format!("{written}:big"));
+        // The edit wrote the root, `dir` and `dir/sub`, with entries `big` and
+        // `dir`, `a.txt`, `b.txt` and `sub`, and `c.txt`; `big` is larger than
+        // any of them and stays unread.
+        let exact = TreeDiffBounds {
+            object_bytes: root_bytes.max(dir_bytes).max(sub_bytes),
+            total_bytes: root_bytes + dir_bytes + sub_bytes,
+            visits: 6,
+            path_bytes: 0,
+        };
+        assert!(big_bytes > exact.object_bytes);
+        let root = Writer::object_id(&written).expect("root id");
+        let paths = paths.iter().map(String::as_str);
+        writer
+            .ensure_written_trees_bounded(root, paths.clone(), exact)
+            .expect("bounds are inclusive");
+        assert_eq!(dir_bytes, exact.object_bytes);
+        for (bounds, expected) in [
+            (
+                TreeDiffBounds {
+                    object_bytes: root_bytes - 1,
+                    ..exact
+                },
+                format!(
+                    "written root tree has {root_bytes} bytes; limit is {} bytes",
+                    root_bytes - 1
+                ),
+            ),
+            (
+                TreeDiffBounds {
+                    object_bytes: dir_bytes - 1,
+                    ..exact
+                },
+                format!(
+                    "written tree `dir` has {dir_bytes} bytes; limit is {} bytes",
+                    dir_bytes - 1
+                ),
+            ),
+            (
+                TreeDiffBounds {
+                    total_bytes: exact.total_bytes - 1,
+                    ..exact
+                },
+                format!(
+                    "written trees exceed {} bytes of tree objects",
+                    exact.total_bytes - 1
+                ),
+            ),
+            (
+                TreeDiffBounds { visits: 5, ..exact },
+                "written trees exceed 5 tree entries".to_owned(),
+            ),
+        ] {
+            let error = writer
+                .ensure_written_trees_bounded(root, paths.clone(), bounds)
+                .expect_err(&expected);
+            assert_eq!(error.code(), "repo.resources", "{error}");
+            assert_eq!(error.message(), expected);
+        }
+    }
+
+    #[test]
     fn serialized_tree_entry_size_supports_sha1_sha256_and_custom_hex() {
         let sha1 = TreeEntry {
             oid: "a".repeat(40),

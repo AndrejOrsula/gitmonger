@@ -427,6 +427,44 @@ fn plan_storage_tree_contains_only_plan_blob() {
 }
 
 #[test]
+fn plan_storage_writes_no_object_when_its_commit_is_refused() {
+    let result = (|| -> Result {
+        let (repository, base, _target) = fixture_with_file_changes()?;
+        let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let runner = writer.runner()?;
+        let probe_text = "[meta]\n";
+        let probe = object_size(&repository, &writer.store_plan(&base, probe_text, &runner)?)?;
+        // The plan blob and its tree fit; the commit carrying the plan as its
+        // message is one byte over the limit.
+        let mut text = sized_message(COMMIT_LIMIT, probe, probe_text)?;
+        text.insert(0, 'x');
+        let before = object_ids(&repository)?;
+        let Err(error) = writer.store_plan(&base, &text, &runner) else {
+            return Err("a plan commit above the limit was written".into());
+        };
+        assert_eq!(object_ids(&repository)?, before);
+        assert_eq!(error.code(), "repo.resources");
+        assert_eq!(
+            error.message(),
+            format!(
+                "plan commit has {} bytes; limit is {COMMIT_LIMIT} bytes",
+                COMMIT_LIMIT + 1
+            )
+        );
+        // A parent that does not resolve is refused before any write too.
+        let missing = "1".repeat(base.len());
+        assert!(
+            writer
+                .store_plan(&missing, "[meta]\nparent = \"missing\"\n", &runner)
+                .is_err()
+        );
+        assert_eq!(object_ids(&repository)?, before);
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
 fn open_reports_missing_repository_with_stable_code() {
     let result = (|| -> Result {
         let directory = tempdir()?;
