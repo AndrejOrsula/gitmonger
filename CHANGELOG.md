@@ -103,6 +103,11 @@ could notice.
 - Storing a plan resolves its parent and checks the plan commit's size before
   it writes the plan blob and tree, so a refused plan leaves no unreachable
   objects.
+- Gate-notes fanout subtrees are checked like the notes root: a notes tree
+  over 1 MiB, or more than 64 MiB of notes trees loaded by one cache read or
+  write, is refused from its header with a `gate.cache_read` or
+  `gate.cache_write` warning, and the gates run. A refused write leaves the
+  notes ref and the object store unchanged.
 
 ### Security
 

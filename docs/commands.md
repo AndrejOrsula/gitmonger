@@ -496,10 +496,12 @@ worktree or host; the preview prints its path.
   `--no-gate-cache` to bypass reads and writes. Version-four notes are keyed
   by tree, gate argv and the host fingerprint described in
   [Safety](#3--safety); notes of earlier versions are misses. Other tools and
-  environment, metadata and refs are outside the cache key. A notes root
-  tree over 1 MiB is neither read nor extended: reads report
-  `gate.cache_read` and writes `gate.cache_write` warnings, and the gates
-  run. Git and gitmonger keep the root small by moving notes into fanout
+  environment, metadata and refs are outside the cache key. Notes are
+  neither read nor extended past a notes tree, the root or a fanout subtree,
+  over 1 MiB, or once one read or write would load more than 64 MiB of notes
+  trees: reads report `gate.cache_read` and writes `gate.cache_write`
+  warnings, the notes ref and object store stay unchanged, and the gates
+  run. Git and gitmonger keep each tree small by moving notes into fanout
   subtrees.
 - **Recovery:** `gitmonger backups` lists backup and run refs. Preserve them
   after write or restoration failures.

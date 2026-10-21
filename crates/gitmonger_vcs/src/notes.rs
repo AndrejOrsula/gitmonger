@@ -1,8 +1,11 @@
 //! Git-notes storage for the gate cache.
 
+use std::cell::Cell;
 use std::fmt::Display;
 
-use crate::limits::{MAX_COMMIT_BYTES, MAX_NOTE_BYTES, MAX_NOTES_ROOT_TREE_BYTES};
+use crate::limits::{
+    MAX_COMMIT_BYTES, MAX_NOTE_BYTES, MAX_NOTES_LOADED_TREE_BYTES, MAX_NOTES_TREE_BYTES,
+};
 use crate::write::{BackendError, Signature, Storage, Writer};
 
 /// The notes namespace is intentionally fixed so cache entries are easy to inspect.
@@ -11,12 +14,133 @@ const GATE_NOTES_REF: &str = "refs/notes/gitmonger/gate";
 /// A snapshot of the notes ref used for compare-and-swap publication.
 ///
 /// Only [`Writer::notes_snapshot`] builds one, after checking the root tree's
-/// header against [`MAX_NOTES_ROOT_TREE_BYTES`], so every
-/// `gix_note::State::new` call loads a bounded root.
+/// header against [`MAX_NOTES_TREE_BYTES`]; the notes plumbing then loads every
+/// tree, the root and each fanout subtree, through [`BoundedNotesObjects`].
 struct NotesSnapshot {
     root_tree: gix::ObjectId,
     parent: Option<gix::ObjectId>,
     update_ref: gix::refs::FullName,
+}
+
+/// The object database as the notes plumbing sees it: a tree over
+/// `tree_bytes`, or one that would take the trees loaded so far past
+/// `loaded_bytes`, is refused from its header before it is read.
+///
+/// `gix_note::State` loads fanout subtrees lazily through the object database
+/// it is given, so this bounds every load, not only the root's. The plumbing
+/// wraps the errors it returns, so the refusal is also kept here for
+/// [`Self::outcome`] to report as `repo.resources`.
+struct BoundedNotesObjects<'repo> {
+    repo: &'repo gix::Repository,
+    tree_bytes: u64,
+    loaded_bytes: u64,
+    loaded: Cell<u64>,
+    refused: Cell<Option<String>>,
+}
+
+impl<'repo> BoundedNotesObjects<'repo> {
+    fn new(repo: &'repo gix::Repository) -> Self {
+        Self::with_limits(repo, MAX_NOTES_TREE_BYTES, MAX_NOTES_LOADED_TREE_BYTES)
+    }
+
+    fn with_limits(repo: &'repo gix::Repository, tree_bytes: u64, loaded_bytes: u64) -> Self {
+        Self {
+            repo,
+            tree_bytes,
+            loaded_bytes,
+            loaded: Cell::new(0),
+            refused: Cell::new(None),
+        }
+    }
+
+    /// Account for loading an object of `size` bytes, or explain the refusal.
+    fn admit(&self, id: &gix::oid, size: u64) -> Result<(), String> {
+        if size > self.tree_bytes {
+            return Err(format!(
+                "gate notes tree `{id}` has {size} bytes; limit is {} bytes",
+                self.tree_bytes
+            ));
+        }
+        match self.loaded.get().checked_add(size) {
+            Some(loaded) if loaded <= self.loaded_bytes => {
+                self.loaded.set(loaded);
+                Ok(())
+            }
+            _ => Err(format!(
+                "gate notes trees loaded by one operation exceed {} bytes",
+                self.loaded_bytes
+            )),
+        }
+    }
+
+    /// Map a notes plumbing result, reporting a refusal from [`Self::admit`]
+    /// as `repo.resources` and any other failure as `operation`.
+    fn outcome<T>(
+        &self,
+        result: gix::error::Result<T>,
+        operation: &str,
+    ) -> Result<T, BackendError> {
+        result.map_err(|source| match self.refused.take() {
+            Some(message) => BackendError::new("repo.resources", message),
+            None => notes_error(operation, source),
+        })
+    }
+}
+
+impl gix::objs::Find for BoundedNotesObjects<'_> {
+    fn try_find<'a>(
+        &self,
+        id: &gix::oid,
+        buffer: &'a mut Vec<u8>,
+    ) -> gix::error::Result<Option<gix::objs::Data<'a>>> {
+        let Some(header) = gix::objs::FindHeader::try_header(self.repo, id)? else {
+            return Ok(None);
+        };
+        if let Err(message) = self.admit(id, header.size) {
+            let error = gix::error::Error::from_error(std::io::Error::other(message.clone()));
+            self.refused.set(Some(message));
+            return Err(error);
+        }
+        gix::objs::Find::try_find(self.repo, id, buffer)
+    }
+}
+
+impl gix::objs::Write for BoundedNotesObjects<'_> {
+    fn write(&self, object: &dyn gix::objs::WriteTo) -> gix::error::Result<gix::ObjectId> {
+        gix::objs::Write::write(self.repo, object)
+    }
+
+    fn write_buf(&self, kind: gix::objs::Kind, from: &[u8]) -> gix::error::Result<gix::ObjectId> {
+        gix::objs::Write::write_buf(self.repo, kind, from)
+    }
+
+    fn write_buf_with_known_id(
+        &self,
+        kind: gix::objs::Kind,
+        from: &[u8],
+        id: gix::ObjectId,
+    ) -> gix::error::Result<gix::ObjectId> {
+        gix::objs::Write::write_buf_with_known_id(self.repo, kind, from, id)
+    }
+
+    fn write_stream(
+        &self,
+        kind: gix::objs::Kind,
+        size: u64,
+        from: &mut dyn std::io::Read,
+    ) -> gix::error::Result<gix::ObjectId> {
+        gix::objs::Write::write_stream(self.repo, kind, size, from)
+    }
+
+    fn write_stream_with_known_id(
+        &self,
+        kind: gix::objs::Kind,
+        size: u64,
+        from: &mut dyn std::io::Read,
+        id: gix::ObjectId,
+    ) -> gix::error::Result<gix::ObjectId> {
+        gix::objs::Write::write_stream_with_known_id(self.repo, kind, size, from, id)
+    }
 }
 
 impl Writer {
@@ -32,10 +156,10 @@ impl Writer {
     pub fn gate_note(&self, tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
         let tree = self.exact_tree_id(tree)?;
         let snapshot = self.notes_snapshot()?;
-        let Some(note_blob) = gix::note::plumbing::State::new(snapshot.root_tree, &self.repo)
-            .and_then(|mut notes| notes.get(tree.as_ref(), &self.repo))
-            .map_err(|source| notes_error("could not read gate notes", source))?
-        else {
+        let objects = BoundedNotesObjects::new(&self.repo);
+        let found = gix::note::plumbing::State::new(snapshot.root_tree, &objects)
+            .and_then(|mut notes| notes.get(tree.as_ref(), &objects));
+        let Some(note_blob) = objects.outcome(found, "could not read gate notes")? else {
             return Ok(None);
         };
         let note = match self.read_blob_bounded(&note_blob.to_string(), MAX_NOTE_BYTES) {
@@ -171,7 +295,7 @@ impl Writer {
         })
     }
 
-    /// Refuse a notes root tree above [`MAX_NOTES_ROOT_TREE_BYTES`] from its
+    /// Refuse a notes root tree above [`MAX_NOTES_TREE_BYTES`] from its
     /// header, before the notes plumbing loads and indexes every entry; a
     /// refused write leaves the notes ref and object store unchanged.
     fn ensure_notes_root(&self, root_tree: gix::ObjectId) -> Result<(), BackendError> {
@@ -185,12 +309,12 @@ impl Writer {
                 format!("object `{root_tree}` is {}, expected tree", header.kind()),
             ));
         }
-        if header.size() > MAX_NOTES_ROOT_TREE_BYTES {
+        if header.size() > MAX_NOTES_TREE_BYTES {
             return Err(BackendError::new(
                 "repo.resources",
                 format!(
                     "gate notes tree `{root_tree}` has {} bytes; limit is \
-                     {MAX_NOTES_ROOT_TREE_BYTES} bytes",
+                     {MAX_NOTES_TREE_BYTES} bytes",
                     header.size()
                 ),
             ));
@@ -209,14 +333,26 @@ impl Writer {
         snapshot: &NotesSnapshot,
     ) -> Result<(), BackendError> {
         let actor = actor(committer)?;
-        let note_blob = self
+        // Edit the notes tree before writing the note blob, so a refused edit
+        // leaves the object store unchanged.
+        let note_blob =
+            gix::objs::compute_hash(self.repo.object_hash(), gix::objs::Kind::Blob, note)
+                .map_err(|source| notes_error("could not hash gate note blob", source))?;
+        let objects = BoundedNotesObjects::new(&self.repo);
+        let edited = gix::note::plumbing::State::new(snapshot.root_tree, &objects)
+            .and_then(|mut notes| notes.replace(tree, note_blob, &objects));
+        let edit = objects.outcome(edited, "could not edit gate notes tree")?;
+        let written = self
             .repo
             .write_blob(note)
             .map_err(|source| notes_error("could not write gate note blob", source))?
             .detach();
-        let edit = gix::note::plumbing::State::new(snapshot.root_tree, &self.repo)
-            .and_then(|mut notes| notes.replace(tree, note_blob, &self.repo))
-            .map_err(|source| notes_error("could not edit gate notes tree", source))?;
+        if written != note_blob {
+            return Err(notes_error(
+                "could not write gate note blob",
+                format!("blob was written as `{written}`, expected `{note_blob}`"),
+            ));
+        }
 
         let commit_id = {
             let mut author_time = gix::date::parse::TimeBuf::default();
@@ -313,7 +449,7 @@ mod tests {
 
     use gitmonger_fixtures::GitRepository;
 
-    use super::{GATE_NOTES_REF, MAX_NOTES_ROOT_TREE_BYTES, Storage, Writer};
+    use super::{BoundedNotesObjects, GATE_NOTES_REF, MAX_NOTES_TREE_BYTES, Storage, Writer};
     use crate::write::VcsBackend;
 
     type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
@@ -331,15 +467,11 @@ mod tests {
         Ok((repository, first_tree, second_tree))
     }
 
-    /// Point the gate notes ref at a commit whose root tree has
-    /// [`MAX_NOTES_ROOT_TREE_BYTES`] plus `extra` bytes, and return the commit.
-    fn sized_notes_root(
-        writer: &Writer,
-        repository: &GitRepository,
-        extra: usize,
-    ) -> Result<String> {
+    /// Write a tree of [`MAX_NOTES_TREE_BYTES`] plus `extra` bytes whose
+    /// entries are not notes, and return its id.
+    fn sized_tree(writer: &Writer, repository: &GitRepository, extra: usize) -> Result<String> {
         // Each entry is "100644 <228-byte name>\0<20-byte id>", 256 bytes.
-        let count = usize::try_from(MAX_NOTES_ROOT_TREE_BYTES / 256)?;
+        let count = usize::try_from(MAX_NOTES_TREE_BYTES / 256)?;
         let blob = gix::ObjectId::empty_blob(gix::hash::Kind::Sha1);
         let mut entries = Vec::new();
         for index in 0..count {
@@ -358,14 +490,141 @@ mod tests {
             .detach()
             .to_string();
         let size = repository.git(&["cat-file", "-s", &tree])?;
-        let expected = MAX_NOTES_ROOT_TREE_BYTES + u64::try_from(extra)?;
+        let expected = MAX_NOTES_TREE_BYTES + u64::try_from(extra)?;
         if size.trim() != expected.to_string() {
-            return Err(format!("notes root has {size} bytes, expected {expected}").into());
+            return Err(format!("tree has {size} bytes, expected {expected}").into());
         }
-        let commit = repository.git(&["commit-tree", &tree, "-m", "sized notes root"])?;
+        Ok(tree)
+    }
+
+    /// Point the gate notes ref at a commit of `tree` and return the commit.
+    fn notes_commit(repository: &GitRepository, tree: &str) -> Result<String> {
+        let commit = repository.git(&["commit-tree", tree, "-m", "sized notes"])?;
         let commit = commit.trim().to_owned();
         repository.git(&["update-ref", GATE_NOTES_REF, &commit])?;
         Ok(commit)
+    }
+
+    /// Point the gate notes ref at a commit whose root tree has
+    /// [`MAX_NOTES_TREE_BYTES`] plus `extra` bytes, and return the commit.
+    fn sized_notes_root(
+        writer: &Writer,
+        repository: &GitRepository,
+        extra: usize,
+    ) -> Result<String> {
+        let tree = sized_tree(writer, repository, extra)?;
+        notes_commit(repository, &tree)
+    }
+
+    /// Write a notes root whose only entry is the fanout subtree `subtree`,
+    /// named after the first byte of `annotated`, and return the root's id.
+    fn root_with_fanout(writer: &Writer, annotated: &str, subtree: &str) -> Result<String> {
+        let prefix = annotated.get(..2).ok_or("short object id")?;
+        let entries = vec![gix::objs::tree::Entry {
+            mode: gix::objs::tree::EntryKind::Tree.into(),
+            filename: prefix.into(),
+            oid: gix::ObjectId::from_hex(subtree.as_bytes())?,
+        }];
+        Ok(writer
+            .repo
+            .write_object(gix::objs::Tree { entries })?
+            .detach()
+            .to_string())
+    }
+
+    /// The ids of every object in the repository, one per line.
+    fn all_objects(repository: &GitRepository) -> Result<String> {
+        Ok(repository.git(&[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ])?)
+    }
+
+    #[test]
+    fn notes_subtree_at_the_limit_is_read() {
+        (|| -> Result {
+            let (repository, first_tree, _) = repository_with_two_trees()?;
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let subtree = sized_tree(&writer, &repository, 0)?;
+            let root = root_with_fanout(&writer, &first_tree, &subtree)?;
+            notes_commit(&repository, &root)?;
+            assert_eq!(writer.gate_note(&first_tree)?, None);
+            Ok(())
+        })()
+        .expect("gate notes fixture");
+    }
+
+    #[test]
+    fn oversized_notes_subtree_is_refused_on_read_and_write() {
+        (|| -> Result {
+            let (repository, first_tree, _) = repository_with_two_trees()?;
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let committer = writer.runner()?;
+            let subtree = sized_tree(&writer, &repository, 1)?;
+            let root = root_with_fanout(&writer, &first_tree, &subtree)?;
+            let commit = notes_commit(&repository, &root)?;
+            let expected = format!(
+                "gate notes tree `{subtree}` has {} bytes; limit is {MAX_NOTES_TREE_BYTES} bytes",
+                MAX_NOTES_TREE_BYTES + 1
+            );
+
+            let error = writer
+                .gate_note(&first_tree)
+                .expect_err("an oversized notes subtree must not be read");
+            assert_eq!(error.code(), "repo.resources");
+            assert_eq!(error.message(), expected);
+
+            let before = all_objects(&repository)?;
+            let error = writer
+                .write_gate_note(&first_tree, b"refused\n", &committer)
+                .expect_err("an oversized notes subtree must not be edited");
+            assert_eq!(error.code(), "repo.resources");
+            assert_eq!(error.message(), expected);
+            assert_eq!(repository.rev_parse(GATE_NOTES_REF)?, commit);
+            assert_eq!(all_objects(&repository)?, before);
+            Ok(())
+        })()
+        .expect("gate notes fixture");
+    }
+
+    #[test]
+    fn notes_tree_loads_stop_at_the_operation_total() {
+        (|| -> Result {
+            let (repository, first_tree, _) = repository_with_two_trees()?;
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let subtree = repository.tree_oid("HEAD")?;
+            let root = root_with_fanout(&writer, &first_tree, &subtree)?;
+            let size = |id: &str| -> Result<u64> {
+                Ok(repository.git(&["cat-file", "-s", id])?.trim().parse()?)
+            };
+            let total = size(&root)? + size(&subtree)?;
+            let root = gix::ObjectId::from_hex(root.as_bytes())?;
+            let annotated = gix::ObjectId::from_hex(first_tree.as_bytes())?;
+            let lookup = |loaded_bytes| {
+                let objects = BoundedNotesObjects::with_limits(
+                    &writer.repo,
+                    MAX_NOTES_TREE_BYTES,
+                    loaded_bytes,
+                );
+                let found = gix::note::plumbing::State::new(root, &objects)
+                    .and_then(|mut notes| notes.get(annotated.as_ref(), &objects));
+                objects.outcome(found, "could not read gate notes")
+            };
+
+            assert_eq!(lookup(total)?, None);
+            let error = lookup(total - 1).expect_err("the subtree must exceed the total");
+            assert_eq!(error.code(), "repo.resources");
+            assert_eq!(
+                error.message(),
+                format!(
+                    "gate notes trees loaded by one operation exceed {} bytes",
+                    total - 1
+                )
+            );
+            Ok(())
+        })()
+        .expect("gate notes fixture");
     }
 
     #[test]
@@ -389,9 +648,9 @@ mod tests {
             let commit = sized_notes_root(&writer, &repository, 1)?;
             let tree = repository.tree_oid(&commit)?;
             let expected = format!(
-                "gate notes tree `{tree}` has {} bytes; limit is {MAX_NOTES_ROOT_TREE_BYTES} \
+                "gate notes tree `{tree}` has {} bytes; limit is {MAX_NOTES_TREE_BYTES} \
                  bytes",
-                MAX_NOTES_ROOT_TREE_BYTES + 1
+                MAX_NOTES_TREE_BYTES + 1
             );
 
             let error = writer
@@ -400,21 +659,14 @@ mod tests {
             assert_eq!(error.code(), "repo.resources");
             assert_eq!(error.message(), expected);
 
-            let objects = |repository: &GitRepository| {
-                repository.git(&[
-                    "cat-file",
-                    "--batch-all-objects",
-                    "--batch-check=%(objectname)",
-                ])
-            };
-            let before = objects(&repository)?;
+            let before = all_objects(&repository)?;
             let error = writer
                 .write_gate_note(&first_tree, b"refused\n", &committer)
                 .expect_err("an oversized notes root must not be edited");
             assert_eq!(error.code(), "repo.resources");
             assert_eq!(error.message(), expected);
             assert_eq!(repository.rev_parse(GATE_NOTES_REF)?, commit);
-            assert_eq!(objects(&repository)?, before);
+            assert_eq!(all_objects(&repository)?, before);
             Ok(())
         })()
         .expect("gate notes fixture");

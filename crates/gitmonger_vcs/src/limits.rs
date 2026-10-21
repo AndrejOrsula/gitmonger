@@ -72,12 +72,16 @@ pub(crate) const MAX_GIT_PATH_RECORDS: usize = 100_000;
 /// Bytes of one serialized gate-cache note read from or written to the notes
 /// ref.
 pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
-/// Bytes of the gate-notes root tree object, checked from its header before
-/// the notes plumbing loads and indexes it. Git and gix-note move notes into
-/// two-hex-digit fanout subtrees as the tree fills, so a root they maintain
-/// holds at most 256 subtrees (about 11 KiB with SHA-256 ids) plus a few
-/// hundred flat notes before fanout begins.
-pub(crate) const MAX_NOTES_ROOT_TREE_BYTES: u64 = 1024 * 1024;
+/// Bytes of one gate-notes tree object, the root or a fanout subtree, checked
+/// from its header before the notes plumbing loads and indexes it. Git and
+/// gix-note move notes into two-hex-digit fanout subtrees as a tree fills, so
+/// a tree they maintain holds at most 256 subtrees (about 11 KiB with SHA-256
+/// ids) plus a few hundred flat notes before the next fanout level begins.
+pub(crate) const MAX_NOTES_TREE_BYTES: u64 = 1024 * 1024;
+/// Bytes of gate-notes tree objects one read or write may load in total. A
+/// fanout change can load every subtree of one level; 256 of them stay far
+/// below this when Git or gix-note maintains them.
+pub(crate) const MAX_NOTES_LOADED_TREE_BYTES: u64 = 64 * 1024 * 1024;
 /// Bytes of the owner record read from one operation lock file.
 pub(crate) const MAX_LOCK_PAYLOAD_BYTES: u64 = 4096;
 
