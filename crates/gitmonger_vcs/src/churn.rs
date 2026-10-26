@@ -11,7 +11,7 @@ use gix::bstr::ByteSlice;
 use serde::Serialize;
 use thiserror::Error as ThisError;
 
-use crate::{BackendError, ChangedEntry, Storage, VcsBackend, Writer};
+use crate::{BackendError, ChangedEntry, Snapshot, Storage, VcsBackend, Writer};
 
 pub use crate::limits::{
     MAX_BLAME_HISTORY_BYTES, MAX_CHANGED_PATHS, MAX_COCHANGE_OBSERVATIONS,
@@ -161,6 +161,7 @@ pub struct ChangedPaths {
 
 /// Errors that prevent bounded churn evidence from being represented.
 #[derive(Debug, ThisError)]
+#[must_use]
 pub enum ChurnError {
     /// A repository operation failed.
     #[error(transparent)]
@@ -222,13 +223,13 @@ impl Writer {
     }
 }
 
-fn collect(backend: &Writer, snapshot: crate::Snapshot) -> Result<ChangedPaths, ChurnError> {
+fn collect(backend: &Writer, snapshot: Snapshot) -> Result<ChangedPaths, ChurnError> {
     collect_with_bounds(backend, snapshot, ChurnBounds::default())
 }
 
 fn collect_with_bounds(
     backend: &Writer,
-    snapshot: crate::Snapshot,
+    snapshot: Snapshot,
     bounds: ChurnBounds,
 ) -> Result<ChangedPaths, ChurnError> {
     let base = snapshot.base.clone();
@@ -316,7 +317,7 @@ fn collect_with_bounds(
     })
 }
 
-fn source_exclusions(snapshot: &crate::Snapshot) -> BTreeSet<String> {
+fn source_exclusions(snapshot: &Snapshot) -> BTreeSet<String> {
     let mut excluded = BTreeSet::new();
     excluded.insert(snapshot.target.clone());
     if let Some(range) = &snapshot.range {
@@ -1321,11 +1322,8 @@ mod tests {
 
     use gitmonger_fixtures::GitRepository;
 
-    use super::{
-        ChangedPaths, ChurnBounds, HistoricalTreeBudget, TreeEntrySearch, changed_paths,
-        collect_with_bounds, repeated_cochanges,
-    };
-    use crate::{Storage, VcsBackend, Writer};
+    use super::{ChangedPaths, ChurnBounds, HistoricalTreeBudget, TreeEntrySearch};
+    use crate::{Snapshot, Storage, VcsBackend, Writer};
 
     fn ensure(condition: bool, message: &str) -> Result<(), Box<dyn StdError>> {
         if condition {
@@ -1363,7 +1361,7 @@ mod tests {
         let (repository, _base, target) = history_repository()?;
         let backend = Writer::open(repository.path(), Storage::Memory)?;
         let snapshot = VcsBackend::inspect(&backend, &target, "auto")?;
-        Ok(collect_with_bounds(&backend, snapshot, bounds)?)
+        Ok(super::collect_with_bounds(&backend, snapshot, bounds)?)
     }
 
     fn ensure_incomplete_tree_evidence(
@@ -1422,7 +1420,7 @@ mod tests {
 
     fn history_tree_limits(
         backend: &Writer,
-        snapshot: &crate::Snapshot,
+        snapshot: &Snapshot,
     ) -> Result<(usize, usize), Box<dyn StdError>> {
         let mut current = super::object_id(&snapshot.base)?;
         let mut seen = BTreeSet::new();
@@ -1481,16 +1479,16 @@ mod tests {
                 ..ChurnBounds::default()
             }
         };
-        let exact = collect_with_bounds(&backend, snapshot.clone(), exact_bounds)?;
-        let crossing = collect_with_bounds(&backend, snapshot, crossing_bounds)?;
+        let exact = super::collect_with_bounds(&backend, snapshot.clone(), exact_bounds)?;
+        let crossing = super::collect_with_bounds(&backend, snapshot, crossing_bounds)?;
         Ok((exact, crossing))
     }
 
     #[test]
     fn cochange_and_base_blame_are_bounded_and_deterministic() -> Result<(), Box<dyn StdError>> {
         let (repository, _base, target) = history_repository()?;
-        let first = changed_paths(repository.path(), &target, "auto")?;
-        let second = changed_paths(repository.path(), &target, "auto")?;
+        let first = super::changed_paths(repository.path(), &target, "auto")?;
+        let second = super::changed_paths(repository.path(), &target, "auto")?;
         ensure(first == second, "churn evidence is not deterministic")?;
         ensure(
             first.stats.changed_path_count == 2,
@@ -1530,7 +1528,7 @@ mod tests {
         let target = repository.commit_at("target", 1_700_000_002)?;
 
         let range = format!("{base}..{target}");
-        let evidence = changed_paths(repository.path(), &range, "auto")?;
+        let evidence = super::changed_paths(repository.path(), &range, "auto")?;
         ensure(
             evidence.history.iter().all(|commit| commit.oid != source),
             "range source commit leaked into history",
@@ -1555,7 +1553,8 @@ mod tests {
             },
         ];
         let mut path_text_bytes = 0;
-        let result = repeated_cochanges(&history, &ChurnBounds::default(), &mut path_text_bytes)?;
+        let result =
+            super::repeated_cochanges(&history, &ChurnBounds::default(), &mut path_text_bytes)?;
         ensure(result.pair_count == 2, "candidate pair count differs")?;
         ensure(
             result.repeated_pair_count == 0,
@@ -1576,7 +1575,7 @@ mod tests {
             ..ChurnBounds::default()
         };
         let mut path_text_bytes = 0;
-        let result = repeated_cochanges(&history, &bounds, &mut path_text_bytes)?;
+        let result = super::repeated_cochanges(&history, &bounds, &mut path_text_bytes)?;
         ensure(
             result.pair_count == 1,
             "co-change pair limit was not enforced",
@@ -1608,7 +1607,7 @@ mod tests {
             ..ChurnBounds::default()
         };
         let mut path_text_bytes = 0;
-        let result = repeated_cochanges(&history, &bounds, &mut path_text_bytes)?;
+        let result = super::repeated_cochanges(&history, &bounds, &mut path_text_bytes)?;
         ensure(
             result.observation_count == 1,
             "co-change observation limit was not enforced",
@@ -1725,7 +1724,7 @@ mod tests {
         repository.add_all()?;
         let target = repository.commit_at("target", 1_700_000_200)?;
 
-        let evidence = changed_paths(repository.path(), &target, "auto")?;
+        let evidence = super::changed_paths(repository.path(), &target, "auto")?;
         ensure(base == evidence.base, "bounded history base differs")?;
         ensure(
             evidence.stats.historical_commit_examined_count == 128,

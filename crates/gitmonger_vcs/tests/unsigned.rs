@@ -3,23 +3,20 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::path::Path;
+use std::fmt::Debug;
 use std::process::Command;
+use std::result::Result as StdResult;
 
 use gitmonger_fixtures::GitRepository;
+use gix::ObjectId;
+use gix::Repository;
 
-type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+type Result<T = ()> = StdResult<T, Box<dyn Error + Send + Sync>>;
 
-// Test-only seam: no production commit-writing API exists during P0.
-trait VcsBackend {
-    fn build_tree(&self, base: gix::ObjectId, target: gix::ObjectId) -> Result<gix::ObjectId>;
-    fn commit(&self, tree: gix::ObjectId, source: gix::ObjectId) -> Result<gix::ObjectId>;
-}
+struct Native(Repository);
 
-struct Native(gix::Repository);
-
-impl VcsBackend for Native {
-    fn build_tree(&self, base: gix::ObjectId, target: gix::ObjectId) -> Result<gix::ObjectId> {
+impl Native {
+    fn build_tree(&self, base: ObjectId, target: ObjectId) -> Result<ObjectId> {
         let base = self.0.find_commit(base)?.tree_id()?.detach();
         let target = self.0.find_commit(target)?.tree()?;
         let mut editor = self.0.edit_tree(base)?;
@@ -36,7 +33,7 @@ impl VcsBackend for Native {
         Ok(editor.write()?.detach())
     }
 
-    fn commit(&self, tree: gix::ObjectId, source: gix::ObjectId) -> Result<gix::ObjectId> {
+    fn commit(&self, tree: ObjectId, source: ObjectId) -> Result<ObjectId> {
         let source = self.0.find_commit(source)?;
         let decoded = source.decode()?;
         let message = std::str::from_utf8(decoded.message)?;
@@ -66,7 +63,7 @@ fn output(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(result.stdout)?.trim().to_owned())
 }
 
-fn equal<T: std::fmt::Debug + PartialEq>(actual: &T, expected: &T, label: &str) -> Result {
+fn equal<T: Debug + PartialEq>(actual: &T, expected: &T, label: &str) -> Result {
     if actual != expected {
         return Err(format!("{label}: expected {expected:?}, got {actual:?}").into());
     }
@@ -104,8 +101,8 @@ fn index_free_tree_and_commit_match_git_oracle() -> Result {
         gix::open::Options::default().permissions(gix::open::Permissions::isolated()),
     )?;
     let backend = Native(repo);
-    let base_oid = gix::ObjectId::from_hex(base.as_bytes())?;
-    let target_oid = gix::ObjectId::from_hex(target.as_bytes())?;
+    let base_oid = ObjectId::from_hex(base.as_bytes())?;
+    let target_oid = ObjectId::from_hex(target.as_bytes())?;
     let tree = backend.build_tree(base_oid, target_oid)?;
     let commit = backend.commit(tree, target_oid)?;
 
@@ -153,7 +150,7 @@ fn index_free_tree_and_commit_match_git_oracle() -> Result {
         "source index",
     )?;
     equal(
-        &std::fs::read(fixture.path().join(Path::new("untouched")))?,
+        &std::fs::read(fixture.path().join("untouched"))?,
         &b"must survive replay\r\n".to_vec(),
         "untouched file",
     )?;

@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::fmt::Display;
+use std::io::Read;
 
 use crate::limits::{
     MAX_COMMIT_BYTES, MAX_NOTE_BYTES, MAX_NOTES_LOADED_TREE_BYTES, MAX_NOTES_TREE_BYTES,
@@ -127,7 +128,7 @@ impl gix::objs::Write for BoundedNotesObjects<'_> {
         &self,
         kind: gix::objs::Kind,
         size: u64,
-        from: &mut dyn std::io::Read,
+        from: &mut dyn Read,
     ) -> gix::error::Result<gix::ObjectId> {
         gix::objs::Write::write_stream(self.repo, kind, size, from)
     }
@@ -136,7 +137,7 @@ impl gix::objs::Write for BoundedNotesObjects<'_> {
         &self,
         kind: gix::objs::Kind,
         size: u64,
-        from: &mut dyn std::io::Read,
+        from: &mut dyn Read,
         id: gix::ObjectId,
     ) -> gix::error::Result<gix::ObjectId> {
         gix::objs::Write::write_stream_with_known_id(self.repo, kind, size, from, id)

@@ -4,13 +4,11 @@
 
 use std::error::Error as StdError;
 use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 use std::process::Stdio;
 
 use gitmonger_fixtures::GitRepository;
 use gitmonger_vcs::{HunkEdit, Storage, VcsBackend, Writer};
-use tempfile::tempdir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
 
@@ -55,6 +53,8 @@ fn run_with_index(repository: &GitRepository, index: &Path, args: &[String]) -> 
 }
 
 fn hash_blob(repository: &GitRepository, bytes: &[u8]) -> Result<String> {
+    use std::io::Write as _;
+
     let mut child = repository
         .command()
         .args(["hash-object", "-w", "--stdin"])
@@ -87,7 +87,7 @@ fn oracle_tree(
     updates: &[(&str, u32, &[u8])],
     deletes: &[&str],
 ) -> Result<String> {
-    let directory = tempdir()?;
+    let directory = tempfile::tempdir()?;
     let index = directory.path().join("index");
     run_with_index(
         repository,

@@ -8,7 +8,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use gitmonger_fixtures::{GitRepository, ranges::range_fixture};
+    use gitmonger_fixtures::GitRepository;
+    use gitmonger_fixtures::ranges::range_fixture;
     use gitmonger_vcs::{Error, GitBackend};
 
     type FileState = Vec<(PathBuf, Vec<u8>)>;
@@ -188,13 +189,10 @@ mod tests {
             let paths = snapshot
                 .changes
                 .iter()
-                .map(|change| change.path.clone())
+                .map(|change| change.path.as_str())
                 .collect::<BTreeSet<_>>();
             assert!(!paths.contains("stable.txt"));
-            assert_eq!(
-                paths,
-                BTreeSet::from(["delete-readd.txt".into(), "net-added.txt".into()])
-            );
+            assert_eq!(paths, BTreeSet::from(["delete-readd.txt", "net-added.txt"]));
             Ok(())
         })()
         .expect("net range paths");
@@ -226,7 +224,11 @@ mod tests {
                 .env("GIT_COMMITTER_EMAIL", "committer@gitmonger.invalid")
                 .env("GIT_COMMITTER_DATE", "@1700000001 +0000")
                 .output()?;
-            assert!(output.status.success());
+            assert!(
+                output.status.success(),
+                "fixture commit failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
             let head = repository.head_oid()?;
 
             let backend = GitBackend::open(repository.path())?;

@@ -5,12 +5,11 @@
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
-use tempfile::{TempDir, tempdir};
+use gitmonger_fixtures::GitRepository;
+use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type ObjectId = gix::ObjectId;
@@ -67,11 +66,6 @@ impl Signer {
     }
 }
 
-// Test-only seam for the two signing implementations.
-trait VcsBackend {
-    fn commit(&self, tree: ObjectId, source: ObjectId, signer: &Signer) -> Result<ObjectId>;
-}
-
 struct Native(gix::Repository);
 
 impl Native {
@@ -81,9 +75,7 @@ impl Native {
             gix::open::Options::default().permissions(gix::open::Permissions::isolated()),
         )?))
     }
-}
 
-impl VcsBackend for Native {
     fn commit(&self, tree: ObjectId, source: ObjectId, signer: &Signer) -> Result<ObjectId> {
         let source = self.0.find_commit(source)?;
         let mut commit = source.decode()?.into_owned()?;
@@ -102,7 +94,7 @@ impl VcsBackend for Native {
 
 struct GitOracle<'a>(&'a GitRepository);
 
-impl VcsBackend for GitOracle<'_> {
+impl GitOracle<'_> {
     fn commit(&self, tree: ObjectId, source: ObjectId, signer: &Signer) -> Result<ObjectId> {
         let parent_revision = format!("{source}^");
         let parent = text(
@@ -159,6 +151,8 @@ fn run(command: &mut Command) -> Result<Output> {
 }
 
 fn run_with_input(command: &mut Command, input: &[u8]) -> Result<Output> {
+    use std::io::Write as _;
+
     let display = format!("{command:?}");
     let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().ok_or("command stdin was not piped")?;
@@ -173,7 +167,7 @@ fn text(command: &mut Command) -> Result<String> {
 
 fn gpg_signer() -> Result<Signer> {
     let mut signer = Signer::OpenPgp {
-        home: tempdir()?,
+        home: tempfile::tempdir()?,
         fingerprint: String::new(),
     };
     let home_path = if let Signer::OpenPgp { home, .. } = &signer {
@@ -231,7 +225,7 @@ fn gpg_signer() -> Result<Signer> {
 }
 
 fn ssh_signer() -> Result<Signer> {
-    let home = tempdir()?;
+    let home = tempfile::tempdir()?;
     let private_key = home.path().join("signing-key");
     let private_key_string = path_string(&private_key)?;
     run(Command::new("ssh-keygen").args([
@@ -501,37 +495,56 @@ fn assert_both_backends_error(signer: &Signer) -> Result {
 
 #[test]
 fn native_and_git_openpgp_signatures_match() -> Result {
-    if skip_without_host_tool("native_and_git_openpgp_signatures_match", &["gpg"]) {
+    if gitmonger_fixtures::skip_without_host_tool(
+        "native_and_git_openpgp_signatures_match",
+        &["gpg"],
+    ) {
         return Ok(());
     }
     let signer = gpg_signer()?;
-    compare_paths(&signer, true, Some("G"), true)
+    compare_paths(
+        &signer,
+        true, // allow SSH signatures
+        Some("G"),
+        true, // require Git to report a good signature
+    )
 }
 
 #[test]
 fn native_and_git_ssh_signatures_match() -> Result {
-    if skip_without_host_tool("native_and_git_ssh_signatures_match", &["ssh-keygen"]) {
+    if gitmonger_fixtures::skip_without_host_tool(
+        "native_and_git_ssh_signatures_match",
+        &["ssh-keygen"],
+    ) {
         return Ok(());
     }
     let signer = ssh_signer()?;
-    compare_paths(&signer, true, Some("G"), true)
+    compare_paths(
+        &signer,
+        true, // allow SSH signatures
+        Some("G"),
+        true, // require Git to report a good signature
+    )
 }
 
 #[test]
 fn untrusted_ssh_signature_is_the_d2_warning_state() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "untrusted_ssh_signature_is_the_d2_warning_state",
         &["ssh-keygen"],
     ) {
         return Ok(());
     }
     let signer = ssh_signer()?;
-    compare_paths(&signer, false, None, false)
+    compare_paths(
+        &signer, false, // reject SSH trust configuration
+        None, false, // do not require Git's good-signature log message
+    )
 }
 
 #[test]
 fn runtime_signature_status_aborts_on_unsigned_and_tampered_commits() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "runtime_signature_status_aborts_on_unsigned_and_tampered_commits",
         &["gpg"],
     ) {
@@ -567,13 +580,13 @@ fn runtime_signature_status_aborts_on_unsigned_and_tampered_commits() -> Result 
 
 #[test]
 fn unavailable_openpgp_key_is_an_error_for_both_backends() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "unavailable_openpgp_key_is_an_error_for_both_backends",
         &["gpg"],
     ) {
         return Ok(());
     }
-    let home = tempdir()?;
+    let home = tempfile::tempdir()?;
     let signer = Signer::OpenPgp {
         home,
         fingerprint: "0000000000000000000000000000000000000000".to_owned(),
@@ -583,13 +596,13 @@ fn unavailable_openpgp_key_is_an_error_for_both_backends() -> Result {
 
 #[test]
 fn unavailable_ssh_key_is_an_error_for_both_backends() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "unavailable_ssh_key_is_an_error_for_both_backends",
         &["ssh-keygen"],
     ) {
         return Ok(());
     }
-    let home = tempdir()?;
+    let home = tempfile::tempdir()?;
     let signer = Signer::Ssh {
         private_key: home.path().join("missing-signing-key"),
         allowed_signers: home.path().join("allowed-signers"),
@@ -623,14 +636,26 @@ fn status_action(status: &str, require_good: bool) -> StatusAction {
 #[test]
 fn d2_signature_status_policy_is_explicit() {
     for status in ["N", "B", "?", ""] {
-        assert_eq!(status_action(status, false), StatusAction::Abort);
+        assert_eq!(
+            status_action(status, false),
+            StatusAction::Abort,
+            "status {status:?} without required signature trust",
+        );
     }
     for status in ["E", "U", "X", "Y", "R"] {
-        assert_eq!(status_action(status, false), StatusAction::Warn);
+        assert_eq!(
+            status_action(status, false),
+            StatusAction::Warn,
+            "status {status:?} without required signature trust",
+        );
     }
     assert_eq!(status_action("G", false), StatusAction::Accept);
     for status in ["N", "B", "E", "U", "X", "Y", "R"] {
-        assert_eq!(status_action(status, true), StatusAction::Abort);
+        assert_eq!(
+            status_action(status, true),
+            StatusAction::Abort,
+            "status {status:?} when good signature is required",
+        );
     }
     assert_eq!(status_action("G", true), StatusAction::Accept);
 }

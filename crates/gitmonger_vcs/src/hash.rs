@@ -1,6 +1,7 @@
 //! Content hashing shared by hunk identities and gate cache keys.
 
 use crate::BackendError;
+use gix::hash::Kind;
 
 /// Hash the exact concatenation of byte slices with SHA-256.
 ///
@@ -11,7 +12,7 @@ use crate::BackendError;
 ///
 /// Returns a backend error if the configured hash implementation cannot finish.
 pub fn sha256<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Result<String, BackendError> {
-    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha256);
+    let mut hasher = gix::hash::hasher(Kind::Sha256);
     for part in parts {
         hasher.update(part);
     }
@@ -23,12 +24,10 @@ pub fn sha256<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Result<String, B
 
 #[cfg(test)]
 mod tests {
-    use super::sha256;
-
     #[test]
     fn raw_sha256_matches_standard_vector_across_parts() {
         assert_eq!(
-            sha256([b"a".as_slice(), b"bc".as_slice()]).expect("SHA-256"),
+            super::sha256([b"a".as_slice(), b"bc".as_slice()]).expect("SHA-256"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }

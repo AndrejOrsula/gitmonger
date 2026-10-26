@@ -23,6 +23,7 @@ pub struct TextEdit {
 }
 
 /// Errors from the text-only diff primitive.
+#[must_use]
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum DiffError {
     /// Git treats a blob containing NUL as binary for line-oriented diffs.
@@ -46,6 +47,25 @@ pub enum DiffError {
 /// [`DiffError::Resources`] when the line model cannot represent or allocate
 /// the required intermediate state.
 pub fn line_edits(before: &[u8], after: &[u8]) -> Result<Vec<TextEdit>, DiffError> {
+    line_edits_with_budget(before, after, usize::MAX)
+}
+
+/// Return line edits while limiting the returned vector's allocated capacity.
+///
+/// `max_output_bytes` counts only the `TextEdit` vector capacity. Callers that
+/// retain multiple scripts must also account for their collection and all
+/// previously retained script capacities.
+///
+/// # Errors
+///
+/// Returns [`DiffError::Binary`] for NUL-containing blobs, or
+/// [`DiffError::Resources`] when the result capacity would exceed the budget
+/// or the diff cannot be represented or allocated.
+pub fn line_edits_with_budget(
+    before: &[u8],
+    after: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<TextEdit>, DiffError> {
     if before.contains(&0) || after.contains(&0) {
         return Err(DiffError::Binary);
     }
@@ -58,11 +78,35 @@ pub fn line_edits(before: &[u8], after: &[u8]) -> Result<Vec<TextEdit>, DiffErro
     input.update_after(gix::diff::blob::sources::byte_lines(after));
     let diff =
         gix::diff::blob::diff_with_slider_heuristics(gix::diff::blob::Algorithm::Histogram, &input);
-    let mut edits = Vec::new();
+    let mut edits = Vec::<TextEdit>::new();
     for hunk in diff.hunks() {
-        edits
-            .try_reserve(1)
-            .map_err(|error| resource_error(&format!("hunk output allocation failed: {error}")))?;
+        let required_capacity = edits
+            .len()
+            .checked_add(1)
+            .ok_or_else(|| resource_error("hunk output length overflowed usize"))?;
+        let max_capacity = max_output_bytes / size_of::<TextEdit>();
+        if required_capacity > max_capacity {
+            return Err(resource_error(
+                "hunk output exceeds the retained edit-script budget",
+            ));
+        }
+        if required_capacity > edits.capacity() {
+            let geometric_capacity = edits.capacity().checked_mul(2).unwrap_or(max_capacity);
+            let requested_capacity = required_capacity.max(geometric_capacity.min(max_capacity));
+            let additional = requested_capacity - edits.len();
+            edits.try_reserve_exact(additional).map_err(|error| {
+                resource_error(&format!("hunk output allocation failed: {error}"))
+            })?;
+        }
+        let output_bytes = edits
+            .capacity()
+            .checked_mul(size_of::<TextEdit>())
+            .ok_or_else(|| resource_error("hunk output capacity overflowed usize"))?;
+        if output_bytes > max_output_bytes {
+            return Err(resource_error(
+                "hunk output exceeds the retained edit-script budget",
+            ));
+        }
         edits.push(TextEdit {
             before_start: usize::try_from(hunk.before.start)
                 .map_err(|_| resource_error("before hunk position cannot fit usize"))?,

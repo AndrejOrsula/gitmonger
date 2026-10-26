@@ -180,7 +180,7 @@ fn unsigned_overlay_and_persistent_writes_match_target_tree() {
         let persistent_tree = persistent.build_tree(&base_tree, &target_tree, &paths)?;
         assert_eq!(persistent_tree, target_tree);
         let persisted = repository.git(&["cat-file", "-e", &format!("{persistent_tree}^{{tree}}")]);
-        assert!(persisted.is_ok());
+        assert!(persisted.is_ok(), "{persisted:?}");
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");

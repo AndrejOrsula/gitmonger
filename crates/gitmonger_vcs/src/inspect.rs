@@ -1,7 +1,6 @@
 //! Read-only inspection of a Git repository.
 
 use std::cell::Cell;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use gix::bstr::BString;
@@ -14,7 +13,11 @@ use crate::limits::{
     TREE_DIFF_BOUNDS,
 };
 
-type TreeChanges = (Vec<ChangedEntry>, Vec<(String, String)>);
+#[derive(Debug)]
+struct TreeChanges {
+    entries: Vec<ChangedEntry>,
+    renames: Vec<(String, String)>,
+}
 
 /// A read-only Git repository backend.
 #[derive(Debug)]
@@ -369,8 +372,8 @@ impl GitBackend {
                 .next()
                 .map(|parent| parent.to_string()),
             dirty,
-            changes: changes.0,
-            renames: changes.1,
+            changes: changes.entries,
+            renames: changes.renames,
             subjects,
         })
     }
@@ -788,7 +791,7 @@ impl GitBackend {
         entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         renames.sort_unstable();
         renames.dedup();
-        Ok((entries, renames))
+        Ok(TreeChanges { entries, renames })
     }
 
     fn subjects(&self, target_id: gix::ObjectId) -> Result<Vec<String>, Error> {
@@ -1161,6 +1164,8 @@ fn path_string_for_message(path: &Path) -> String {
 }
 
 fn bytes_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
     let mut output = String::with_capacity(bytes.len().saturating_mul(3));
     for (index, byte) in bytes.iter().copied().enumerate() {
         if index != 0 {
@@ -1472,9 +1477,10 @@ mod tests {
         entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
         renames.sort_unstable();
 
-        assert_eq!(bounded, (entries, renames));
+        assert_eq!(bounded.entries, entries);
+        assert_eq!(bounded.renames, renames);
         assert_eq!(
-            bounded.1,
+            bounded.renames,
             [
                 ("old.txt".to_owned(), "new.txt".to_owned()),
                 ("same-old.txt".to_owned(), "same-new.txt".to_owned()),
@@ -1489,12 +1495,12 @@ mod tests {
             object_bytes: 200,
             ..TREE_DIFF_BOUNDS
         };
-        let (entries, renames) = changes(bounds)??;
+        let changes = changes(bounds)??;
         assert_eq!(
-            renames,
+            changes.renames,
             [("same-old.txt".to_owned(), "same-new.txt".to_owned())]
         );
-        assert_eq!(entries.len(), 5);
+        assert_eq!(changes.entries.len(), 5);
         Ok(())
     }
 

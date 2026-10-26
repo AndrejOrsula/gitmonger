@@ -1,11 +1,16 @@
 //! The [`VcsBackend`] implementation for [`Writer`].
 
-use super::trees::path_depth;
+use std::path::PathBuf;
+
+use crate::inspect::{Snapshot, TreeEntry};
+use crate::limits::{
+    MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES, MAX_PUBLICATION_COMMITS, MAX_REMOTE_REFS,
+};
+use crate::{CheckoutState, Dirty, OperationLock};
+
 use super::{
-    BackendError, CheckoutState, CommitRecord, CommitSpec, Dirty, HunkEdit, MAX_GIT_STDERR_BYTES,
-    MAX_GIT_STDOUT_BYTES, MAX_PUBLICATION_COMMITS, MAX_REMOTE_REFS, OperationLock, PathBuf,
-    Published, RefEdit, RefValue, RepoState, SignMode, Signature, Snapshot, TreeEntry, VcsBackend,
-    Writer, ensure_commit_bytes,
+    BackendError, CommitRecord, CommitSpec, HunkEdit, Published, RefEdit, RefValue, RepoState,
+    SignMode, Signature, VcsBackend, Writer,
 };
 
 impl VcsBackend for Writer {
@@ -159,32 +164,32 @@ impl VcsBackend for Writer {
                 })?;
         let mut deletions = changes
             .iter()
-            .filter(|(_, _, target)| target.is_none())
+            .filter(|change| change.target_entry.is_none())
             .collect::<Vec<_>>();
         deletions.sort_unstable_by(|left, right| {
-            path_depth(&right.0)
-                .cmp(&path_depth(&left.0))
-                .then_with(|| left.0.cmp(&right.0))
+            super::trees::path_depth(&right.path)
+                .cmp(&super::trees::path_depth(&left.path))
+                .then_with(|| left.path.cmp(&right.path))
         });
-        for (path, _, _) in deletions {
+        for change in deletions {
             editor
-                .remove_leaf(path)
-                .map_err(|source| Self::path_conflict(path, source.to_string()))?;
+                .remove_leaf(&change.path)
+                .map_err(|source| Self::path_conflict(&change.path, source.to_string()))?;
         }
         let mut additions = changes
             .iter()
-            .filter(|(_, _, target)| target.is_some())
+            .filter(|change| change.target_entry.is_some())
             .collect::<Vec<_>>();
         additions.sort_unstable_by(|left, right| {
-            path_depth(&left.0)
-                .cmp(&path_depth(&right.0))
-                .then_with(|| left.0.cmp(&right.0))
+            super::trees::path_depth(&left.path)
+                .cmp(&super::trees::path_depth(&right.path))
+                .then_with(|| left.path.cmp(&right.path))
         });
-        for (path, _, target_entry) in additions {
-            if let Some(target_entry) = target_entry {
+        for change in additions {
+            if let Some(target_entry) = change.target_entry {
                 editor
-                    .upsert(path, target_entry.mode.kind(), target_entry.oid)
-                    .map_err(|source| Self::path_conflict(path, source.to_string()))?;
+                    .upsert(&change.path, target_entry.mode.kind(), target_entry.oid)
+                    .map_err(|source| Self::path_conflict(&change.path, source.to_string()))?;
             }
         }
         let tree =
@@ -195,7 +200,7 @@ impl VcsBackend for Writer {
                     code: "repo.write".to_owned(),
                     message: format!("could not write replay tree: {source}"),
                 })?;
-        self.ensure_written_trees(tree, changes.iter().map(|(path, _, _)| path.as_str()))?;
+        self.ensure_written_trees(tree, changes.iter().map(|change| change.path.as_str()))?;
         Ok(tree.to_string())
     }
 
@@ -283,7 +288,7 @@ impl VcsBackend for Writer {
                 self.reject_memory("native signing")?;
                 // A signature only adds bytes: bound the payload before the
                 // signer serializes and receives it.
-                ensure_commit_bytes(&commit, "commit payload to sign")?;
+                super::support::ensure_commit_bytes(&commit, "commit payload to sign")?;
                 let options = self.repo.commit_signing_options().map_err(|source| {
                     BackendError::Repository {
                         code: "repo.signing".to_owned(),
@@ -302,7 +307,7 @@ impl VcsBackend for Writer {
                 self.write_unsigned_commit(signed)
             }
             SignMode::GitBinary => {
-                ensure_commit_bytes(&commit, "commit payload to sign")?;
+                super::support::ensure_commit_bytes(&commit, "commit payload to sign")?;
                 self.commit_git_binary(spec)
             }
         }

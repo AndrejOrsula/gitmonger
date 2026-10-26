@@ -6,6 +6,7 @@ const RFC3339_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f%:z";
 const MAX_NORMALIZED_LEN: usize = 35;
 
 /// An error while parsing or obtaining a Git timestamp.
+#[must_use]
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DateError {
     /// A schedule date is not a supported RFC 3339 timestamp.
@@ -246,7 +247,8 @@ fn normalize(input: &str, shape: LexicalShape) -> Result<String, DateError> {
     let long_fraction = shape
         .fraction
         .and_then(|(start, end)| (end.saturating_sub(start) > 9).then_some((start, end)));
-    for (index, byte) in bytes.iter().copied().enumerate() {
+    let prefix_bytes = bytes.iter().copied().enumerate();
+    for (index, byte) in prefix_bytes {
         if index >= shape.zone_start {
             break;
         }
@@ -266,7 +268,8 @@ fn normalize(input: &str, shape: LexicalShape) -> Result<String, DateError> {
     if zone_is_z {
         normalized.push_str("+00:00");
     } else {
-        for byte in bytes.iter().copied().skip(shape.zone_start) {
+        let zone_bytes = bytes.iter().copied().skip(shape.zone_start);
+        for byte in zone_bytes {
             normalized.push(char::from(byte));
         }
     }

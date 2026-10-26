@@ -1,6 +1,6 @@
 //! Shared policy for Git subprocesses owned by the VCS backend.
 
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io;
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 
@@ -105,6 +105,8 @@ pub(crate) fn output_with_limits(
     stdout_limit: usize,
     stderr_limit: usize,
 ) -> io::Result<BoundedOutput> {
+    use std::io::{Seek, SeekFrom, Write};
+
     match input {
         Some(input) => {
             let mut file = tempfile::tempfile()?;
@@ -144,6 +146,7 @@ pub(crate) fn checkout_error(output: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{checkout_error, new};
+    use std::error::Error;
     use std::ffi::OsStr;
 
     #[test]
@@ -155,9 +158,17 @@ mod tests {
             ("LANGUAGE", "C"),
             ("GIT_TERMINAL_PROMPT", "0"),
         ] {
-            assert!(env.iter().any(|(name, actual)| {
-                *name == OsStr::new(key) && *actual == Some(OsStr::new(value))
-            }));
+            let actual_values = env
+                .iter()
+                .filter(|(name, _)| *name == OsStr::new(key))
+                .map(|(_, actual)| *actual)
+                .collect::<Vec<_>>();
+            assert!(
+                actual_values
+                    .iter()
+                    .any(|actual| *actual == Some(OsStr::new(value))),
+                "expected {key}={value}; actual matching values: {actual_values:?}"
+            );
         }
         for key in [
             "GIT_DIR",
@@ -181,7 +192,7 @@ mod tests {
     }
 
     #[test]
-    fn output_limits_retained_git_output() -> Result<(), Box<dyn std::error::Error>> {
+    fn output_limits_retained_git_output() -> Result<(), Box<dyn Error>> {
         let mut command = new();
         command.arg("--version");
         let output = super::output_with_limits(command, None, 3, 3)?;

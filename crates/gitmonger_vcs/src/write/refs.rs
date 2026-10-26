@@ -1,11 +1,19 @@
 //! Ref names and targets, prefix listings and reachability.
 
-use std::collections::{BinaryHeap, HashMap};
+use gix::date::SecondsSinceUnixEpoch;
+use gix::objs::Kind;
+use gix::refs::{FullName, TargetRef};
+use gix::shallow::Commits;
+use gix::{Commit, ObjectId};
+use std::collections::{BinaryHeap, HashMap, TryReserveError};
+use std::fmt::Display;
 
-use super::{BackendError, MAX_COMMIT_BYTES, RefValue, Writer, ref_limit_error, resource_error};
+use crate::limits::MAX_COMMIT_BYTES;
+
+use super::{BackendError, RefValue, Writer};
 
 impl Writer {
-    pub(super) fn ref_name(name: &str) -> Result<gix::refs::FullName, BackendError> {
+    pub(super) fn ref_name(name: &str) -> Result<FullName, BackendError> {
         name.to_owned()
             .try_into()
             .map_err(|source| BackendError::RefEdit {
@@ -63,9 +71,9 @@ impl Writer {
             })?;
             seen = seen.saturating_add(1);
             if seen > limit {
-                return Err(ref_limit_error(prefix, limit));
+                return Err(super::support::ref_limit_error(prefix, limit));
             }
-            let gix::refs::TargetRef::Object(oid) = reference.target() else {
+            let TargetRef::Object(oid) = reference.target() else {
                 continue;
             };
             values.try_reserve(1).map_err(|error| {
@@ -105,7 +113,7 @@ impl Writer {
     /// shallow repository's `shallow` file as having no parents.
     pub(super) fn remote_refs_containing(
         &self,
-        target: gix::ObjectId,
+        target: ObjectId,
         remotes: Vec<RefValue>,
         limit: usize,
     ) -> Result<Vec<String>, BackendError> {
@@ -208,7 +216,7 @@ impl Writer {
     fn publication_mark(
         &self,
         walk: &mut Publication,
-        id: gix::ObjectId,
+        id: ObjectId,
         flag: u8,
     ) -> Result<(), BackendError> {
         if id == walk.target {
@@ -281,7 +289,7 @@ impl Writer {
         walk: &mut Publication,
         stack: &mut Vec<Visit>,
         entered: &mut usize,
-        tip: gix::ObjectId,
+        tip: ObjectId,
     ) -> Result<bool, BackendError> {
         stack.clear();
         push_visit(walk, stack, Visit::Enter(tip))?;
@@ -344,19 +352,19 @@ impl Writer {
 
     /// Read commit `id` after its header shows a commit within
     /// [`MAX_COMMIT_BYTES`].
-    fn publication_commit(&self, id: gix::ObjectId) -> Result<gix::Commit<'_>, BackendError> {
+    fn publication_commit(&self, id: ObjectId) -> Result<Commit<'_>, BackendError> {
         let header = self
             .repo
             .find_header(id)
             .map_err(|source| walk_error(id, &source))?;
-        if header.kind() != gix::objs::Kind::Commit {
+        if header.kind() != Kind::Commit {
             return Err(walk_error(
                 id,
                 &format!("object is {}, expected commit", header.kind()),
             ));
         }
         if header.size() > MAX_COMMIT_BYTES {
-            return Err(resource_error(format!(
+            return Err(super::support::resource_error(format!(
                 "commit `{id}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
                 header.size()
             )));
@@ -375,7 +383,7 @@ const ANCESTOR: u8 = 2;
 /// What the publication walk knows about one commit.
 struct Mark {
     /// Committer time in seconds; the walk expands the newest commit first.
-    time: gix::date::SecondsSinceUnixEpoch,
+    time: SecondsSinceUnixEpoch,
     /// [`REMOTE`] and [`ANCESTOR`] as reached so far.
     flags: u8,
     /// The flags already passed to the parents.
@@ -397,16 +405,16 @@ impl Mark {
 /// State of one publication check.
 struct Publication {
     /// The commit whose publication is checked.
-    target: gix::ObjectId,
+    target: ObjectId,
     /// Bound on marked commits, and on attribution steps and pending parents.
     limit: usize,
     /// Commits of a shallow repository whose parents are not present, sorted.
-    shallow: Option<gix::shallow::Commits>,
+    shallow: Option<Commits>,
     /// Every commit the walk reached, except the target.
-    marks: HashMap<gix::ObjectId, Mark>,
+    marks: HashMap<ObjectId, Mark>,
     /// Marked commits with a flag to pass, by committer time; each at most
     /// once.
-    queue: BinaryHeap<(gix::date::SecondsSinceUnixEpoch, gix::ObjectId)>,
+    queue: BinaryHeap<(SecondsSinceUnixEpoch, ObjectId)>,
     /// Queued commits for which [`Mark::is_live`] holds.
     live: usize,
     /// Whether [`REMOTE`] reached the target.
@@ -414,13 +422,13 @@ struct Publication {
 }
 
 impl Publication {
-    fn is_shallow(&self, id: gix::ObjectId) -> bool {
+    fn is_shallow(&self, id: ObjectId) -> bool {
         self.shallow
             .as_ref()
             .is_some_and(|shallow| shallow.binary_search(&id).is_ok())
     }
 
-    fn decide(&mut self, id: gix::ObjectId, contains: bool) -> Result<(), BackendError> {
+    fn decide(&mut self, id: ObjectId, contains: bool) -> Result<(), BackendError> {
         let Some(mark) = self.marks.get_mut(&id) else {
             return Err(walk_error(
                 id,
@@ -432,7 +440,7 @@ impl Publication {
     }
 
     fn exceeded(&self) -> BackendError {
-        resource_error(format!(
+        super::support::resource_error(format!(
             "the publication check exceeds {} commits of history under `refs/remotes/`; it \
              cannot prove the target unpublished",
             self.limit
@@ -443,9 +451,9 @@ impl Publication {
 /// One step of the attribution search's explicit depth-first stack.
 enum Visit {
     /// Decide whether a commit's history contains the target.
-    Enter(gix::ObjectId),
+    Enter(ObjectId),
     /// Every parent of an entered commit was decided without the target.
-    Exit(gix::ObjectId),
+    Exit(ObjectId),
 }
 
 /// Push `visit`, unless the stack already holds `limit` steps.
@@ -464,13 +472,13 @@ fn push_visit(
     Ok(())
 }
 
-fn walk_error(id: gix::ObjectId, source: &dyn std::fmt::Display) -> BackendError {
+fn walk_error(id: ObjectId, source: &dyn Display) -> BackendError {
     BackendError::Repository {
         code: "repo.rev_walk".to_owned(),
         message: format!("could not walk remote history at `{id}`: {source}"),
     }
 }
 
-fn allocation_error(error: &std::collections::TryReserveError) -> BackendError {
-    resource_error(format!("could not allocate the publication check: {error}"))
+fn allocation_error(error: &TryReserveError) -> BackendError {
+    super::support::resource_error(format!("could not allocate the publication check: {error}"))
 }

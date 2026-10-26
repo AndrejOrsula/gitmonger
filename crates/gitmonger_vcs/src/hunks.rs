@@ -7,8 +7,9 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use crate::diff::{DiffError, TextEdit, line_edits};
-use crate::hash::sha256;
+use crate::diff;
+use crate::diff::{DiffError, TextEdit};
+use crate::hash;
 
 const NO_NEWLINE_MARKER: &[u8] = b"\\ No newline at end of file\n";
 
@@ -54,7 +55,7 @@ pub struct HunkRecord {
 /// [`DiffError::Resources`] when the bounded diff or catalogue cannot be
 /// represented.
 pub fn text_hunks(before: Vec<u8>, after: Vec<u8>) -> Result<TextHunks, DiffError> {
-    let edits = line_edits(&before, &after)?;
+    let edits = diff::line_edits(&before, &after)?;
     let before_lines = line_ranges(&before)?;
     let after_lines = line_ranges(&after)?;
 
@@ -261,7 +262,7 @@ fn make_body_and_fingerprint(
         edit.after_end,
         b'+',
     )?;
-    let digest = sha256([fingerprint_body.as_slice()])
+    let digest = hash::sha256([fingerprint_body.as_slice()])
         .map_err(|error| resource_error(&format!("hunk fingerprint failed: {error}")))?;
     let fingerprint = digest
         .get(..8)
@@ -285,7 +286,7 @@ fn append_prefixed_lines(
             .get(line_index)
             .ok_or_else(|| resource_error("hunk line index is out of range"))?;
         let line = bytes
-            .get(line_range.clone())
+            .get(line_range.start..line_range.end)
             .ok_or_else(|| resource_error("hunk line byte range is out of range"))?;
         append_prefixed_line(body, line, prefix, true)?;
         append_prefixed_line(fingerprint_body, line, prefix, false)?;
@@ -432,7 +433,8 @@ fn resource_error(message: &str) -> DiffError {
 
 #[cfg(test)]
 mod tests {
-    use super::{HunkRecord, NO_NEWLINE_MARKER, sha256, text_hunks};
+    use super::{HunkRecord, NO_NEWLINE_MARKER, text_hunks};
+    use crate::hash;
     use std::collections::BTreeSet;
     use std::fs;
 
@@ -703,7 +705,7 @@ mod tests {
                 fingerprint_body.extend_from_slice(line);
             }
         }
-        let digest = match sha256([fingerprint_body.as_slice()]) {
+        let digest = match hash::sha256([fingerprint_body.as_slice()]) {
             Ok(value) => value,
             Err(error) => panic!("oracle fingerprint failed: {error}"),
         };

@@ -37,7 +37,7 @@ fn file_state(root: &Path) -> Result<FileState, Box<dyn StdError>> {
     Ok(files)
 }
 
-fn path_set(paths: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+fn path_set<'a>(paths: impl IntoIterator<Item = &'a str>) -> BTreeSet<&'a str> {
     paths.into_iter().collect()
 }
 
@@ -61,9 +61,15 @@ fn inspect_discovers_nested_repositories_and_peels_annotated_tags() -> Result<()
     let snapshot = GitBackend::open(nested)?.inspect("target-tag", "auto")?;
     let after = file_state(repository.path())?;
 
-    assert_eq!(before, after);
-    assert_eq!(snapshot.target, target);
-    assert_eq!(snapshot.base, base);
+    assert_eq!(before, after, "inspection must not modify repository files");
+    assert_eq!(
+        snapshot.target, target,
+        "annotated target tag must be peeled"
+    );
+    assert_eq!(
+        snapshot.base, base,
+        "auto base must select the target parent"
+    );
     assert_eq!(snapshot.head.as_deref(), Some(target.as_str()));
     assert_eq!(snapshot.branch.as_deref(), Some("refs/heads/main"));
     assert_eq!(snapshot.parent_count, 1);
@@ -71,8 +77,8 @@ fn inspect_discovers_nested_repositories_and_peels_annotated_tags() -> Result<()
     assert_eq!(snapshot.subjects, ["target", "base"]);
     assert_eq!(snapshot.renames, [] as [(String, String); 0]);
     assert_eq!(
-        path_set(snapshot.changes.iter().map(|change| change.path.clone())),
-        path_set(["node".to_owned(), "node/child".to_owned()]),
+        path_set(snapshot.changes.iter().map(|change| change.path.as_str())),
+        path_set(["node", "node/child"]),
     );
 
     let node = snapshot
@@ -96,14 +102,12 @@ fn inspect_discovers_nested_repositories_and_peels_annotated_tags() -> Result<()
             .all(|change| !change.path.ends_with('/') && change.path != "nested")
     );
 
-    let git_paths = repository
-        .git(&["diff", "--name-only", &base, &target])?
-        .lines()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+    let git_output = repository.git(&["diff", "--name-only", &base, &target])?;
+    let git_paths = git_output.lines().collect::<BTreeSet<_>>();
     assert_eq!(
-        path_set(snapshot.changes.into_iter().map(|change| change.path)),
-        git_paths
+        path_set(snapshot.changes.iter().map(|change| change.path.as_str())),
+        git_paths,
+        "reported paths must match Git for a file-to-directory change"
     );
     Ok(())
 }
@@ -121,14 +125,12 @@ fn inspect_file_to_directory_changes_match_git_paths_in_reverse() -> Result<(), 
     let target = repository.commit_at("target", 1_700_000_001)?;
 
     let snapshot = GitBackend::open(repository.path())?.inspect(&target, &base)?;
-    let git_paths = repository
-        .git(&["diff", "--name-only", &base, &target])?
-        .lines()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
+    let git_output = repository.git(&["diff", "--name-only", &base, &target])?;
+    let git_paths = git_output.lines().collect::<BTreeSet<_>>();
     assert_eq!(
-        path_set(snapshot.changes.iter().map(|change| change.path.clone())),
-        git_paths
+        path_set(snapshot.changes.iter().map(|change| change.path.as_str())),
+        git_paths,
+        "reported paths must match Git for a directory-to-file change"
     );
 
     let node = snapshot
@@ -219,7 +221,10 @@ fn inspect_reports_dirty_worktree_index_and_untracked_without_writes()
     let before = file_state(repository.path())?;
     let _ = backend.inspect(&commit, &commit)?;
     let after = file_state(repository.path())?;
-    assert_eq!(before, after);
+    assert_eq!(
+        before, after,
+        "inspection must leave worktree and index unchanged"
+    );
     Ok(())
 }
 

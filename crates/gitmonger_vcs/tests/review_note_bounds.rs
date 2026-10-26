@@ -3,7 +3,6 @@
 
 use std::error::Error as StdError;
 use std::fs;
-use std::io::Write as _;
 
 use gitmonger_fixtures::GitRepository;
 use gitmonger_vcs::{Storage, VcsBackend, Writer};
@@ -40,6 +39,8 @@ fn note_blob_oid(repository: &GitRepository, tree: &str) -> Result<String> {
 }
 
 fn write_loose_object(repository: &GitRepository, oid: &str, body: &[u8]) -> Result {
+    use std::io::Write as _;
+
     let mut compressed =
         gix::zlib::stream::deflate::Write::new(Vec::new(), gix::zlib::Compression::BEST_SPEED);
     compressed.write_all(body)?;

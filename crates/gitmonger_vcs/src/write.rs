@@ -3,885 +3,30 @@
 mod backend;
 mod objects;
 mod refs;
+mod support;
 mod trees;
+mod types;
+mod vcs_backend;
+mod writer;
 
-use std::collections::BTreeSet;
-use std::ops::Bound;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-
-use thiserror::Error as ThisError;
-
-use crate::inspect::{Error as InspectError, GitBackend, Snapshot, TreeDiffBounds, TreeEntry};
-use crate::limits::{
-    MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES, MAX_PUBLICATION_COMMITS,
-    MAX_REMOTE_REFS, MAX_TAG_DEPTH, TREE_DIFF_BOUNDS,
+pub use types::{
+    BackendError, CommitRecord, CommitSpec, HunkEdit, Published, RefEdit, RefValue, RepoState,
+    SignMode, Signature, Storage,
 };
-use crate::{CheckoutState, Dirty, OperationLock};
-
-/// Selects whether object writes are persisted to the repository.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum Storage {
-    /// Keep newly written objects in an in-memory overlay.
-    Memory,
-    /// Write newly created objects to the repository's object database.
-    Persistent,
-}
-
-/// Selects the commit signing implementation.
-#[derive(Debug, Clone, Copy, Eq, PartialEq)]
-pub enum SignMode {
-    /// Do not add a cryptographic signature.
-    Off,
-    /// Use gix's native signing implementation.
-    Native,
-    /// Ask Git's `commit-tree -S` command to sign the commit.
-    GitBinary,
-}
-
-/// A Git author or committer identity and timestamp.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct Signature {
-    /// Display name.
-    pub name: String,
-    /// Email address.
-    pub email: String,
-    /// Seconds since the Unix epoch.
-    pub seconds: i64,
-    /// Timezone offset in seconds east of UTC.
-    pub offset: i32,
-}
-
-/// A decoded commit with stable, owned fields.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct CommitRecord {
-    /// Commit object id.
-    pub oid: String,
-    /// Root tree object id.
-    pub tree: String,
-    /// Parent commit object ids in recorded order.
-    pub parents: Vec<String>,
-    /// Author identity.
-    pub author: Signature,
-    /// Committer identity.
-    pub committer: Signature,
-    /// Exact UTF-8 commit message bytes represented as a string.
-    pub message: String,
-    /// Extra commit headers, in their recorded order.
-    pub extra_headers: Vec<(String, Vec<u8>)>,
-}
-
-/// The complete input needed to write a commit object.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct CommitSpec {
-    /// Root tree object id.
-    pub tree: String,
-    /// Parent commit object ids in recorded order.
-    pub parents: Vec<String>,
-    /// Author identity.
-    pub author: Signature,
-    /// Committer identity.
-    pub committer: Signature,
-    /// Exact UTF-8 commit message bytes represented as a string.
-    pub message: String,
-    /// Extra commit headers to retain, in their desired order.
-    pub extra_headers: Vec<(String, Vec<u8>)>,
-    /// Signing implementation to use.
-    pub sign: SignMode,
-}
-
-/// One explicit hunk-mode tree edit.
-///
-/// `bytes` contains the complete resulting blob for `path`, after core has
-/// reconstructed the cumulative target hunks. `None` removes the path.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct HunkEdit {
-    /// Repository-relative path to update.
-    pub path: String,
-    /// Git regular-file mode, either `0o100644` or `0o100755`.
-    pub mode: u32,
-    /// Resulting blob bytes, or `None` for an explicit deletion.
-    pub bytes: Option<Vec<u8>>,
-}
-
-/// Repository state relevant to replay preconditions.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct RepoState {
-    /// Object id at `HEAD`, if `HEAD` is born.
-    pub head: Option<String>,
-    /// Full branch reference, or `None` when detached or unborn.
-    pub branch: Option<String>,
-    /// Whether tracked, index, or non-ignored untracked changes exist.
-    pub dirty: bool,
-}
-
-/// One direct reference value.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct RefValue {
-    /// Full reference name.
-    pub name: String,
-    /// Direct object id.
-    pub oid: String,
-}
-
-/// One compare-and-swap reference edit.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct RefEdit {
-    /// Full reference name.
-    pub name: String,
-    /// Expected old object id. `None` means the reference must not exist.
-    pub expected: Option<String>,
-    /// New object id, or `None` to delete the reference.
-    pub new: Option<String>,
-}
-
-/// Publication information for a target commit.
-#[derive(Debug, Clone, Eq, PartialEq)]
-pub struct Published {
-    /// Direct remote-tracking references whose history contains the target.
-    pub remote_refs: Vec<String>,
-    /// Configured fetch-direction upstream for the supplied branch.
-    pub upstream: Option<String>,
-}
-
-/// Errors returned by the writing backend.
-#[derive(Debug, ThisError)]
-pub enum BackendError {
-    /// A read-only inspector error.
-    #[error(transparent)]
-    Inspect(#[from] InspectError),
-    /// A repository could not be opened or queried.
-    #[error("{message}")]
-    Repository {
-        /// Stable repository error code.
-        code: String,
-        /// Human-readable context.
-        message: String,
-    },
-    /// A revision or object id could not be resolved.
-    #[error("{message}")]
-    InvalidObject {
-        /// Object id or revision supplied by the caller.
-        oid: String,
-        /// Human-readable context.
-        message: String,
-    },
-    /// A requested path would overwrite content not assigned to the unit.
-    #[error("{message}")]
-    PathConflict {
-        /// Conflicting repository path.
-        path: String,
-        /// Human-readable context.
-        message: String,
-    },
-    /// A reference edit is invalid or failed its compare-and-swap check.
-    #[error("{message}")]
-    RefEdit {
-        /// Reference name.
-        name: String,
-        /// Human-readable context.
-        message: String,
-    },
-    /// An operation is unavailable in the selected storage mode.
-    #[error("{message}")]
-    Unsupported {
-        /// Operation name.
-        operation: String,
-        /// Human-readable context.
-        message: String,
-    },
-    /// A caller supplied an invalid value.
-    #[error("{message}")]
-    InvalidInput {
-        /// Human-readable context.
-        message: String,
-    },
-    /// An operation was rejected by a child process.
-    #[error("{message}")]
-    Process {
-        /// Human-readable context.
-        message: String,
-    },
-    /// A caller-defined typed error from an adjacent backend seam.
-    #[error("{message}")]
-    Other {
-        /// Stable machine-readable code.
-        code: String,
-        /// Human-readable context.
-        message: String,
-    },
-}
-
-impl BackendError {
-    /// Construct a typed backend error for an adjacent seam.
-    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::Other {
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-
-    /// Construct an unknown-object error for an object id or revision.
-    pub fn unknown_object(oid: impl Into<String>, message: impl Into<String>) -> Self {
-        Self::InvalidObject {
-            oid: oid.into(),
-            message: message.into(),
-        }
-    }
-
-    /// Return the stable machine-readable error code.
-    #[must_use]
-    pub fn code(&self) -> &str {
-        match self {
-            Self::Inspect(error) => error.code(),
-            Self::Repository { code, .. } | Self::Other { code, .. } => code,
-            Self::InvalidObject { .. } => "repo.invalid_object",
-            Self::PathConflict { .. } => "replay.path_conflict",
-            Self::RefEdit { .. } => "repo.ref_edit",
-            Self::Unsupported { .. } => "repo.unsupported",
-            Self::InvalidInput { .. } => "repo.invalid_input",
-            Self::Process { .. } => "repo.process",
-        }
-    }
-
-    /// Return the human-readable error message.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        match self {
-            Self::Inspect(error) => error.message(),
-            Self::Repository { message, .. }
-            | Self::InvalidObject { message, .. }
-            | Self::PathConflict { message, .. }
-            | Self::RefEdit { message, .. }
-            | Self::Unsupported { message, .. }
-            | Self::InvalidInput { message }
-            | Self::Process { message }
-            | Self::Other { message, .. } => message,
-        }
-    }
-}
-
-/// The gix-backed writer and read adapter.
-#[derive(Debug)]
-pub struct Writer {
-    /// Repository handle used by adjacent VCS seams.
-    pub(crate) repo: gix::Repository,
-    /// Object-storage mode selected at open time.
-    pub(crate) storage: Storage,
-    inspector: GitBackend,
-}
-
-fn ref_limit_error(prefix: &str, limit: usize) -> BackendError {
-    BackendError::new(
-        "repo.resources",
-        format!("more than {limit} references exist under `{prefix}`; the limit is {limit}"),
-    )
-}
-
-fn serialized_tree_entry_bytes(
-    tree: &str,
-    name: &str,
-    entry: &TreeEntry,
-) -> Result<usize, BackendError> {
-    let oid_bytes = match entry.oid.len() {
-        40 if entry.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) => 20,
-        64 if entry.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) => 32,
-        length
-            if length > 0
-                && length % 2 == 0
-                && entry.oid.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
-        {
-            length / 2
-        }
-        _ => {
-            return Err(BackendError::new(
-                "repo.invalid_object",
-                format!(
-                    "tree `{tree}` entry `{name}` has an invalid object id `{}`",
-                    entry.oid
-                ),
-            ));
-        }
-    };
-    let mut mode = entry.mode;
-    let mut mode_bytes = 1usize;
-    while mode >= 8 {
-        mode /= 8;
-        mode_bytes = mode_bytes
-            .checked_add(1)
-            .ok_or_else(|| BackendError::new("repo.resources", "tree mode size overflowed"))?;
-    }
-    mode_bytes
-        .checked_add(1)
-        .and_then(|bytes| bytes.checked_add(name.len()))
-        .and_then(|bytes| bytes.checked_add(1))
-        .and_then(|bytes| bytes.checked_add(oid_bytes))
-        .ok_or_else(|| {
-            BackendError::new(
-                "repo.resources",
-                format!("tree `{tree}` entry accounting overflowed"),
-            )
-        })
-}
-
-fn resource_error(message: impl Into<String>) -> BackendError {
-    BackendError::new("repo.resources", message)
-}
-
-/// Whether `name` is a commit signature header, `gpgsig` or `gpgsig-sha256`,
-/// compared ASCII case-insensitively as core compares it.
-///
-/// Every write path that drops, admits, counts or compares signature headers
-/// uses this one predicate, so a mixed-case name from decoded source headers
-/// or [`CommitSpec::extra_headers`] is never kept beside a fresh signature.
-fn is_signature_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("gpgsig") || name.eq_ignore_ascii_case("gpgsig-sha256")
-}
-
-/// Reject a commit whose known text alone exceeds [`MAX_COMMIT_BYTES`], before
-/// it is copied into a commit object, serialized or handed to a signer.
-fn ensure_commit_input(spec: &CommitSpec) -> Result<(), BackendError> {
-    let identities = [&spec.author, &spec.committer]
-        .into_iter()
-        .flat_map(|identity| [identity.name.len(), identity.email.len()]);
-    let headers = spec
-        .extra_headers
-        .iter()
-        .filter(|(name, _)| !is_signature_header(name))
-        .flat_map(|(name, value)| [name.len(), value.len()]);
-    let bytes = std::iter::once(spec.message.len())
-        .chain(identities)
-        .chain(headers)
-        .fold(0_u64, |total, length| {
-            total.saturating_add(u64::try_from(length).unwrap_or(u64::MAX))
-        });
-    if bytes > MAX_COMMIT_BYTES {
-        return Err(resource_error(format!(
-            "commit message, identities and headers have {bytes} bytes; limit is {MAX_COMMIT_BYTES} bytes"
-        )));
-    }
-    Ok(())
-}
-
-/// Reject a serialized commit payload that the read side's
-/// [`MAX_COMMIT_BYTES`] header check would refuse.
-fn ensure_commit_bytes(commit: &gix::objs::Commit, what: &str) -> Result<(), BackendError> {
-    let bytes = gix::objs::WriteTo::size(commit);
-    if bytes > MAX_COMMIT_BYTES {
-        return Err(resource_error(format!(
-            "{what} has {bytes} bytes; limit is {MAX_COMMIT_BYTES} bytes"
-        )));
-    }
-    Ok(())
-}
-
-/// The object and reference operations consumed by replay.
-pub trait VcsBackend {
-    /// Inspect a target and base revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when repository inspection fails.
-    fn inspect(&self, target: &str, base: &str) -> Result<Snapshot, BackendError>;
-    /// Read current `HEAD`, branch, and dirty state.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when repository state cannot be read.
-    fn state(&self) -> Result<RepoState, BackendError>;
-    /// Read the complete commit record for a revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the revision or commit cannot be read.
-    fn read_commit(&self, revision: &str) -> Result<CommitRecord, BackendError>;
-    /// Return the root tree id for a revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the revision or tree cannot be read.
-    fn tree_of(&self, revision: &str) -> Result<String, BackendError>;
-    /// Build a tree from `base_tree`, copying only designated leaves from `target_tree`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when a tree or path cannot be read or edited.
-    fn build_tree(
-        &mut self,
-        base_tree: &str,
-        target_tree: &str,
-        paths: &[String],
-    ) -> Result<String, BackendError>;
-    /// Build a tree from whole-path copies and explicit cumulative hunk blobs.
-    ///
-    /// Backends which do not implement hunk edits retain the existing
-    /// whole-path behavior:
-    /// calls without hunk edits delegate to [`Self::build_tree`], while calls
-    /// with hunk edits return a typed unsupported error.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when a tree or path cannot be read or edited,
-    /// or when the backend does not support hunk edits.
-    fn build_tree_with_hunks(
-        &mut self,
-        base_tree: &str,
-        target_tree: &str,
-        paths: &[String],
-        hunks: &[HunkEdit],
-    ) -> Result<String, BackendError> {
-        if hunks.is_empty() {
-            self.build_tree(base_tree, target_tree, paths)
-        } else {
-            Err(BackendError::Unsupported {
-                operation: "build_tree_with_hunks".to_owned(),
-                message: "hunk tree construction is unsupported by this backend".to_owned(),
-            })
-        }
-    }
-    /// Write a commit object and return its object id.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the commit cannot be written or signed.
-    fn commit(&mut self, spec: &CommitSpec) -> Result<String, BackendError>;
-    /// Write an unsigned plan-provenance commit below `parent`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the plan commit cannot be written.
-    fn store_plan(
-        &mut self,
-        parent: &str,
-        text: &str,
-        committer: &Signature,
-    ) -> Result<String, BackendError>;
-    /// Return the configured repository committer identity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when no valid identity is configured.
-    fn runner(&self) -> Result<Signature, BackendError>;
-    /// Return whether the repository's default config requests signing.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when signing configuration cannot be read.
-    fn signing_default(&self) -> Result<bool, BackendError>;
-    /// Return Git's signature status character for a commit.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when Git cannot inspect the commit.
-    fn signature_state(&self, oid: &str) -> Result<char, BackendError>;
-    /// Return the peeled object id at a reference, if the reference exists.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the reference cannot be read.
-    fn ref_value(&self, name: &str) -> Result<Option<String>, BackendError>;
-    /// Return direct object references under a prefix.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when reference iteration fails.
-    fn refs(&self, prefix: &str) -> Result<Vec<RefValue>, BackendError>;
-    /// Return direct object references under a prefix, refusing more than
-    /// `limit` references.
-    ///
-    /// The default checks the values returned by [`Self::refs`] after a
-    /// custom backend materializes them. Production [`Writer`] overrides this
-    /// method to stop iterating at the first reference beyond `limit`,
-    /// counting symbolic references it does not return, so it never retains
-    /// more than `limit` values.
-    ///
-    /// # Errors
-    ///
-    /// Returns `repo.resources` when more than `limit` references exist under
-    /// `prefix`, or the underlying reference-iteration error.
-    fn refs_bounded(&self, prefix: &str, limit: usize) -> Result<Vec<RefValue>, BackendError> {
-        let values = self.refs(prefix)?;
-        if values.len() > limit {
-            return Err(ref_limit_error(prefix, limit));
-        }
-        Ok(values)
-    }
-    /// Apply ordered compare-and-swap reference edits.
-    /// `repo.ref_prepare` means preparation failed before any ref writes.
-    /// `repo.ref_commit` means preparation succeeded and writes may be partial.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when validation, preparation, or commit fails.
-    fn edit_refs(&mut self, edits: &[RefEdit], committer: &Signature) -> Result<(), BackendError>;
-    /// Return publication reachability and the configured upstream.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when references or history cannot be read.
-    fn published(&self, target: &str, branch: &str) -> Result<Published, BackendError>;
-    /// Read a blob's exact bytes.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the object is not a readable blob.
-    fn read_blob(&self, oid: &str) -> Result<Vec<u8>, BackendError>;
-    /// Read a blob subject to a caller-provided decoded byte limit.
-    ///
-    /// The default checks bytes returned by a custom backend. Production
-    /// [`Writer`] overrides this method to check the object header before
-    /// materializing blob contents.
-    ///
-    /// # Errors
-    /// Returns `repo.resources` when the blob exceeds `limit`, or the underlying
-    /// object-read error.
-    fn read_blob_bounded(&self, oid: &str, limit: usize) -> Result<Vec<u8>, BackendError> {
-        let bytes = self.read_blob(oid)?;
-        if bytes.len() > limit {
-            return Err(BackendError::new(
-                "repo.resources",
-                format!(
-                    "blob `{oid}` has {} bytes; limit is {limit} bytes",
-                    bytes.len()
-                ),
-            ));
-        }
-        Ok(bytes)
-    }
-    /// Read immediate entries from a tree.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError`] when the object is not a readable tree.
-    fn read_tree(&self, tree: &str) -> Result<Vec<(String, TreeEntry)>, BackendError>;
-    /// Read immediate tree entries subject to an object-size limit.
-    ///
-    /// The default checks the materialized entries returned by a custom
-    /// backend using Git's serialized entry size: octal mode, space, name,
-    /// NUL, and binary object id. SHA-1, SHA-256, and other even-length hex
-    /// object ids are supported. Production [`Writer`] overrides this method
-    /// to inspect the tree object header before decoding it.
-    ///
-    /// # Errors
-    ///
-    /// Returns `repo.resources` when the tree exceeds `limit`, or the
-    /// underlying object-read error.
-    fn read_tree_bounded(
-        &self,
-        tree: &str,
-        limit: usize,
-    ) -> Result<Vec<(String, TreeEntry)>, BackendError> {
-        let entries = self.read_tree(tree)?;
-        let mut bytes = 0usize;
-        for (name, entry) in &entries {
-            let entry_bytes = serialized_tree_entry_bytes(tree, name, entry)?;
-            bytes = bytes.checked_add(entry_bytes).ok_or_else(|| {
-                BackendError::new(
-                    "repo.resources",
-                    format!("tree `{tree}` entry accounting overflowed"),
-                )
-            })?;
-            if bytes > limit {
-                return Err(BackendError::new(
-                    "repo.resources",
-                    format!(
-                        "tree `{tree}` materialized entries use {bytes} bytes; limit is {limit} bytes"
-                    ),
-                ));
-            }
-        }
-        Ok(entries)
-    }
-    /// Return the repository work-tree path.
-    ///
-    /// Backends without an in-place work-tree operation return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn work_dir(&self) -> Result<PathBuf, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "work_dir".to_owned(),
-            message: "working-copy access is unsupported by this backend".to_owned(),
-        })
-    }
-    /// Capture the current `HEAD` object and symbolic branch.
-    ///
-    /// Backends without an in-place work-tree operation return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn checkout_state(&self) -> Result<CheckoutState, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "checkout_state".to_owned(),
-            message: "checkout state is unsupported by this backend".to_owned(),
-        })
-    }
-    /// Check out a commit into the repository work-tree.
-    ///
-    /// Backends without an in-place work-tree operation return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn checkout(&mut self, _commit: &str) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "checkout".to_owned(),
-            message: "working-copy checkout is unsupported by this backend".to_owned(),
-        })
-    }
-    /// Return tracked and untracked paths relative to a commit.
-    ///
-    /// Backends without an in-place work-tree operation return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn dirtied_against(&self, _commit: &str) -> Result<Dirty, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "dirtied_against".to_owned(),
-            message: "working-copy status is unsupported by this backend".to_owned(),
-        })
-    }
-    /// Restore selected tracked paths to a commit.
-    ///
-    /// Backends without an in-place work-tree operation return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn restore_tracked(&mut self, _commit: &str, _paths: &[PathBuf]) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "restore_tracked".to_owned(),
-            message: "tracked restoration is unsupported by this backend".to_owned(),
-        })
-    }
-    /// Restore the work-tree and original `HEAD` shape.
-    ///
-    /// Backends without an in-place work-tree operation return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn restore_checkout(&mut self, _state: &CheckoutState) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "restore_checkout".to_owned(),
-            message: "working-copy restoration is unsupported by this backend".to_owned(),
-        })
-    }
-    /// Read the raw gate-cache note for a tree.
-    ///
-    /// Backends without notes support return a typed unsupported error by
-    /// default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn gate_note(&self, _tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "gate_note".to_owned(),
-            message: "gate notes are unsupported by this backend".to_owned(),
-        })
-    }
-    /// Replace the raw gate-cache note for a tree.
-    ///
-    /// Backends without notes support return a typed unsupported error by
-    /// default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn write_gate_note(
-        &mut self,
-        _tree: &str,
-        _note: &[u8],
-        _committer: &Signature,
-    ) -> Result<(), BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "write_gate_note".to_owned(),
-            message: "gate notes are unsupported by this backend".to_owned(),
-        })
-    }
-    /// Take the exclusive repository operation lock.
-    ///
-    /// Backends without persistent repository state return a typed
-    /// unsupported error by default.
-    ///
-    /// # Errors
-    ///
-    /// Always returns [`BackendError::Unsupported`] by default.
-    fn acquire_operation_lock(&self) -> Result<OperationLock, BackendError> {
-        Err(BackendError::Unsupported {
-            operation: "acquire_operation_lock".to_owned(),
-            message: "operation locking is unsupported by this backend".to_owned(),
-        })
-    }
-}
-
-impl Writer {
-    /// Open `path` for object and reference operations.
-    ///
-    /// # Errors
-    ///
-    /// Returns a typed backend error when the path cannot be opened as a Git
-    /// repository or its read-only inspector cannot be initialized.
-    pub fn open(path: &Path, storage: Storage) -> Result<Self, BackendError> {
-        // Keep user signing/identity configuration, but bind repository state
-        // to the discovered paths instead of ambient object/index/namespace
-        // overrides. Git subprocesses use the corresponding redirect filter.
-        let mut permissions = gix::open::Permissions::default();
-        let isolated = gix::open::Permissions::isolated();
-        permissions.env.objects = isolated.env.objects;
-        permissions.env.git_prefix = isolated.env.git_prefix;
-        let options = gix::open::Options::default().permissions(permissions);
-        let repository =
-            gix::discover_opts(path, gix::discover::upwards::Options::default(), options).map_err(
-                |source| BackendError::Repository {
-                    code: "repo.no_repository".to_owned(),
-                    message: format!("could not open repository `{}`: {source}", path.display()),
-                },
-            )?;
-        let repository = match storage {
-            Storage::Memory => repository.with_object_memory(),
-            Storage::Persistent => repository,
-        };
-        let inspector = GitBackend::open(path).map_err(BackendError::Inspect)?;
-        Ok(Self {
-            repo: repository,
-            storage,
-            inspector,
-        })
-    }
-
-    /// Return a Git command bound to this repository and protected from Git env redirects.
-    pub(crate) fn git_command(&self) -> Command {
-        crate::git_command::repository(self.repo.git_dir(), self.repo.workdir())
-    }
-
-    fn reject_memory(&self, operation: &str) -> Result<(), BackendError> {
-        if self.storage == Storage::Memory {
-            return Err(BackendError::Unsupported {
-                operation: operation.to_owned(),
-                message: format!("{operation} is unavailable in memory storage"),
-            });
-        }
-        Ok(())
-    }
-
-    fn object_id(value: &str) -> Result<gix::ObjectId, BackendError> {
-        gix::ObjectId::from_hex(value.as_bytes()).map_err(|source| BackendError::InvalidObject {
-            oid: value.to_owned(),
-            message: format!("invalid object id `{value}`: {source}"),
-        })
-    }
-
-    fn resolve_commit_id(&self, revision: &str) -> Result<gix::ObjectId, BackendError> {
-        if revision.is_empty() {
-            return Err(BackendError::InvalidInput {
-                message: "revision is empty".to_owned(),
-            });
-        }
-        let mut id = if let Ok(full_id) = gix::ObjectId::from_hex(revision.as_bytes()) {
-            if self.repo.has_object(full_id) {
-                full_id
-            } else {
-                self.repo
-                    .rev_parse_single(revision)
-                    .map_err(|source| BackendError::InvalidObject {
-                        oid: revision.to_owned(),
-                        message: format!("revision `{revision}` could not be resolved: {source}"),
-                    })?
-                    .detach()
-            }
-        } else {
-            self.repo
-                .rev_parse_single(revision)
-                .map_err(|source| BackendError::InvalidObject {
-                    oid: revision.to_owned(),
-                    message: format!("revision `{revision}` could not be resolved: {source}"),
-                })?
-                .detach()
-        };
-        // Check each object header before loading it. Generic object peeling
-        // materializes the final commit, which is too early for a size guard.
-        for depth in 0..=MAX_TAG_DEPTH {
-            let header =
-                self.repo
-                    .find_header(id)
-                    .map_err(|source| BackendError::InvalidObject {
-                        oid: revision.to_owned(),
-                        message: format!(
-                            "revision `{revision}` header could not be read: {source}"
-                        ),
-                    })?;
-            if header.size() > MAX_COMMIT_BYTES {
-                return Err(BackendError::new(
-                    "repo.resources",
-                    format!(
-                        "commit or tag `{id}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
-                        header.size()
-                    ),
-                ));
-            }
-            match header.kind() {
-                gix::objs::Kind::Commit => return Ok(id),
-                gix::objs::Kind::Tag if depth < MAX_TAG_DEPTH => {
-                    let tag =
-                        self.repo
-                            .find_tag(id)
-                            .map_err(|source| BackendError::InvalidObject {
-                                oid: revision.to_owned(),
-                                message: format!("tag `{id}` could not be read: {source}"),
-                            })?;
-                    id = tag
-                        .target_id()
-                        .map_err(|source| BackendError::InvalidObject {
-                            oid: revision.to_owned(),
-                            message: format!("tag `{id}` target could not be read: {source}"),
-                        })?
-                        .detach();
-                }
-                gix::objs::Kind::Tag => {
-                    return Err(BackendError::new(
-                        "repo.resources",
-                        "tag chain exceeds 64 objects",
-                    ));
-                }
-                kind => {
-                    return Err(BackendError::InvalidObject {
-                        oid: revision.to_owned(),
-                        message: format!("revision `{revision}` is {kind}, expected commit or tag"),
-                    });
-                }
-            }
-        }
-        Err(BackendError::new(
-            "repo.resources",
-            "tag chain exceeds 64 objects",
-        ))
-    }
-}
+pub use vcs_backend::VcsBackend;
+pub use writer::Writer;
 
 #[cfg(test)]
 mod tests {
-    use super::backend::parse_signature_status;
-    use super::{
-        CommitSpec, RefValue, SignMode, Storage, TreeDiffBounds, TreeEntry, VcsBackend, Writer,
-        is_signature_header, serialized_tree_entry_bytes,
-    };
-    use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
+    use super::{CommitSpec, RefValue, SignMode, Storage, VcsBackend, Writer};
+    use super::{backend, support};
+    use crate::inspect::{TreeDiffBounds, TreeEntry};
+    use gitmonger_fixtures::GitRepository;
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
+    use std::path::Path;
     use std::process::Command;
-    use tempfile::tempdir;
 
     #[test]
     fn indexed_overlap_matches_the_pairwise_definition() {
@@ -934,7 +79,7 @@ mod tests {
             assert!(result.is_ok(), "{result:?}");
             return;
         }
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "gix_and_git_subprocesses_read_the_same_config_sources",
             &["ssh-keygen"],
         ) {
@@ -947,7 +92,7 @@ mod tests {
             repository.add_all()?;
             let source = repository.commit_at("source", 1_700_000_000)?;
 
-            let home = tempdir()?;
+            let home = tempfile::tempdir()?;
             let key = home.path().join("signing-key");
             let generated = Command::new("ssh-keygen")
                 .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -1018,10 +163,10 @@ mod tests {
     fn run_signing_config_child(
         repository: &str,
         source: &str,
-        home: &std::path::Path,
-        key: &std::path::Path,
-        allowed: &std::path::Path,
-        global_config: Option<&std::path::Path>,
+        home: &Path,
+        key: &Path,
+        allowed: &Path,
+        global_config: Option<&Path>,
     ) -> Result<(), Box<dyn Error>> {
         let key_path = key.to_str().ok_or("key path is not UTF-8")?;
         let allowed_path = allowed
@@ -1088,7 +233,7 @@ mod tests {
     fn signing_config_child() -> Result<(), Box<dyn Error>> {
         let path = std::env::var("GITMONGER_SIGNING_REPOSITORY")?;
         let source_oid = std::env::var("GITMONGER_SIGNING_SOURCE")?;
-        let mut writer = Writer::open(std::path::Path::new(&path), Storage::Persistent)?;
+        let mut writer = Writer::open(Path::new(&path), Storage::Persistent)?;
         let source_kind = std::env::var("GITMONGER_SIGNING_SOURCE_KIND")?;
         // `gitmonger.probe` is set only by the configuration source under test,
         // so it shows which sources each reader honored.
@@ -1146,11 +291,11 @@ mod tests {
     fn signature_status_accepts_only_one_documented_code_with_a_line_terminator() {
         for status in b"GBUXYREN" {
             assert_eq!(
-                parse_signature_status(&[*status, b'\n']),
+                backend::parse_signature_status(&[*status, b'\n']),
                 Some(char::from(*status))
             );
             assert_eq!(
-                parse_signature_status(&[*status, b'\r', b'\n']),
+                backend::parse_signature_status(&[*status, b'\r', b'\n']),
                 Some(char::from(*status))
             );
         }
@@ -1172,7 +317,7 @@ mod tests {
             b"gpg: Good signature\nG\n",
             b"\x1b[32mG\x1b[0m\n",
         ] {
-            assert_eq!(parse_signature_status(output), None, "{output:?}");
+            assert_eq!(backend::parse_signature_status(output), None, "{output:?}");
         }
     }
 
@@ -1387,15 +532,15 @@ mod tests {
             mode: 0o100_644,
         };
         assert_eq!(
-            serialized_tree_entry_bytes("tree", "a", &sha1).expect("SHA-1 size"),
+            support::serialized_tree_entry_bytes("tree", "a", &sha1).expect("SHA-1 size"),
             29
         );
         assert_eq!(
-            serialized_tree_entry_bytes("tree", "a", &sha256).expect("SHA-256 size"),
+            support::serialized_tree_entry_bytes("tree", "a", &sha256).expect("SHA-256 size"),
             41
         );
         assert_eq!(
-            serialized_tree_entry_bytes("tree", "a", &custom).expect("custom size"),
+            support::serialized_tree_entry_bytes("tree", "a", &custom).expect("custom size"),
             33
         );
     }
@@ -1409,7 +554,7 @@ mod tests {
             "gpgsig-sha256",
             "GpgSig-SHA256",
         ] {
-            assert!(is_signature_header(name), "{name}");
+            assert!(support::is_signature_header(name), "{name}");
         }
         for name in [
             "",
@@ -1419,7 +564,7 @@ mod tests {
             "mergetag",
             "encoding",
         ] {
-            assert!(!is_signature_header(name), "{name}");
+            assert!(!support::is_signature_header(name), "{name}");
         }
     }
 
@@ -1570,7 +715,8 @@ mod tests {
             oid: "odd".to_owned(),
             mode: 0o100_644,
         };
-        let error = serialized_tree_entry_bytes("tree", "a", &entry).expect_err("invalid OID");
+        let error =
+            support::serialized_tree_entry_bytes("tree", "a", &entry).expect_err("invalid OID");
         assert_eq!(error.code(), "repo.invalid_object");
     }
 }

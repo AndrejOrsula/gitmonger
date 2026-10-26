@@ -115,8 +115,6 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use gitmonger_fixtures::docs::{binary_size, grouped, prose};
-
     use super::{
         MAX_COMMIT_OBJECT_BYTES, MAX_GIT_PATH_RECORDS, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES,
     };
@@ -125,23 +123,23 @@ mod tests {
     #[test]
     fn commands_doc_quotes_the_vcs_limits() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/commands.md");
-        let docs = prose(&path).expect("docs/commands.md is readable");
+        let docs = gitmonger_fixtures::docs::prose(&path).expect("docs/commands.md is readable");
         assert_eq!(
             DRAIN_GRACE,
             Duration::from_secs(2),
             "docs/commands.md spells the orphaned-output grace as two seconds"
         );
-        let records = grouped(MAX_GIT_PATH_RECORDS as u64);
+        let records = gitmonger_fixtures::docs::grouped(MAX_GIT_PATH_RECORDS as u64);
         for quoted in [
             "processes that still hold its output get two seconds to finish".to_owned(),
             format!(
                 "Each created commit object, signature included, is limited to {} bytes;",
-                grouped(MAX_COMMIT_OBJECT_BYTES as u64)
+                gitmonger_fixtures::docs::grouped(MAX_COMMIT_OBJECT_BYTES as u64)
             ),
             format!(
                 "Their stdout is capped at {} and stderr at {}.",
-                binary_size(MAX_GIT_STDOUT_BYTES as u64),
-                binary_size(MAX_GIT_STDERR_BYTES as u64)
+                gitmonger_fixtures::docs::binary_size(MAX_GIT_STDOUT_BYTES as u64),
+                gitmonger_fixtures::docs::binary_size(MAX_GIT_STDERR_BYTES as u64)
             ),
             format!(
                 "collects at most {records} path records in total across its Git outputs and \

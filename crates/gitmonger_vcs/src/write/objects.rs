@@ -1,11 +1,9 @@
 //! Commit and blob objects: prefix and bounded reads, identities, and
 //! unsigned or Git-signed commit writes.
 
-use super::{
-    BackendError, CommitRecord, CommitSpec, MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES,
-    MAX_GIT_STDOUT_BYTES, Signature, VcsBackend, Writer, ensure_commit_bytes, ensure_commit_input,
-    is_signature_header,
-};
+use crate::limits::{MAX_COMMIT_BYTES, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES};
+
+use super::{BackendError, CommitRecord, CommitSpec, Signature, VcsBackend, Writer};
 
 impl Writer {
     /// Read a commit by a hexadecimal object-id prefix that has exactly one
@@ -167,19 +165,19 @@ impl Writer {
     pub(super) fn signature_from_actor(
         signature: gix::actor::SignatureRef<'_>,
     ) -> Result<Signature, BackendError> {
-        let owned = signature
-            .to_owned()
+        let time = signature
+            .time()
             .map_err(|source| BackendError::Repository {
                 code: "repo.identity".to_owned(),
                 message: format!("could not parse configured identity: {source}"),
             })?;
-        let name = std::str::from_utf8(owned.name.as_ref()).map_err(|source| {
+        let name = std::str::from_utf8(signature.name.as_ref()).map_err(|source| {
             BackendError::Repository {
                 code: "repo.identity".to_owned(),
                 message: format!("configured identity name is not UTF-8: {source}"),
             }
         })?;
-        let email = std::str::from_utf8(owned.email.as_ref()).map_err(|source| {
+        let email = std::str::from_utf8(signature.email.as_ref()).map_err(|source| {
             BackendError::Repository {
                 code: "repo.identity".to_owned(),
                 message: format!("configured identity email is not UTF-8: {source}"),
@@ -188,8 +186,8 @@ impl Writer {
         Ok(Signature {
             name: name.to_owned(),
             email: email.to_owned(),
-            seconds: owned.time.seconds,
-            offset: owned.time.offset,
+            seconds: time.seconds,
+            offset: time.offset,
         })
     }
 
@@ -197,7 +195,7 @@ impl Writer {
         &self,
         spec: &CommitSpec,
     ) -> Result<gix::objs::Commit, BackendError> {
-        ensure_commit_input(spec)?;
+        super::support::ensure_commit_input(spec)?;
         let tree = self.tree_id(&spec.tree)?;
         Self::commit_object_with_tree(spec, tree)
     }
@@ -210,10 +208,10 @@ impl Writer {
         spec: &CommitSpec,
         what: &str,
     ) -> Result<(), BackendError> {
-        ensure_commit_input(spec)?;
+        super::support::ensure_commit_input(spec)?;
         let commit =
             Self::commit_object_with_tree(spec, gix::ObjectId::null(self.repo.object_hash()))?;
-        ensure_commit_bytes(&commit, what)
+        super::support::ensure_commit_bytes(&commit, what)
     }
 
     /// Build the commit object `spec` describes around `tree`, which is
@@ -232,7 +230,7 @@ impl Writer {
         let extra_headers = spec
             .extra_headers
             .iter()
-            .filter(|(name, _)| !is_signature_header(name))
+            .filter(|(name, _)| !super::support::is_signature_header(name))
             .map(|(name, value)| (name.clone().into(), value.clone().into()))
             .collect();
         Ok(gix::objs::Commit {
@@ -252,7 +250,7 @@ impl Writer {
         &self,
         commit: gix::objs::Commit,
     ) -> Result<String, BackendError> {
-        ensure_commit_bytes(&commit, "commit object")?;
+        super::support::ensure_commit_bytes(&commit, "commit object")?;
         self.repo
             .write_object(commit)
             .map(|id| id.detach().to_string())
@@ -267,7 +265,7 @@ impl Writer {
         if spec
             .extra_headers
             .iter()
-            .any(|(name, _)| !is_signature_header(name))
+            .any(|(name, _)| !super::support::is_signature_header(name))
         {
             return Err(BackendError::Unsupported {
                 operation: "GitBinary signing".to_owned(),
@@ -358,12 +356,12 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
     let expected_headers = spec
         .extra_headers
         .iter()
-        .filter(|(name, _)| !is_signature_header(name))
+        .filter(|(name, _)| !super::support::is_signature_header(name))
         .collect::<Vec<_>>();
     let actual_headers = actual
         .extra_headers
         .iter()
-        .filter(|(name, _)| !is_signature_header(name))
+        .filter(|(name, _)| !super::support::is_signature_header(name))
         .collect::<Vec<_>>();
     if actual.tree != spec.tree
         || actual_parents != expected_parents
@@ -379,4 +377,76 @@ fn ensure_commit_identity(spec: &CommitSpec, actual: &CommitRecord) -> Result<()
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn signature_ref(input: &[u8]) -> gix::actor::SignatureRef<'_> {
+        gix::actor::SignatureRef::from_bytes(input).expect("signature syntax should parse")
+    }
+
+    #[test]
+    fn signature_from_actor_preserves_values_and_offset() {
+        let signature = signature_ref("José <jose@example.com> 1700000000 -0230".as_bytes());
+
+        assert_eq!(
+            Writer::signature_from_actor(signature).expect("valid identity"),
+            Signature {
+                name: "José".to_owned(),
+                email: "jose@example.com".to_owned(),
+                seconds: 1_700_000_000,
+                offset: -9_000,
+            }
+        );
+    }
+
+    #[test]
+    fn signature_from_actor_reports_malformed_time_before_invalid_utf8() {
+        let signature = signature_ref(b"\xff <\xfe> 9223372036854775808 +0230");
+        let time_error = signature.time().expect_err("seconds exceed i64");
+        let Err(BackendError::Repository { code, message }) =
+            Writer::signature_from_actor(signature)
+        else {
+            panic!("malformed time must be a repository identity error");
+        };
+
+        assert_eq!(code, "repo.identity");
+        assert_eq!(
+            message,
+            format!("could not parse configured identity: {time_error}")
+        );
+    }
+
+    #[test]
+    fn signature_from_actor_keeps_utf8_field_diagnostics() {
+        let invalid_name = signature_ref(b"\xff <valid@example.com> 1234 +0230");
+        let name_error = std::str::from_utf8(invalid_name.name.as_ref())
+            .expect_err("name bytes are invalid UTF-8");
+        let Err(BackendError::Repository { code, message }) =
+            Writer::signature_from_actor(invalid_name)
+        else {
+            panic!("invalid name bytes must be a repository identity error");
+        };
+        assert_eq!(code, "repo.identity");
+        assert_eq!(
+            message,
+            format!("configured identity name is not UTF-8: {name_error}")
+        );
+
+        let invalid_email = signature_ref(b"Valid <\xff> 1234 +0230");
+        let email_error = std::str::from_utf8(invalid_email.email.as_ref())
+            .expect_err("email bytes are invalid UTF-8");
+        let Err(BackendError::Repository { code, message }) =
+            Writer::signature_from_actor(invalid_email)
+        else {
+            panic!("invalid email bytes must be a repository identity error");
+        };
+        assert_eq!(code, "repo.identity");
+        assert_eq!(
+            message,
+            format!("configured identity email is not UTF-8: {email_error}")
+        );
+    }
 }

@@ -6,8 +6,9 @@ use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
 
-use rustix::event::{PollFd, PollFlags, poll};
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use rustix::event::{PollFd, PollFlags};
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 
 /// A pipe the reader thread can poll.
 pub(super) trait Pipe: Read + AsFd + Send + 'static {}
@@ -45,7 +46,7 @@ fn pid_of(child: &Child) -> Option<Pid> {
 /// is already gone.
 pub(super) fn kill_group(child: &Child) {
     if let Some(pid) = pid_of(child)
-        && let Err(error) = kill_process_group(pid, Signal::KILL)
+        && let Err(error) = rustix::process::kill_process_group(pid, Signal::KILL)
     {
         tracing::debug!(process_id = child.id(), %error, "process group kill failed");
     }
@@ -62,7 +63,7 @@ pub(super) fn has_exited(child: &mut Child) -> io::Result<bool> {
         return Ok(child.try_wait()?.is_some());
     };
     let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
-    Ok(waitid(WaitId::Pid(pid), options)?.is_some())
+    Ok(rustix::process::waitid(WaitId::Pid(pid), options)?.is_some())
 }
 
 /// Read the next chunk, or `None` once the reader is woken.
@@ -75,9 +76,9 @@ pub(super) fn read_chunk<P: Pipe>(
     loop {
         let (readable, woken) = {
             let mut fds = [PollFd::new(&*pipe, events), PollFd::new(&wake.0, events)];
-            match poll(&mut fds, None) {
+            match rustix::event::poll(&mut fds, None) {
                 Ok(_) => {}
-                Err(rustix::io::Errno::INTR) => continue,
+                Err(Errno::INTR) => continue,
                 Err(error) => return Err(error.into()),
             }
             let [pipe_fd, wake_fd] = &fds;

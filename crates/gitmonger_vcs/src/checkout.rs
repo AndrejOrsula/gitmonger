@@ -834,10 +834,8 @@ fn status_entries(bytes: &[u8]) -> impl Iterator<Item = (StatusKind, &[u8])> {
                 b"!!" => StatusKind::Ignored,
                 _ => StatusKind::Tracked,
             };
-            let path = entry
-                .get(3..)?
-                .strip_suffix(b"/")
-                .unwrap_or(entry.get(3..)?);
+            let path = entry.get(3..)?;
+            let path = path.strip_suffix(b"/").unwrap_or(path);
             (!path.is_empty()).then_some((kind, path))
         })
 }

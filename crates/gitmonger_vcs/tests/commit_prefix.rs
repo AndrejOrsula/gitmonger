@@ -57,19 +57,44 @@ fn prefix_reads_are_unique_object_store_lookups_independent_of_refs() -> Result 
     fixture.git(&["update-ref", &format!("refs/heads/{unique}"), &second])?;
 
     let writer = Writer::open(fixture.path(), Storage::Persistent)?;
-    assert_eq!(writer.read_commit_prefix(&unique)?.oid, first);
-    assert_eq!(writer.read_commit_prefix(&first)?.oid, first);
-    assert_eq!(writer.read_commit_prefix(&second)?.oid, second);
+    assert_eq!(
+        writer.read_commit_prefix(&unique)?.oid,
+        first,
+        "a unique object prefix must resolve independently of its matching ref"
+    );
+    assert_eq!(
+        writer.read_commit_prefix(&first)?.oid,
+        first,
+        "a full object ID must resolve to that commit"
+    );
+    assert_eq!(
+        writer.read_commit_prefix(&second)?.oid,
+        second,
+        "a full object ID must resolve to that commit"
+    );
     let ambiguous = writer
         .read_commit_prefix(&collision)
         .expect_err("a colliding object prefix must remain ambiguous despite its ref");
     assert_eq!(ambiguous.code(), "repo.ambiguous_object");
-    assert_eq!(writer.read_commit(&collision)?.oid, second);
-    assert!(writer.read_commit_prefix("not-hex").is_err());
-    assert!(writer.read_commit_prefix(&"0".repeat(first.len())).is_err());
+    assert_eq!(
+        writer.read_commit(&collision)?.oid,
+        second,
+        "the compatibility lookup must continue to resolve the hexadecimal ref"
+    );
+    assert!(
+        writer.read_commit_prefix("not-hex").is_err(),
+        "malformed hexadecimal input must be rejected"
+    );
+    assert!(
+        writer.read_commit_prefix(&"0".repeat(first.len())).is_err(),
+        "a nonexistent full-length object ID must be rejected"
+    );
 
     let tree = fixture.tree_oid(&first)?;
-    assert!(writer.read_commit_prefix(&tree).is_err());
+    assert!(
+        writer.read_commit_prefix(&tree).is_err(),
+        "a tree object ID must not resolve as a commit prefix"
+    );
     Ok(())
 }
 
@@ -83,13 +108,20 @@ fn sha256_prefixes_use_the_repository_hash_format() -> Result {
     fixture.write_file("source.txt", b"source\n")?;
     fixture.add_all()?;
     let commit = fixture.commit_at("sha256 source", 1_700_000_000)?;
-    assert_eq!(commit.len(), 64);
+    assert_eq!(
+        commit.len(),
+        64,
+        "SHA-256 commit IDs must use the repository's 64-digit hash format"
+    );
 
     let writer = Writer::open(fixture.path(), Storage::Persistent)?;
     assert_eq!(writer.read_commit_prefix(&commit)?.oid, commit);
     assert_eq!(writer.read_commit_prefix(&commit[..12])?.oid, commit);
     assert_eq!(writer.read_commit_prefix(&commit[..13])?.oid, commit);
-    assert!(writer.read_commit_prefix(&format!("{commit}0")).is_err());
+    assert!(
+        writer.read_commit_prefix(&format!("{commit}0")).is_err(),
+        "an overlong nonmatching SHA-256 prefix must be rejected"
+    );
     Ok(())
 }
 

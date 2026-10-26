@@ -1,10 +1,14 @@
 //! Tree lookup and bounded reads, path normalization and hunk-edit
 //! validation.
 
-use super::{
-    BTreeSet, BackendError, Bound, HunkEdit, TREE_DIFF_BOUNDS, TreeDiffBounds, TreeEntry, Writer,
-    resource_error,
-};
+use std::collections::{BTreeSet, TryReserveError};
+use std::ops::Bound;
+
+use crate::inspect::{TreeDiffBounds, TreeEntry};
+use crate::limits::TREE_DIFF_BOUNDS;
+
+use super::support::resource_error;
+use super::{BackendError, HunkEdit, Writer};
 
 #[derive(Clone, Copy)]
 pub(super) struct EntryInfo {
@@ -12,7 +16,10 @@ pub(super) struct EntryInfo {
     pub(super) mode: gix::objs::tree::EntryMode,
 }
 
-pub(super) type TreeChange = (String, Option<EntryInfo>, Option<EntryInfo>);
+pub(super) struct TreeChange {
+    pub(super) path: String,
+    pub(super) target_entry: Option<EntryInfo>,
+}
 
 impl Writer {
     /// Resolve an exact tree object id from its header, without loading the
@@ -251,8 +258,7 @@ impl Writer {
         bounds: TreeDiffBounds,
     ) -> Result<(), BackendError> {
         let exceeded = |what: String| resource_error(format!("leaves below `{prefix}` {what}"));
-        let reserve_error =
-            |error: std::collections::TryReserveError| exceeded(format!("cannot be held: {error}"));
+        let reserve_error = |error: TryReserveError| exceeded(format!("cannot be held: {error}"));
         let mut tree_bytes = 0_u64;
         let mut visits = 0_usize;
         let mut path_bytes = prefix.len();
@@ -372,7 +378,7 @@ impl Writer {
         paths: impl IntoIterator<Item = &'a str>,
         bounds: TreeDiffBounds,
     ) -> Result<(), BackendError> {
-        let reserve_error = |error: std::collections::TryReserveError| {
+        let reserve_error = |error: TryReserveError| {
             resource_error(format!("written trees cannot be checked: {error}"))
         };
         // Directories holding a changed path; the caller's path budget bounds them.
@@ -713,7 +719,10 @@ impl Writer {
                     ));
                 }
             }
-            changes.push((path.clone(), base_entry, target_leaf));
+            changes.push(TreeChange {
+                path: path.clone(),
+                target_entry: target_leaf,
+            });
         }
         Ok(changes)
     }

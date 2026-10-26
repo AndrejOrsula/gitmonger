@@ -24,8 +24,8 @@ mod tests {
         let refs = repository.git(&["show-ref"]).expect("refs");
         let backend = GitBackend::open(repository.path()).expect("backend");
         let snapshot = backend.inspect(&target, "auto").expect("target");
-        assert_eq!(snapshot.descendants, Some(vec![first, last.clone()]));
         assert_eq!(snapshot.head.as_deref(), Some(last.as_str()));
+        assert_eq!(snapshot.descendants, Some(vec![first, last]));
         assert!(
             backend
                 .inspect("HEAD", "auto")
