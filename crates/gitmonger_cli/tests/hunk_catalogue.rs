@@ -7,7 +7,6 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Output};
 
-    use gitmonger_fixtures::rust_crate_fixture;
     use serde_json::Value;
 
     fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -23,7 +22,7 @@ mod tests {
 
     #[test]
     fn hunks_lists_rust_spine_indices_and_unavailable_paths() {
-        let fixture = rust_crate_fixture().expect("Rust fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("Rust fixture");
         let repository = fixture.fixture().repository();
         let target = fixture.fixture().target_oid();
         let output = cli(repository.path(), &["hunks", target, "--format", "json"])
@@ -69,16 +68,33 @@ mod tests {
         let human = cli(repository.path(), &["hunks", target]).expect("human hunks subprocess");
         assert_eq!(human.status.code(), Some(0), "{human:?}");
         let human = String::from_utf8(human.stdout).expect("human output");
-        assert!(human.contains("path src/lib.rs"));
-        assert!(human.contains("hunk 1 "));
-        assert!(human.contains(hunks[0]["fingerprint"].as_str().expect("fingerprint")));
-        assert!(human.contains(hunks[0]["header"].as_str().expect("header")));
-        assert!(human.contains("unavailable: structural path transition has no hunk catalogue"));
+        assert!(
+            human.contains("path src/lib.rs"),
+            "missing path src/lib.rs in output: {human:?}"
+        );
+        assert!(
+            human.contains("hunk 1 "),
+            "missing first hunk in output: {human:?}"
+        );
+        let fingerprint = hunks[0]["fingerprint"].as_str().expect("fingerprint");
+        assert!(
+            human.contains(fingerprint),
+            "missing hunk fingerprint {fingerprint:?} in output: {human:?}"
+        );
+        let header = hunks[0]["header"].as_str().expect("header");
+        assert!(
+            human.contains(header),
+            "missing hunk header {header:?} in output: {human:?}"
+        );
+        assert!(
+            human.contains("unavailable: structural path transition has no hunk catalogue"),
+            "missing unavailable-path explanation in output: {human:?}"
+        );
     }
 
     #[test]
     fn check_accepts_catalogued_four_unit_hunks_and_rejects_stale_fingerprint() {
-        let fixture = rust_crate_fixture().expect("Rust fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("Rust fixture");
         let repository = fixture.fixture().repository();
         let target = fixture.fixture().target_oid();
         let hunks = cli(repository.path(), &["hunks", target, "--format", "json"])

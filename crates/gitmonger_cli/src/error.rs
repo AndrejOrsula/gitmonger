@@ -1,5 +1,8 @@
 //! Typed CLI error and process-exit classification.
 
+use clap::Error;
+use clap::error::ErrorKind;
+
 /// Stable classes used to select a process exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
@@ -114,11 +117,9 @@ impl From<ErrorCode> for ExitCode {
 /// 2 for semantic plan failures, so all parse failures map to 1. Help and
 /// version are successful control-flow responses and map to 0.
 #[must_use]
-pub fn clap_exit_for(error: &clap::Error) -> ExitCode {
+pub fn clap_exit_for(error: &Error) -> ExitCode {
     match error.kind() {
-        clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
-            ExitCode::Success
-        }
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => ExitCode::Success,
         _ => ExitCode::Usage,
     }
 }

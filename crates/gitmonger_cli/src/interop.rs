@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::string::FromUtf8Error;
 
 pub use crate::limits::{MAX_HC_INPUT_BYTES, MAX_TODO_BYTES};
 
@@ -25,6 +26,7 @@ impl HcInputKind {
 }
 
 /// Failure while reading one bounded hc JSON input.
+#[must_use]
 #[derive(Debug, thiserror::Error)]
 pub enum HcInputError {
     /// The requested file could not be opened or read.
@@ -49,7 +51,7 @@ pub enum HcInputError {
         kind: &'static str,
         /// The underlying UTF-8 error.
         #[source]
-        source: std::string::FromUtf8Error,
+        source: FromUtf8Error,
     },
 }
 
@@ -75,6 +77,7 @@ impl HcInputError {
 }
 
 /// Failure while reading a bounded todo-list input.
+#[must_use]
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
     /// The requested file could not be opened or read.
@@ -85,7 +88,7 @@ pub enum InputError {
     TooLarge,
     /// The input was not UTF-8 text.
     #[error("todo list is not valid UTF-8: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
+    Utf8(#[from] FromUtf8Error),
 }
 
 impl InputError {

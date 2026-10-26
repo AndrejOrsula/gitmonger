@@ -2,11 +2,11 @@
 //!
 //! Gates and planner commands run in their own process groups, so a terminal
 //! interrupt reaches gitmonger but not them. [`install`] routes `SIGINT`,
-//! `SIGTERM` and `SIGHUP` to [`gitmonger::interrupt`]: outside an interrupt
-//! section the first signal exits at once with 128 plus its number, as the
-//! default action would; inside one it stops the running child, lets the
-//! section finish its cleanup and the command report, and a second signal
-//! exits at once.
+//! `SIGTERM` and `SIGHUP` to [`gitmonger::interrupt`]: when the section count
+//! is known to be zero, the first signal exits at once with 128 plus its
+//! number, as the default action would. While a section is active or the count
+//! is unknown, it stops the running child, lets the section finish its cleanup
+//! and the command report, and a second signal exits at once.
 
 /// A signal whose handlers could not be installed, with the reason.
 pub type Unhandled = (i32, std::io::Error);

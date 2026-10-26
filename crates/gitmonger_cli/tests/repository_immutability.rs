@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use gitmonger_fixtures::blob_fixture;
+use gitmonger::{Hunk, Plan};
 use serde_json::Value;
 
 fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -44,15 +44,18 @@ fn state(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
 
 #[test]
 fn complete_and_dropped_path_plans_have_correct_exit_codes_and_never_write_the_repo() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let root = fixture.fixture().repository().path();
     let before = state(root).expect("initial repository state");
     let proposed = cli(root, &["plan", "--format", "json"]).expect("plan subprocess");
     assert_eq!(proposed.status.code(), Some(0), "{proposed:?}");
     let envelope: Value = serde_json::from_slice(&proposed.stdout).expect("plan JSON envelope");
-    assert_eq!(envelope["schema"], "gitmonger.result.v1");
-    assert_eq!(envelope["ok"], true);
-    let mut plan: gitmonger::Plan = serde_json::from_value(envelope["plan"].clone()).expect("plan");
+    assert_eq!(
+        envelope["schema"], "gitmonger.result.v1",
+        "plan result schema: {envelope}"
+    );
+    assert_eq!(envelope["ok"], true, "plan result status: {envelope}");
+    let mut plan: Plan = serde_json::from_value(envelope["plan"].clone()).expect("plan");
     let plan_file = tempfile::Builder::new()
         .suffix(".json")
         .tempfile()
@@ -62,8 +65,11 @@ fn complete_and_dropped_path_plans_have_correct_exit_codes_and_never_write_the_r
     let complete = cli(root, &["check", path, "--format", "json"]).expect("complete check");
     assert_eq!(complete.status.code(), Some(0), "{complete:?}");
     let report: Value = serde_json::from_slice(&complete.stdout).expect("check JSON envelope");
-    assert_eq!(report["summary"]["paths"], 86);
-    assert_eq!(report["summary"]["assigned"], 86);
+    assert_eq!(report["summary"]["paths"], 86, "plan path count: {report}");
+    assert_eq!(
+        report["summary"]["assigned"], 86,
+        "assigned path count: {report}"
+    );
 
     let removed = plan
         .units
@@ -78,27 +84,33 @@ fn complete_and_dropped_path_plans_have_correct_exit_codes_and_never_write_the_r
     let missing = cli(root, &["check", path, "--format", "json"]).expect("missing check");
     assert_eq!(missing.status.code(), Some(2), "{missing:?}");
     let report: Value = serde_json::from_slice(&missing.stdout).expect("missing JSON envelope");
-    assert_eq!(report["ok"], false);
+    assert_eq!(report["ok"], false, "incomplete plan result: {report}");
     assert!(
         report["findings"]
             .as_array()
             .expect("findings")
             .iter()
-            .any(|finding| finding["code"] == "coverage.missing" && finding["path"] == removed)
+            .any(|finding| finding["code"] == "coverage.missing" && finding["path"] == removed),
+        "missing-path finding for {removed}: {report}"
     );
     let human = cli(root, &["check", path]).expect("human check");
-    assert_eq!(human.status.code(), Some(2));
+    assert_eq!(human.status.code(), Some(2), "{human:?}");
     assert!(
         String::from_utf8(human.stdout)
             .expect("human output")
-            .contains(&removed)
+            .contains(&removed),
+        "human check output omitted {removed}"
     );
-    assert_eq!(state(root).expect("final repository state"), before);
+    assert_eq!(
+        state(root).expect("final repository state"),
+        before,
+        "check changed repository contents"
+    );
 }
 
 #[test]
 fn syntax_schema_and_clap_usage_errors_remain_distinct() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let root = fixture.fixture().repository().path();
     let file = tempfile::Builder::new()
         .suffix(".json")
@@ -118,25 +130,21 @@ fn syntax_schema_and_clap_usage_errors_remain_distinct() {
             .as_array()
             .expect("findings")
             .iter()
-            .any(|f| f["code"] == "plan.schema")
+            .any(|finding| finding["code"] == "plan.schema"),
+        "schema finding missing: {report}"
     );
     let usage = cli(root, &["--format", "json", "--unknown"]).expect("usage subprocess");
     assert_eq!(usage.status.code(), Some(1), "{usage:?}");
     let _: Value = serde_json::from_slice(&usage.stdout).expect("usage error envelope");
     for flag in ["--help", "--version"] {
-        assert_eq!(
-            cli(root, &[flag])
-                .expect("clap informational output")
-                .status
-                .code(),
-            Some(0)
-        );
+        let output = cli(root, &[flag]).expect("clap informational output");
+        assert_eq!(output.status.code(), Some(0), "{flag}: {output:?}");
     }
 }
 
 #[test]
 fn plan_toml_roundtrips_and_dirty_repository_is_reported() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let root = fixture.fixture().repository().path();
     let output = cli(root, &["plan"]).expect("human plan");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -156,9 +164,10 @@ fn plan_toml_roundtrips_and_dirty_repository_is_reported() {
     gitmonger::model::parse(text, gitmonger::PlanFormat::Toml)
         .expect("diagnostics must not corrupt plan stdout");
     assert!(
-        String::from_utf8(dirty_plan.stderr)
+        std::str::from_utf8(&dirty_plan.stderr)
             .expect("diagnostics")
-            .contains("repo.dirty")
+            .contains("repo.dirty"),
+        "dirty-repository diagnostic missing: {dirty_plan:?}"
     );
     let dirty = cli(root, &["check", path, "--format", "json"]).expect("dirty check");
     assert_eq!(dirty.status.code(), Some(5), "{dirty:?}");
@@ -168,14 +177,19 @@ fn plan_toml_roundtrips_and_dirty_repository_is_reported() {
             .as_array()
             .expect("findings")
             .iter()
-            .any(|f| f["code"] == "repo.dirty")
+            .any(|finding| finding["code"] == "repo.dirty"),
+        "dirty-repository finding missing: {report}"
     );
-    assert_eq!(state(root).expect("after dirty check"), before);
+    assert_eq!(
+        state(root).expect("after dirty check"),
+        before,
+        "dirty check changed repository contents"
+    );
 }
 
 #[test]
 fn reserved_hunks_and_explicit_message_policy_are_rejected_through_the_cli() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let root = fixture.fixture().repository().path();
     let original = gitmonger::model::parse(fixture.reference_plan(), gitmonger::PlanFormat::Toml)
         .expect("reference plan");
@@ -195,7 +209,7 @@ fn reserved_hunks_and_explicit_message_policy_are_rejected_through_the_cli() {
         let unit = plan.units.first_mut().expect("reference unit");
         match code {
             "hunk.unsupported" => {
-                unit.hunks.push(gitmonger::Hunk {
+                unit.hunks.push(Hunk {
                     path: unit.paths.pop().expect("reference path"),
                     index: 1,
                     fingerprint: "deadbeef".into(),

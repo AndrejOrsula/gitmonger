@@ -8,10 +8,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    use clap::{CommandFactory, Parser};
     use gitmonger_cli::cli::{Cli, Command as CliCommand, Format, Strategy};
-    use gitmonger_fixtures::ranges::range_fixture;
-    use gitmonger_fixtures::{import_dag_fixture, rust_crate_fixture};
     use serde_json::Value;
 
     fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -66,7 +63,7 @@ mod tests {
 
     #[test]
     fn plan_dependency_strategy_emits_parseable_complete_rust_plan() {
-        let fixture = rust_crate_fixture().expect("Rust fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("Rust fixture");
         let repository = fixture.fixture().repository();
         let target = fixture.fixture().target_oid();
         let output = cli(
@@ -96,7 +93,7 @@ mod tests {
 
     #[test]
     fn order_reports_reversed_python_dependencies_in_both_formats_without_writes() {
-        let fixture = import_dag_fixture().expect("import DAG fixture");
+        let fixture = gitmonger_fixtures::import_dag_fixture().expect("import DAG fixture");
         let repository = fixture.fixture().repository();
         let root = repository.path();
         let before = state(root).expect("initial repository state");
@@ -202,7 +199,7 @@ mod tests {
 
     #[test]
     fn range_plan_and_hunks_keep_canonical_endpoints_and_drop_reverted_paths() {
-        let fixture = range_fixture(false).expect("range fixture");
+        let fixture = gitmonger_fixtures::ranges::range_fixture(false).expect("range fixture");
         let repository = &fixture.repository;
         let root = repository.path();
         let range = format!("{}..{}", fixture.base, fixture.head);
@@ -239,6 +236,8 @@ mod tests {
 
     #[test]
     fn parser_accepts_dependency_strategy_and_a_range() {
+        use clap::Parser;
+
         let cli = Cli::try_parse_from([
             "gitmonger",
             "plan",
@@ -262,6 +261,8 @@ mod tests {
 
     #[test]
     fn parser_accepts_an_order_plan_path() {
+        use clap::Parser;
+
         let cli =
             Cli::try_parse_from(["gitmonger", "order", "plan.toml"]).expect("order arguments");
 
@@ -275,6 +276,8 @@ mod tests {
 
     #[test]
     fn parser_help_advertises_ranges() {
+        use clap::CommandFactory;
+
         let mut command = Cli::command();
         let plan_help = command
             .find_subcommand_mut("plan")

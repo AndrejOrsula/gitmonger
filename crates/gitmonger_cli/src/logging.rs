@@ -7,12 +7,10 @@
 //! of `level` and `target=level` directives.
 
 use std::ffi::OsStr;
-use std::io::{self, IsTerminal};
+use std::io;
 
-use tracing_subscriber::filter::{LevelFilter, Targets};
+use tracing_subscriber::filter::{LevelFilter, ParseError, Targets};
 use tracing_subscriber::fmt::format::FmtSpan;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
 /// The variable that selects the log filter, overriding [`FALLBACK`].
 const PRIMARY: &str = "GITMONGER_LOG";
@@ -34,6 +32,11 @@ struct Rejected {
 /// applies and one warning names the ignored variable. If a global
 /// subscriber already exists, it is kept.
 pub fn install() {
+    use std::io::IsTerminal;
+
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
     let (filter, rejected) = select(
         std::env::var_os(PRIMARY).as_deref(),
         std::env::var_os(FALLBACK).as_deref(),
@@ -102,19 +105,20 @@ fn parse(value: &OsStr) -> Result<Targets, String> {
         .to_str()
         .ok_or_else(|| "the value is not valid UTF-8".to_owned())?;
     let mut directives = String::new();
-    for directive in value
+    let non_empty_directives = value
         .split(',')
         .map(str::trim)
-        .filter(|directive| !directive.is_empty())
-    {
+        .filter(|directive| !directive.is_empty());
+    for directive in non_empty_directives {
         if !directives.is_empty() {
             directives.push(',');
         }
         directives.push_str(directive);
     }
-    directives
-        .parse::<Targets>()
-        .map_err(|error| error.to_string())
+    let targets: Targets = directives
+        .parse()
+        .map_err(|error: ParseError| error.to_string())?;
+    Ok(targets)
 }
 
 #[cfg(test)]

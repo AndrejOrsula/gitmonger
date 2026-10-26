@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::str::FromStr;
 
 use clap::CommandFactory;
 use clap_complete::{Generator, Shell};
@@ -61,6 +60,8 @@ pub enum GeneratedError {
 /// # Errors
 /// Returns an error for an unsupported shell or a text generation failure.
 pub fn completions(shell: &str) -> Result<String, GeneratedError> {
+    use std::str::FromStr;
+
     let parsed = Shell::from_str(shell).map_err(|_| GeneratedError::InvalidShell {
         shell: shell.to_owned(),
     })?;

@@ -15,21 +15,21 @@ pub(crate) const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
 mod tests {
     use std::path::Path;
 
-    use gitmonger_fixtures::docs::{binary_size, grouped, prose};
+    use gitmonger_fixtures::docs;
 
     use super::MAX_PLAN_BYTES;
 
     #[test]
     fn commands_doc_quotes_the_plan_file_limit() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/commands.md");
-        let docs = prose(&path).expect("docs/commands.md is readable");
+        let doc_text = docs::prose(&path).expect("docs/commands.md is readable");
         let quoted = format!(
             "Plan files are limited to {} bytes ({}).",
-            grouped(MAX_PLAN_BYTES as u64),
-            binary_size(MAX_PLAN_BYTES as u64)
+            docs::grouped(MAX_PLAN_BYTES as u64),
+            docs::binary_size(MAX_PLAN_BYTES as u64)
         );
         assert!(
-            docs.contains(&quoted),
+            doc_text.contains(&quoted),
             "docs/commands.md no longer states `{quoted}`"
         );
     }

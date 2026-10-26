@@ -7,7 +7,6 @@ mod tests {
     use std::path::Path;
     use std::process::{Command, Output};
 
-    use gitmonger_fixtures::blob_fixture;
     use serde_json::Value;
 
     type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -44,7 +43,7 @@ mod tests {
 
     #[test]
     fn log_filters_never_change_json_stdout() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository().path();
         let plan = plan_file(&fixture).expect("plan file");
         let plan_path = plan.path().to_str().expect("UTF-8 plan path");
@@ -77,7 +76,7 @@ mod tests {
 
     #[test]
     fn gitmonger_log_overrides_rust_log() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository().path();
         let plan = plan_file(&fixture).expect("plan file");
         let plan_path = plan.path().to_str().expect("UTF-8 plan path");
@@ -116,7 +115,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn default_filter_reports_a_target_directory_left_behind() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository().path();
         let plan = plan_file(&fixture).expect("plan file");
         let plan_path = plan.path().to_str().expect("UTF-8 plan path");

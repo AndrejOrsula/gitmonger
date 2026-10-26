@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -73,6 +72,8 @@ fn state(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
 }
 
 fn hc_repository() -> Result<(GitRepository, String, String), Box<dyn std::error::Error>> {
+    use std::fmt::Write as FmtWrite;
+
     let repository = GitRepository::new()?;
     let ordinary = (1..=25).fold(String::new(), |mut text, line| {
         let _ = writeln!(text, "ordinary line {line:02} unchanged");

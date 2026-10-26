@@ -60,17 +60,17 @@
 //! ```no_run
 //! use std::path::Path;
 //!
-//! use gitmonger::{ApplyOptions, PlanFormat, apply, check_repository, model};
+//! use gitmonger::{ApplyOptions, PlanFormat, model};
 //!
 //! let repository = Path::new(".");
 //! let plan = model::parse(&std::fs::read_to_string("../split.toml")?, PlanFormat::Toml)?;
 //!
-//! let report = check_repository(repository, &plan)?;
+//! let report = gitmonger::check_repository(repository, &plan)?;
 //! for finding in &report.findings {
 //!     eprintln!("{:?} {}: {}", finding.severity, finding.code, finding.message);
 //! }
 //! if report.ok() {
-//!     let preview = apply(repository, &plan, &ApplyOptions::default())?;
+//!     let preview = gitmonger::apply(repository, &plan, &ApplyOptions::default())?;
 //!     assert!(!preview.applied);
 //!     for commit in &preview.commits {
 //!         println!("{} {}", commit.oid, commit.message);
@@ -79,8 +79,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-pub use gitmonger_core::order::Analysis;
-pub use gitmonger_core::order::{OrderEdge, OrderError, OrderReport, order};
+pub use gitmonger_core::order::{Analysis, OrderEdge, OrderError, OrderReport, order};
 pub use gitmonger_core::process::interrupt;
 pub use gitmonger_core::{
     AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, LockOwnerReport, UndoReport,

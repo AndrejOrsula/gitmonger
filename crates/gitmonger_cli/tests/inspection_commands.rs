@@ -8,8 +8,6 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    use gitmonger_fixtures::blob_fixture;
-    use gitmonger_fixtures::ranges::range_fixture;
     use serde_json::Value;
 
     fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -63,7 +61,7 @@ mod tests {
 
     #[test]
     fn churn_strategy_is_read_only_and_emits_the_standard_envelope() {
-        let fixture = range_fixture(false).expect("range fixture");
+        let fixture = gitmonger_fixtures::ranges::range_fixture(false).expect("range fixture");
         let root = fixture.repository.path();
         let before = state(root).expect("repository state");
         let target = format!("{}..{}", fixture.base, fixture.head);
@@ -84,7 +82,7 @@ mod tests {
 
     #[test]
     fn import_todo_projects_each_commit_without_writing_the_repository() {
-        let fixture = blob_fixture().expect("blob fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("blob fixture");
         let root = fixture.fixture().repository().path();
         let before = state(root).expect("repository state");
         let range = format!(
@@ -122,7 +120,7 @@ mod tests {
 
     #[test]
     fn forge_prints_stacked_and_independent_commands_without_execution() {
-        let fixture = range_fixture(false).expect("range fixture");
+        let fixture = gitmonger_fixtures::ranges::range_fixture(false).expect("range fixture");
         let root = fixture.repository.path();
         fixture
             .repository
@@ -248,7 +246,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn jj_resolution_planning_and_export_are_direct_and_read_only() {
-        let fixture = blob_fixture().expect("blob fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("blob fixture");
         let root = fixture.fixture().repository().path();
         let before = state(root).expect("repository state");
         let target = fixture.fixture().target_oid();
@@ -359,7 +357,7 @@ mod tests {
 
     #[test]
     fn apply_json_reports_rewritten_descendants_and_preserves_endpoint_scope() {
-        let fixture = blob_fixture().expect("blob fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("blob fixture");
         let repository = fixture.fixture().repository();
         repository
             .write_file("descendant.txt", b"descendant\n")
@@ -426,7 +424,7 @@ mod tests {
 
     #[test]
     fn read_only_commands_reject_invalid_flags_and_oversized_todo_input() {
-        let fixture = range_fixture(false).expect("range fixture");
+        let fixture = gitmonger_fixtures::ranges::range_fixture(false).expect("range fixture");
         let root = fixture.repository.path();
         let before = state(root).expect("repository state");
 

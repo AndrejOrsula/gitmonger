@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use clap::{ArgGroup, Args, ValueEnum};
+use gitmonger::{CacheMode, GateOptions};
 
 /// A built-in command used by `--gate-from`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -83,7 +84,7 @@ impl GateArgs {
     ///
     /// Returns an error when gate sources conflict, a selected command is
     /// empty or malformed, or a command argument contains a NUL byte.
-    pub fn resolve(&self, policy: &[String]) -> Result<Option<gitmonger::GateOptions>, String> {
+    pub fn resolve(&self, policy: &[String]) -> Result<Option<GateOptions>, String> {
         let argv = match (&self.gate, self.gate_from) {
             (Some(_), Some(_)) => {
                 return Err("--gate and --gate-from are mutually exclusive".to_owned());
@@ -114,13 +115,13 @@ impl GateArgs {
             return Err("gate command contains a NUL byte".to_owned());
         }
 
-        Ok(Some(gitmonger::GateOptions {
+        Ok(Some(GateOptions {
             argv,
             keep_going: self.keep_going,
             cache: if self.no_gate_cache {
-                gitmonger::CacheMode::Bypass
+                CacheMode::Bypass
             } else {
-                gitmonger::CacheMode::Use
+                CacheMode::Use
             },
             timeout: self.gate_timeout.map(Duration::from_secs),
         }))
@@ -129,9 +130,12 @@ impl GateArgs {
 
 #[cfg(test)]
 mod tests {
-    use clap::{Parser, error::ErrorKind};
+    use std::time::Duration;
 
-    use super::{GateArgs, GatePreset};
+    use clap::Parser;
+    use clap::error::ErrorKind;
+
+    use super::{CacheMode, GateArgs, GatePreset};
 
     #[derive(Debug, Parser)]
     struct TestCli {
@@ -158,7 +162,10 @@ mod tests {
             "--gate",
             "printf 'literal ; $(echo untouched)' \"two words\"",
         ]);
-        let options = args.resolve(&[]).expect("command should resolve").unwrap();
+        let options = args
+            .resolve(&[])
+            .expect("command should resolve")
+            .expect("selected gate should be present");
         assert_eq!(
             options.argv,
             ["printf", "literal ; $(echo untouched)", "two words"]
@@ -175,7 +182,11 @@ mod tests {
     #[test]
     fn empty_explicit_gate_is_rejected() {
         let args = parse(["test", "--gate", ""]);
-        assert_eq!(args.resolve(&[]).unwrap_err(), "gate command is empty");
+        assert_eq!(
+            args.resolve(&[])
+                .expect_err("an empty command should be rejected"),
+            "gate command is empty"
+        );
     }
 
     #[test]
@@ -184,14 +195,18 @@ mod tests {
         let options = args
             .resolve(&["policy-gate".to_owned()])
             .expect("command should resolve")
-            .unwrap();
+            .expect("selected gate should be present");
         assert_eq!(options.argv, ["cargo", "test", "--locked"]);
     }
 
     #[test]
     fn absent_gate_does_not_implicitly_use_policy() {
         let args = parse(["test"]);
-        assert_eq!(args.resolve(&["cargo".to_owned()]).unwrap(), None);
+        assert_eq!(
+            args.resolve(&["cargo".to_owned()])
+                .expect("an absent gate should resolve successfully"),
+            None
+        );
     }
 
     #[test]
@@ -215,7 +230,10 @@ mod tests {
                 no_gate_cache: false,
                 gate_timeout: None,
             };
-            let options = args.resolve(&[]).expect("preset should resolve").unwrap();
+            let options = args
+                .resolve(&[])
+                .expect("preset should resolve")
+                .expect("selected preset should produce a gate");
             assert_eq!(options.argv, expected);
         }
     }
@@ -229,17 +247,23 @@ mod tests {
             "--keep-going",
             "--no-gate-cache",
         ]);
-        let options = args.resolve(&[]).expect("preset should resolve").unwrap();
+        let options = args
+            .resolve(&[])
+            .expect("preset should resolve")
+            .expect("selected preset should produce a gate");
         assert!(options.keep_going);
-        assert_eq!(options.cache, gitmonger::CacheMode::Bypass);
+        assert_eq!(options.cache, CacheMode::Bypass);
         assert_eq!(options.timeout, None);
     }
 
     #[test]
     fn gate_timeout_is_forwarded_in_whole_seconds() {
         let args = parse(["test", "--gate-from", "cargo-test", "--gate-timeout", "90"]);
-        let options = args.resolve(&[]).expect("preset should resolve").unwrap();
-        assert_eq!(options.timeout, Some(std::time::Duration::from_secs(90)));
+        let options = args
+            .resolve(&[])
+            .expect("preset should resolve")
+            .expect("selected preset should produce a gate");
+        assert_eq!(options.timeout, Some(Duration::from_secs(90)));
     }
 
     #[test]

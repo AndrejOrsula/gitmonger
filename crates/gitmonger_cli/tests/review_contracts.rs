@@ -5,7 +5,6 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use gitmonger_fixtures::blob_fixture;
 use serde_json::Value;
 
 fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -21,7 +20,7 @@ fn json(output: &Output) -> serde_json::Result<Value> {
 
 #[test]
 fn oversized_order_plan_is_a_plan_failure() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository().path();
     let target = fixture.fixture().target_oid();
     let unit = r#"{"message":"x","paths":[],"hunks":[]}"#;

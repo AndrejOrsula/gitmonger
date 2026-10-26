@@ -5,9 +5,9 @@
 mod tests {
 
     use std::path::Path;
-    use std::process::{Command, Output};
+    use std::process::Command;
+    use std::process::Output;
 
-    use gitmonger_fixtures::blob_fixture;
     use serde_json::Value;
 
     fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -37,7 +37,7 @@ mod tests {
 
     #[test]
     fn bare_gate_without_policy_is_a_usage_error_for_apply_and_verify() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let plan = plan_file(&fixture);
         let plan_path = plan.path().to_str().expect("UTF-8 plan path");
@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn policy_gate_is_used_only_when_the_flag_is_present() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let plan = plan_file(&fixture);
         let mut authored =
@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn direct_gate_failure_preserves_raw_output_and_restoration_details() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let plan = plan_file(&fixture);
         let plan_path = plan.path().to_str().expect("UTF-8 plan path");
@@ -186,7 +186,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn gate_notes_are_honoured_only_under_the_recording_host_fingerprint() {
-        let fixture = blob_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let plan = plan_file(&fixture);
         let plan_path = plan.path().to_str().expect("UTF-8 plan path");
@@ -228,13 +228,13 @@ mod tests {
         assert_eq!(probes(), 1, "one compiler probe per gate session");
         let (runs, cached, _) = gated(&rustc, "host-a", "1");
         assert_eq!((runs, cached), (70, 70), "same fingerprint hits");
-        assert_eq!(probes(), 2);
+        assert_eq!(probes(), 2, "second session probes the compiler");
 
         let (_, cached, _) = gated(&rustc, "host-b", "1");
         assert_eq!(cached, 0, "another rustc host misses");
         let (_, cached, _) = gated(&rustc, "host-b", "2");
         assert_eq!(cached, 0, "another CARGO_BUILD_JOBS misses");
-        assert_eq!(probes(), 4);
+        assert_eq!(probes(), 4, "host and jobs changes probe the compiler");
 
         let (runs, cached, codes) = gated(&broken, "host-b", "2");
         assert_eq!((runs, cached), (70, 0), "no fingerprint reads no notes");
@@ -244,7 +244,7 @@ mod tests {
         );
         let (runs, cached, _) = gated(&rustc, "host-b", "2");
         assert_eq!((runs, cached), (70, 70), "no fingerprint wrote no notes");
-        assert_eq!(probes(), 5);
+        assert_eq!(probes(), 5, "restored compiler records its fingerprint");
 
         let (runs, cached, codes) = gated(&missing, "host-b", "2");
         assert_eq!(

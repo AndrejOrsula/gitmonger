@@ -1,8 +1,10 @@
 //! Human and machine-readable command output.
 
+use std::fmt::Display;
 use std::io::{self, Write};
 
 pub use gitmonger::{CheckReport, Finding, Plan, Severity, Summary};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::cli::Format;
@@ -153,7 +155,7 @@ pub fn write_failure_with_findings(
 /// # Errors
 ///
 /// Returns an I/O error when serialization or output fails.
-pub fn write_report<T: serde::Serialize>(
+pub fn write_report<T: Serialize>(
     out: &mut impl Write,
     format: Format,
     command: &str,
@@ -698,7 +700,7 @@ fn empty_summary() -> Value {
     serde_json::json!({"units": 0, "paths": 0, "assigned": 0})
 }
 
-fn write_json_line<T: serde::Serialize>(out: &mut impl Write, value: &T) -> io::Result<()> {
+fn write_json_line<T: Serialize>(out: &mut impl Write, value: &T) -> io::Result<()> {
     serde_json::to_writer(&mut *out, value).map_err(invalid_data)?;
     out.write_all(b"\n")
 }
@@ -735,7 +737,7 @@ fn write_human_findings(out: &mut impl Write, report: &CheckReport) -> io::Resul
     )
 }
 
-fn invalid_data(error: impl std::fmt::Display) -> io::Error {
+fn invalid_data(error: impl Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 

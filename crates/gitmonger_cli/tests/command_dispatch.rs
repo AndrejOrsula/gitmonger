@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Command;
+use std::process::Output;
 
-use gitmonger_fixtures::blob_fixture;
 use serde_json::Value;
 
 fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
@@ -16,7 +16,7 @@ fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
 
 #[test]
 fn apply_dry_run_reports_series_without_writing_refs() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let before = repository.head_oid().expect("source head");
     let plan = tempfile::NamedTempFile::with_suffix(".toml").expect("plan file");
@@ -49,7 +49,7 @@ fn apply_dry_run_reports_series_without_writing_refs() {
 
 #[test]
 fn explain_json_contains_units_and_path_statistics() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let plan = tempfile::NamedTempFile::with_suffix(".toml").expect("plan file");
     std::fs::write(plan.path(), fixture.reference_plan()).expect("plan");
@@ -72,7 +72,7 @@ fn explain_json_contains_units_and_path_statistics() {
 
 #[test]
 fn apply_then_undo_preview_and_write_restore_the_source_head() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let source = repository.head_oid().expect("source head");
     let plan = tempfile::NamedTempFile::with_suffix(".toml").expect("plan file");
@@ -115,7 +115,7 @@ fn apply_then_undo_preview_and_write_restore_the_source_head() {
 
 #[test]
 fn backups_apply_without_prune_is_a_usage_error() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let output = cli(
         fixture.fixture().repository().path(),
         &["backups", "--apply", "--format", "json"],
@@ -130,7 +130,7 @@ fn backups_apply_without_prune_is_a_usage_error() {
 
 #[test]
 fn unsigned_foreign_history_uses_verification_exit_four_in_both_formats() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     for format in ["human", "json"] {
         let output = cli(

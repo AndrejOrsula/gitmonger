@@ -21,12 +21,12 @@ mod tests {
     }
 
     fn fixture_repository() -> (GitRepository, String) {
+        use std::fmt::Write as _;
+
         let repository = GitRepository::new().expect("fixture repository");
         let mut base = String::new();
         for line in 1..=32 {
-            base.push_str("line ");
-            base.push_str(&line.to_string());
-            base.push('\n');
+            writeln!(&mut base, "line {line}").expect("write base line");
         }
         repository
             .write_file("docs/ordinary.txt", base.as_bytes())

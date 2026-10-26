@@ -932,8 +932,6 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
 
-    use super::{catalog, explanation};
-
     /// String literals outside this file that share a code namespace but are
     /// not emitted codes: file names, jj script field paths and codes that
     /// exist only in tests.
@@ -985,11 +983,11 @@ mod tests {
     /// that is a bare catalog code or has the `"<namespace>.<code>"` shape of a
     /// namespace the catalog already uses.
     fn emitted_codes() -> BTreeSet<String> {
-        let namespaces = catalog()
+        let namespaces = super::catalog()
             .iter()
             .filter_map(|entry| entry.code.split_once('.').map(|(namespace, _)| namespace))
             .collect::<BTreeSet<_>>();
-        let bare = catalog()
+        let bare = super::catalog()
             .iter()
             .map(|entry| entry.code)
             .filter(|code| !code.contains('.'))
@@ -1036,7 +1034,7 @@ mod tests {
         let not_codes = NOT_CODES.iter().copied().collect::<BTreeSet<_>>();
         let uncataloged = emitted
             .iter()
-            .filter(|code| explanation(code).is_none() && !not_codes.contains(code.as_str()))
+            .filter(|code| super::explanation(code).is_none() && !not_codes.contains(code.as_str()))
             .collect::<Vec<_>>();
         assert!(
             uncataloged.is_empty(),
@@ -1044,13 +1042,13 @@ mod tests {
         );
         let stale_allowances = not_codes
             .iter()
-            .filter(|literal| !emitted.contains(**literal) || explanation(literal).is_some())
+            .filter(|literal| !emitted.contains(**literal) || super::explanation(literal).is_some())
             .collect::<Vec<_>>();
         assert!(
             stale_allowances.is_empty(),
             "stale NOT_CODES entries: {stale_allowances:?}"
         );
-        let unemitted = catalog()
+        let unemitted = super::catalog()
             .iter()
             .filter(|entry| !emitted.contains(entry.code))
             .map(|entry| entry.code)
@@ -1063,20 +1061,20 @@ mod tests {
 
     #[test]
     fn catalog_is_bounded_sorted_unique_and_nonempty() {
-        assert_ne!(catalog(), []);
+        assert_ne!(super::catalog(), []);
         assert!(
-            catalog()
+            super::catalog()
                 .windows(2)
                 .all(|entries| entries[0].code < entries[1].code)
         );
-        assert!(catalog().iter().all(|entry| !entry.code.is_empty()
+        assert!(super::catalog().iter().all(|entry| !entry.code.is_empty()
             && !entry.meaning.is_empty()
             && !entry.remedy.is_empty()));
     }
 
     #[test]
     fn representative_codes_serialize_and_unknown_codes_are_rejected() {
-        let entry = explanation("coverage.missing");
+        let entry = super::explanation("coverage.missing");
         assert!(entry.is_some(), "known code missing from catalog");
         let Some(entry) = entry else {
             return;
@@ -1090,13 +1088,13 @@ mod tests {
         assert_eq!(serialized["code"], "coverage.missing");
         assert!(serialized["meaning"].is_string());
         assert!(serialized["remedy"].is_string());
-        assert!(explanation("coverage.not_a_real_code").is_none());
-        assert!(explanation("repo.unknown").is_none());
+        assert!(super::explanation("coverage.not_a_real_code").is_none());
+        assert!(super::explanation("repo.unknown").is_none());
     }
 
     #[test]
     fn structural_replacement_explains_required_grouping() {
-        let entry = explanation("coverage.split_structure");
+        let entry = super::explanation("coverage.split_structure");
         assert!(entry.is_some(), "structural finding missing from catalog");
         let Some(entry) = entry else {
             return;
@@ -1135,7 +1133,7 @@ mod tests {
             "verify.reparent",
             "verify.tree_mismatch",
         ] {
-            assert!(explanation(code).is_some(), "missing {code}");
+            assert!(super::explanation(code).is_some(), "missing {code}");
         }
     }
 }
