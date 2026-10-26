@@ -17,7 +17,18 @@ use std::path::Path;
 /// Returns the I/O error when the file cannot be read as UTF-8 text.
 pub fn prose(path: &Path) -> io::Result<String> {
     let text = fs::read_to_string(path)?;
-    Ok(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    let mut words = text.split_whitespace();
+    let Some(first) = words.next() else {
+        return Ok(String::new());
+    };
+
+    let mut prose = String::with_capacity(text.len());
+    prose.push_str(first);
+    for word in words {
+        prose.push(' ');
+        prose.push_str(word);
+    }
+    Ok(prose)
 }
 
 /// Render a count with comma thousands separators, as in `16,777,216`.
