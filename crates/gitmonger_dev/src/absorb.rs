@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use gitmonger::{ApplyOptions, GitBackend, VerifyOptions, apply, directory, verify};
+use gitmonger::{ApplyOptions, ApplyReport, GitBackend, Plan, Snapshot, VerifyOptions};
 use gitmonger_fixtures::GitRepository;
 use serde::Serialize;
 use thiserror::Error as ThisError;
@@ -327,7 +327,7 @@ fn split_roundtrip(
     plan.policy.sign = Some(false);
 
     let refs_before = refs(repository)?;
-    let applied = apply(
+    let applied = gitmonger::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -367,10 +367,8 @@ fn split_roundtrip(
     })
 }
 
-fn directory_plan(
-    snapshot: &gitmonger::Snapshot,
-) -> Result<(gitmonger::Plan, usize, usize), Error> {
-    let plan = directory(snapshot);
+fn directory_plan(snapshot: &Snapshot) -> Result<(Plan, usize, usize), Error> {
+    let plan = gitmonger::directory(snapshot);
     let split_units = plan.units.len();
     let split_paths = plan
         .units
@@ -390,7 +388,7 @@ fn directory_plan(
 
 fn check_apply(
     repository: &GitRepository,
-    applied: &gitmonger::ApplyReport,
+    applied: &ApplyReport,
     split_units: usize,
     split_paths: usize,
     expected_tree: &str,
@@ -449,7 +447,7 @@ fn check_verification(
     split_paths: usize,
 ) -> Result<(usize, usize, bool), Error> {
     let range = format!("{base}..{split_head}");
-    let verification = verify(
+    let verification = gitmonger::verify(
         repository.path(),
         &range,
         absorbed_target,

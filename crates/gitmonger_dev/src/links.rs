@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
-use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 pub use crate::limits::{MAX_DOCS_DEPTH, MAX_MARKDOWN_BYTES, MAX_MARKDOWN_FILES};
@@ -229,6 +228,8 @@ pub fn check_files(root: &Path, files: &[PathBuf]) -> Result<LinkReport, LinkErr
 }
 
 fn read_markdown(path: &Path) -> Result<String, LinkError> {
+    use std::io::Read as _;
+
     let io_error = |source| LinkError::Io {
         path: path.to_path_buf(),
         source,
