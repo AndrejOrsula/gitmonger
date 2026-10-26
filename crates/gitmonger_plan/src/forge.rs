@@ -72,6 +72,7 @@ pub struct ForgeReport {
 }
 
 /// Failure while reading a source range or formatting a forge command.
+#[must_use]
 #[derive(Debug, Error)]
 pub enum ForgeError {
     /// Repository inspection failed.
@@ -346,6 +347,7 @@ fn append_independent_commands(
     )
 }
 
+#[must_use]
 fn push_argv(remote: &str, branch: &str) -> Vec<String> {
     vec![
         "git".to_owned(),
@@ -356,6 +358,7 @@ fn push_argv(remote: &str, branch: &str) -> Vec<String> {
     ]
 }
 
+#[must_use]
 fn review_command(
     provider: ForgeProvider,
     base: &str,
@@ -539,6 +542,7 @@ fn validate_branch(name: &str) -> Result<(), ForgeError> {
     Ok(())
 }
 
+#[must_use]
 fn split_message(message: &str) -> (&str, &str) {
     let message = message.trim_end_matches(['\r', '\n']);
     let Some((subject, body)) = message.split_once('\n') else {
@@ -550,6 +554,7 @@ fn split_message(message: &str) -> (&str, &str) {
     )
 }
 
+#[must_use]
 fn render_shell(argv: &[String], quoted: &[usize]) -> String {
     let mut shell = String::new();
     for (index, argument) in argv.iter().enumerate() {
@@ -565,6 +570,7 @@ fn render_shell(argv: &[String], quoted: &[usize]) -> String {
     shell
 }
 
+#[must_use]
 fn quote_posix(value: &str) -> String {
     let mut quoted = String::with_capacity(value.len().saturating_add(2));
     quoted.push('\'');

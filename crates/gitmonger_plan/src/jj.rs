@@ -8,8 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gitmonger_core::{Plan, Signer, Timestamps};
-use gitmonger_vcs::{Error as GitError, GitBackend};
+use gitmonger_core::{Plan, Signer, Timestamps, Unit};
+use gitmonger_vcs::{Error as GitError, GitBackend, Snapshot};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -300,10 +300,7 @@ fn validate_revision_inputs(plan: &Plan) -> Result<(), JjError> {
     Ok(())
 }
 
-fn prepare_plan(
-    repository: &Path,
-    plan: &Plan,
-) -> Result<(Plan, gitmonger_vcs::Snapshot), JjError> {
+fn prepare_plan(repository: &Path, plan: &Plan) -> Result<(Plan, Snapshot), JjError> {
     let backend = GitBackend::open(repository)?;
     let snapshot = backend.inspect(&plan.meta.target, &plan.meta.base)?;
     if snapshot.head.as_deref() != Some(snapshot.target.as_str()) {
@@ -350,7 +347,7 @@ fn prepare_plan(
 
 fn render_script(
     plan: &Plan,
-    snapshot: &gitmonger_vcs::Snapshot,
+    snapshot: &Snapshot,
     revision: &JjRevision,
     executable: &str,
 ) -> Result<String, JjError> {
@@ -556,7 +553,7 @@ fn append_split_command(
     script: &mut String,
     executable: &str,
     change_id: &str,
-    unit: &gitmonger_core::Unit,
+    unit: &Unit,
 ) -> Result<(), JjError> {
     append_piece(script, &posix_quote(executable)?)?;
     append_piece(script, " split --revision ")?;
@@ -629,7 +626,7 @@ fn append_describe_command(
     append_piece(script, "\n")
 }
 
-fn unit_message(unit: &gitmonger_core::Unit) -> Result<String, JjError> {
+fn unit_message(unit: &Unit) -> Result<String, JjError> {
     let Some(body) = unit.body.as_deref() else {
         let mut message = String::new();
         message

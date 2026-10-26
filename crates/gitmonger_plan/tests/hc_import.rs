@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::panic_in_result_fn)]
 
+use std::collections::BTreeSet;
 use std::error::Error;
-use std::fmt::Write as _;
 use std::io;
 
-use gitmonger_core::{ApplyOptions, apply, check_repository};
+use gitmonger_core::{ApplyOptions, Hunk, PlanFormat};
 use gitmonger_fixtures::GitRepository;
+use gitmonger_plan::HcPlan;
 use serde_json::{Value, json};
 
 const HC_LOG: &str = include_str!("fixtures/hc_v0_12_2/hc-log.json");
@@ -16,6 +17,8 @@ const HC_LOG_FILES_ONLY: &str = include_str!("fixtures/hc_v0_12_2/hc-log-files-o
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn repository() -> Result<GitRepository, Box<dyn Error>> {
+    use std::fmt::Write as _;
+
     let repository = GitRepository::new()?;
     let mut base_text = String::new();
     for line in 1..=25 {
@@ -82,7 +85,7 @@ fn import(
     repository: &GitRepository,
     rewrite: &Value,
     evidence: &str,
-) -> Result<gitmonger_plan::HcPlan, Box<dyn Error>> {
+) -> Result<HcPlan, Box<dyn Error>> {
     let rewrite = serde_json::to_string(rewrite)?;
     Ok(gitmonger_plan::import_hc(
         repository.path(),
@@ -91,7 +94,7 @@ fn import(
     )?)
 }
 
-fn rejected(result: Result<gitmonger_plan::HcPlan, Box<dyn Error>>) -> bool {
+fn rejected(result: Result<HcPlan, Box<dyn Error>>) -> bool {
     match result {
         Err(_) => true,
         Ok(imported) => !imported.report.ok(),
@@ -112,13 +115,13 @@ fn captured_hunks_map_to_local_addresses_and_replay_to_the_endpoint_tree() -> Te
     assert!(imported.report.ok(), "{:?}", imported.report.findings);
     let serialized = gitmonger_core::model::to_toml(&imported.plan)?;
     assert_eq!(
-        gitmonger_core::model::parse(&serialized, gitmonger_core::PlanFormat::Toml)?,
+        gitmonger_core::model::parse(&serialized, PlanFormat::Toml)?,
         imported.plan
     );
     assert_eq!(imported.plan.units.len(), 4);
     assert_eq!(
         imported.plan.units[0].hunks,
-        [gitmonger_core::Hunk {
+        [Hunk {
             path: "ordinary.txt".to_owned(),
             index: 1,
             fingerprint: "2e9cb9da".to_owned(),
@@ -127,7 +130,7 @@ fn captured_hunks_map_to_local_addresses_and_replay_to_the_endpoint_tree() -> Te
     );
     assert_eq!(
         imported.plan.units[1].hunks,
-        [gitmonger_core::Hunk {
+        [Hunk {
             path: "ordinary.txt".to_owned(),
             index: 2,
             fingerprint: "5b126cfd".to_owned(),
@@ -136,7 +139,7 @@ fn captured_hunks_map_to_local_addresses_and_replay_to_the_endpoint_tree() -> Te
     );
     assert_eq!(
         imported.plan.units[2].hunks,
-        [gitmonger_core::Hunk {
+        [Hunk {
             path: "line-endings.txt".to_owned(),
             index: 1,
             fingerprint: "804011e0".to_owned(),
@@ -145,7 +148,7 @@ fn captured_hunks_map_to_local_addresses_and_replay_to_the_endpoint_tree() -> Te
     );
     assert_eq!(imported.plan.units[3].paths, ["added.txt"]);
 
-    let checked = check_repository(repository.path(), &imported.plan)?;
+    let checked = gitmonger_core::check_repository(repository.path(), &imported.plan)?;
     assert!(checked.ok(), "{:?}", checked.findings);
     assert_eq!(repository.head_oid()?, before_head);
     assert_eq!(
@@ -160,7 +163,7 @@ fn captured_hunks_map_to_local_addresses_and_replay_to_the_endpoint_tree() -> Te
 
     let mut plan = imported.plan;
     plan.policy.sign = Some(false);
-    let replay = apply(
+    let replay = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -211,7 +214,7 @@ fn imported_messages_preserve_body_line_endings_and_parse_as_v1_toml() -> TestRe
 
         let serialized = gitmonger_core::model::to_toml(&imported.plan)?;
         assert_eq!(
-            gitmonger_core::model::parse(&serialized, gitmonger_core::PlanFormat::Toml)?,
+            gitmonger_core::model::parse(&serialized, PlanFormat::Toml)?,
             imported.plan
         );
     }
@@ -242,10 +245,10 @@ fn whole_path_assignments_accept_omitted_empty_and_null_hunk_lists() -> TestResu
         .paths
         .iter()
         .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
+        .collect::<BTreeSet<_>>();
     assert_eq!(
         assigned,
-        std::collections::BTreeSet::from(["added.txt", "line-endings.txt", "ordinary.txt"])
+        BTreeSet::from(["added.txt", "line-endings.txt", "ordinary.txt"])
     );
     assert_eq!(imported.plan.units[0].hunks, []);
     Ok(())

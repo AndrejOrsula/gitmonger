@@ -6,13 +6,14 @@
 //! content: every path and hunk in the returned plan comes from the endpoint
 //! snapshot or catalogue.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Display;
+use std::hash::DefaultHasher;
 use std::path::Path;
 
 use gitmonger_core::hunks::Catalog;
 use gitmonger_core::order::{Analysis, OrderError, PathDependency};
-use gitmonger_core::{CheckReport, Finding, Hunk, MessageStyle, Plan, Unit, check_with_catalog};
+use gitmonger_core::{CheckReport, Finding, Hunk, MessageStyle, Plan, Severity, Snapshot, Unit};
 
 use crate::limits::MAX_DEP_ATOMS;
 use crate::{BUILT_IN_COUPLES, DraftPlan, PlanContext, PlannerBackend};
@@ -72,7 +73,8 @@ fn dependency_from_analysis(analysis: &Analysis) -> Result<DependencyPlan, Order
     let plan = ordered_plan(analysis)?;
     let final_order = analysis.report(&plan)?;
 
-    let mut report = check_with_catalog(&plan, &analysis.snapshot, &analysis.catalog);
+    let mut report =
+        gitmonger_core::check::check_with_catalog(&plan, &analysis.snapshot, &analysis.catalog);
     append_unique(&mut report.findings, &final_order.findings)?;
     Ok(DependencyPlan { plan, report })
 }
@@ -80,14 +82,26 @@ fn dependency_from_analysis(analysis: &Analysis) -> Result<DependencyPlan, Order
 fn ordered_plan(analysis: &Analysis) -> Result<Plan, OrderError> {
     let seed = crate::directory(&analysis.snapshot);
     let inventory = atomize(analysis, &seed)?;
-    let mut dsu = DisjointSets::new(inventory.atoms.len())?;
+    let mut disjoint_sets = DisjointSets::new(inventory.atoms.len())?;
 
-    join_renames(&mut dsu, &inventory.path_atoms, &analysis.snapshot.renames)?;
-    join_structural_replacements(&mut dsu, &inventory.path_atoms, &analysis.snapshot)?;
-    join_builtin_couples(&mut dsu, &inventory.path_atoms)?;
-    join_explicit_couples(&mut dsu, &inventory.path_atoms, &seed.policy.couples)?;
+    join_renames(
+        &mut disjoint_sets,
+        &inventory.path_atoms,
+        &analysis.snapshot.renames,
+    )?;
+    join_structural_replacements(
+        &mut disjoint_sets,
+        &inventory.path_atoms,
+        &analysis.snapshot,
+    )?;
+    join_builtin_couples(&mut disjoint_sets, &inventory.path_atoms)?;
+    join_explicit_couples(
+        &mut disjoint_sets,
+        &inventory.path_atoms,
+        &seed.policy.couples,
+    )?;
     join_module_declarations(
-        &mut dsu,
+        &mut disjoint_sets,
         &inventory.path_atoms,
         &inventory.atom_indices,
         &analysis.catalog,
@@ -96,7 +110,7 @@ fn ordered_plan(analysis: &Analysis) -> Result<Plan, OrderError> {
     )?;
 
     let mut plan = seed;
-    plan.units = grouped_units(&mut dsu, &inventory.atoms)?;
+    plan.units = grouped_units(&mut disjoint_sets, &inventory.atoms)?;
 
     let proposed = analysis.report(&plan)?;
     plan.units = reorder_units(&plan.units, &proposed.suggested_order)?;
@@ -104,12 +118,12 @@ fn ordered_plan(analysis: &Analysis) -> Result<Plan, OrderError> {
 }
 
 fn join_structural_replacements(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
-    snapshot: &gitmonger_core::Snapshot,
+    snapshot: &Snapshot,
 ) -> Result<(), OrderError> {
     for paths in crate::structural::replacement_groups(snapshot) {
-        union_paths(dsu, path_atoms, paths)?;
+        union_paths(disjoint_sets, path_atoms, paths)?;
     }
     Ok(())
 }
@@ -240,18 +254,18 @@ fn message_for_path(seed: &Plan, messages: &BTreeMap<String, String>, path: &str
 }
 
 fn join_renames(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
     renames: &[(String, String)],
 ) -> Result<(), OrderError> {
     for (old, new) in renames {
-        union_paths(dsu, path_atoms, [old.as_str(), new.as_str()])?;
+        union_paths(disjoint_sets, path_atoms, [old.as_str(), new.as_str()])?;
     }
     Ok(())
 }
 
 fn join_builtin_couples(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
 ) -> Result<(), OrderError> {
     for group in BUILT_IN_COUPLES {
@@ -265,32 +279,32 @@ fn join_builtin_couples(
             }
         }
         for paths in by_directory.values() {
-            union_paths(dsu, path_atoms, paths.iter().map(String::as_str))?;
+            union_paths(disjoint_sets, path_atoms, paths.iter().map(String::as_str))?;
         }
     }
     Ok(())
 }
 
 fn join_explicit_couples(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
     couples: &[Vec<String>],
 ) -> Result<(), OrderError> {
     for couple in couples {
-        union_paths(dsu, path_atoms, couple.iter().map(String::as_str))?;
+        union_paths(disjoint_sets, path_atoms, couple.iter().map(String::as_str))?;
     }
     Ok(())
 }
 
 fn join_module_declarations(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
     atom_indices: &BTreeMap<AtomKey, usize>,
     catalog: &Catalog,
-    snapshot: &gitmonger_core::Snapshot,
+    snapshot: &Snapshot,
     dependencies: &[PathDependency],
 ) -> Result<(), OrderError> {
-    let mut changed_paths = std::collections::HashSet::new();
+    let mut changed_paths = HashSet::new();
     changed_paths
         .try_reserve(snapshot.changes.len())
         .map_err(resource_display)?;
@@ -312,7 +326,7 @@ fn join_module_declarations(
             continue;
         };
         join_declaration_span(
-            dsu,
+            disjoint_sets,
             path_atoms,
             atom_indices,
             catalog,
@@ -324,7 +338,7 @@ fn join_module_declarations(
 }
 
 fn join_declaration_span(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
     atom_indices: &BTreeMap<AtomKey, usize>,
     catalog: &Catalog,
@@ -338,7 +352,7 @@ fn join_declaration_span(
         consumer_file.info.unavailable.is_none() && !consumer_file.info.hunks.is_empty();
     if !canonical {
         if let Some(consumer_atoms) = path_atoms.get(&dependency.consumer) {
-            union_index_groups(dsu, consumer_atoms, module_atoms)?;
+            union_index_groups(disjoint_sets, consumer_atoms, module_atoms)?;
         }
         return Ok(());
     }
@@ -360,7 +374,7 @@ fn join_declaration_span(
             };
             if let Some(consumer_atom) = atom_indices.get(&key) {
                 matched = true;
-                union_index_with_group(dsu, *consumer_atom, module_atoms)?;
+                union_index_with_group(disjoint_sets, *consumer_atom, module_atoms)?;
             }
         }
     }
@@ -374,10 +388,13 @@ fn join_declaration_span(
     Ok(())
 }
 
-fn grouped_units(dsu: &mut DisjointSets, atoms: &[Atom]) -> Result<Vec<Unit>, OrderError> {
+fn grouped_units(
+    disjoint_sets: &mut DisjointSets,
+    atoms: &[Atom],
+) -> Result<Vec<Unit>, OrderError> {
     let mut groups = BTreeMap::<usize, Vec<usize>>::new();
     for index in 0..atoms.len() {
-        let root = dsu.find(index)?;
+        let root = disjoint_sets.find(index)?;
         let members = groups.entry(root).or_default();
         members.try_reserve(1).map_err(resource_display)?;
         members.push(index);
@@ -485,11 +502,13 @@ fn append_unique(target: &mut Vec<Finding>, additions: &[Finding]) -> Result<(),
 }
 
 fn finding_hash(finding: &Finding) -> u64 {
+    use std::hash::{Hash, Hasher};
+
     let mut hasher = DefaultHasher::new();
     finding.code.hash(&mut hasher);
     match &finding.severity {
-        gitmonger_core::Severity::Error => 0_u8,
-        gitmonger_core::Severity::Warn => 1_u8,
+        Severity::Error => 0_u8,
+        Severity::Warn => 1_u8,
     }
     .hash(&mut hasher);
     finding.path.hash(&mut hasher);
@@ -499,7 +518,7 @@ fn finding_hash(finding: &Finding) -> u64 {
 }
 
 fn union_paths<'a, I>(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     path_atoms: &BTreeMap<String, Vec<usize>>,
     paths: I,
 ) -> Result<(), OrderError>
@@ -511,7 +530,7 @@ where
         if let Some(indices) = path_atoms.get(path) {
             for index in indices {
                 if let Some(first_index) = first {
-                    dsu.union(first_index, *index)?;
+                    disjoint_sets.union(first_index, *index)?;
                 } else {
                     first = Some(*index);
                 }
@@ -522,7 +541,7 @@ where
 }
 
 fn union_index_groups(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     first_group: &[usize],
     second_group: &[usize],
 ) -> Result<(), OrderError> {
@@ -530,18 +549,18 @@ fn union_index_groups(
         return Ok(());
     };
     for index in first_group.iter().chain(second_group) {
-        dsu.union(*first, *index)?;
+        disjoint_sets.union(*first, *index)?;
     }
     Ok(())
 }
 
 fn union_index_with_group(
-    dsu: &mut DisjointSets,
+    disjoint_sets: &mut DisjointSets,
     first: usize,
     group: &[usize],
 ) -> Result<(), OrderError> {
     for index in group {
-        dsu.union(first, *index)?;
+        disjoint_sets.union(first, *index)?;
     }
     Ok(())
 }
@@ -562,7 +581,7 @@ fn resource(message: impl Into<String>) -> OrderError {
     OrderError::new("plan.resources", message)
 }
 
-fn resource_display(error: impl std::fmt::Display) -> OrderError {
+fn resource_display(error: impl Display) -> OrderError {
     resource(error.to_string())
 }
 
@@ -651,7 +670,7 @@ mod tests {
         let additions = (0..MAX_DEP_ATOMS)
             .map(|index| Finding {
                 code: format!("finding.{index}"),
-                severity: gitmonger_core::Severity::Warn,
+                severity: Severity::Warn,
                 path: Some(format!("path-{index}")),
                 unit: None,
                 message: String::from("diagnostic"),
@@ -674,13 +693,13 @@ mod tests {
 
     #[test]
     fn dsu_is_bounded_and_deterministic() {
-        let mut dsu = DisjointSets::new(4).expect("DSU");
-        dsu.union(3, 1).expect("union");
-        dsu.union(2, 0).expect("union");
-        dsu.union(1, 0).expect("union");
-        assert_eq!(dsu.find(3).expect("find"), 0);
-        assert_eq!(dsu.find(2).expect("find"), 0);
-        assert!(dsu.union(4, 0).is_err());
+        let mut disjoint_sets = DisjointSets::new(4).expect("DSU");
+        disjoint_sets.union(3, 1).expect("union");
+        disjoint_sets.union(2, 0).expect("union");
+        disjoint_sets.union(1, 0).expect("union");
+        assert_eq!(disjoint_sets.find(3).expect("find"), 0);
+        assert_eq!(disjoint_sets.find(2).expect("find"), 0);
+        assert!(disjoint_sets.union(4, 0).is_err());
     }
 
     #[test]

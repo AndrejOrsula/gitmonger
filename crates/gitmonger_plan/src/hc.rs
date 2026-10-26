@@ -7,16 +7,28 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use gitmonger_core::hunks::Catalog;
 use gitmonger_core::limits::{MAX_PLAN_ASSIGNMENTS, MAX_PLAN_PATH_BYTES, MAX_SPLIT_COMMITS};
 use gitmonger_core::{CheckReport, Hunk, Plan, Unit};
-use gitmonger_vcs::{BackendError, Storage, VcsBackend, Writer};
+use gitmonger_vcs::hunks::HunkRecord;
+use gitmonger_vcs::{BackendError, Snapshot, Storage, Writer};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::limits::MAX_HC_INPUT_BYTES;
 
-type HunkAssignments = BTreeMap<String, Vec<(usize, Vec<usize>)>>;
+type HunkAssignments = BTreeMap<String, Vec<UnitHunks>>;
 type UnitAssignments = BTreeMap<String, BTreeMap<usize, Option<Vec<usize>>>>;
+
+struct UnitHunks {
+    unit_index: usize,
+    indices: Vec<usize>,
+}
+
+struct HunkAddress {
+    local_index: usize,
+    fingerprint: String,
+}
 
 /// A checked plan and the authoritative report produced for it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -182,6 +194,8 @@ pub fn import_hc(
     rewrite_json: &str,
     evidence_json: &str,
 ) -> Result<HcPlan, HcError> {
+    use gitmonger_vcs::VcsBackend;
+
     check_input_bound(rewrite_json, "rewrite")?;
     check_input_bound(evidence_json, "evidence")?;
     let rewrite: RewriteDocument = parse_json(rewrite_json, "rewrite", "hc.rewrite_schema")?;
@@ -234,10 +248,12 @@ pub fn import_hc(
     let base = rewrite_source
         .parents
         .first()
-        .ok_or_else(|| unsupported("source commit has no parent"))?
-        .clone();
-    let snapshot = backend.inspect(&target, &base)?;
-    if snapshot.target != target || snapshot.base != base || snapshot.parent_count != 1 {
+        .ok_or_else(|| unsupported("source commit has no parent"))?;
+    let snapshot = backend.inspect(&target, base)?;
+    if snapshot.target != target
+        || snapshot.base.as_str() != base.as_str()
+        || snapshot.parent_count != 1
+    {
         return Err(unsupported(
             "source endpoint did not resolve to the derived single-parent snapshot",
         ));
@@ -250,7 +266,7 @@ pub fn import_hc(
     let mut plan = crate::directory(&snapshot);
     plan.units = units;
     let provisional = provisional_hunk_plan(&plan, &hunk_paths)?;
-    let catalog = gitmonger_core::hunks::Catalog::read_for_plan(&backend, &snapshot, &provisional)?;
+    let catalog = Catalog::read_for_plan(&backend, &snapshot, &provisional)?;
     apply_hunk_addresses(&mut plan, &hunk_paths, &evidence_files, &catalog)?;
 
     // The snapshot and catalogue were produced by core from local endpoints;
@@ -312,7 +328,8 @@ fn validate_hex_id(value: &str, label: &str) -> Result<(), HcError> {
 
 fn validate_evidence_summary(evidence: &EvidenceDocument) -> Result<(), HcError> {
     let mut total = 0usize;
-    for file in evidence.commits.iter().flat_map(|commit| &commit.files) {
+    let files = evidence.commits.iter().flat_map(|commit| &commit.files);
+    for file in files {
         let count = file.hunk_count.unwrap_or(file.hunks.len());
         if !file.hunks.is_empty() && count != file.hunks.len() {
             return Err(unsupported(format!(
@@ -334,7 +351,7 @@ fn validate_evidence_summary(evidence: &EvidenceDocument) -> Result<(), HcError>
 
 fn validate_evidence_paths<'a>(
     files: &'a [EvidenceFile],
-    snapshot: &gitmonger_vcs::Snapshot,
+    snapshot: &Snapshot,
 ) -> Result<BTreeMap<&'a str, &'a EvidenceFile>, HcError> {
     if files.len() != snapshot.changes.len() {
         return Err(unsupported(
@@ -380,7 +397,7 @@ fn validate_evidence_paths<'a>(
 
 fn build_units(
     commits: &[RewriteCommit],
-    snapshot: &gitmonger_vcs::Snapshot,
+    snapshot: &Snapshot,
 ) -> Result<(Vec<Unit>, HunkAssignments), HcError> {
     if commits.len() > MAX_SPLIT_COMMITS {
         return Err(HcError::new(
@@ -393,7 +410,7 @@ fn build_units(
     units
         .try_reserve(commits.len())
         .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
-    let mut budgets = (0usize, 0usize);
+    let mut budgets = AssignmentBudget::default();
     let mut paths_by_unit = UnitAssignments::new();
     for commit in commits {
         let unit_index = units.len();
@@ -411,7 +428,7 @@ fn build_units(
 fn build_unit(
     commit: &RewriteCommit,
     unit_index: usize,
-    budgets: &mut (usize, usize),
+    budgets: &mut AssignmentBudget,
     paths_by_unit: &mut UnitAssignments,
 ) -> Result<Unit, HcError> {
     let mut paths = Vec::new();
@@ -448,12 +465,8 @@ fn build_unit(
                     )));
                 }
                 source_indices.push(index);
-                let mut path = String::new();
-                path.try_reserve_exact(file.path.len())
-                    .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
-                path.push_str(&file.path);
                 hunks.push(Hunk {
-                    path,
+                    path: try_clone_string(&file.path)?,
                     index: 0,
                     fingerprint: String::new(),
                     lines: Some(index.to_string()),
@@ -461,11 +474,7 @@ fn build_unit(
             }
             by_unit.insert(unit_index, Some(source_indices));
         } else {
-            let mut path = String::new();
-            path.try_reserve_exact(file.path.len())
-                .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
-            path.push_str(&file.path);
-            paths.push(path);
+            paths.push(try_clone_string(&file.path)?);
             by_unit.insert(unit_index, None);
         }
     }
@@ -484,7 +493,7 @@ fn build_unit(
 }
 
 fn account_assignment_budget(
-    budgets: &mut (usize, usize),
+    budgets: &mut AssignmentBudget,
     path_len: usize,
     count: usize,
 ) -> Result<(), HcError> {
@@ -495,15 +504,15 @@ fn account_assignment_budget(
             "hc assignment path bytes overflowed usize",
         )
     })?;
-    budgets.0 = budgets
-        .0
+    budgets.assignment_count = budgets
+        .assignment_count
         .checked_add(count)
         .ok_or_else(|| HcError::new("hc.resources", 2, "hc assignment count overflowed usize"))?;
-    budgets.1 = budgets
-        .1
+    budgets.path_bytes = budgets
+        .path_bytes
         .checked_add(path_bytes)
         .ok_or_else(|| HcError::new("hc.resources", 2, "hc path byte count overflowed usize"))?;
-    if budgets.0 > MAX_PLAN_ASSIGNMENTS || budgets.1 > MAX_PLAN_PATH_BYTES {
+    if budgets.assignment_count > MAX_PLAN_ASSIGNMENTS || budgets.path_bytes > MAX_PLAN_PATH_BYTES {
         return Err(HcError::new(
             "hc.resources",
             2,
@@ -513,9 +522,15 @@ fn account_assignment_budget(
     Ok(())
 }
 
+#[derive(Default)]
+struct AssignmentBudget {
+    assignment_count: usize,
+    path_bytes: usize,
+}
+
 fn checked_hunk_paths(
     paths_by_unit: UnitAssignments,
-    snapshot: &gitmonger_vcs::Snapshot,
+    snapshot: &Snapshot,
 ) -> Result<HunkAssignments, HcError> {
     let mut hunk_paths = HunkAssignments::new();
     let changed: BTreeSet<&str> = snapshot
@@ -552,7 +567,10 @@ fn checked_hunk_paths(
                 hunks
                     .try_reserve(1)
                     .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
-                hunks.push((unit, indices));
+                hunks.push(UnitHunks {
+                    unit_index: unit,
+                    indices,
+                });
             }
         }
         if !hunks.is_empty() {
@@ -588,8 +606,8 @@ fn validate_hunk_evidence(
             )));
         }
         let mut assigned = BTreeSet::new();
-        for (_, indices) in assignments {
-            for &index in indices {
+        for assignment in assignments {
+            for &index in &assignment.indices {
                 if !assigned.insert(index) {
                     return Err(unsupported(format!(
                         "hc hunk {index} for `{path}` is assigned more than once"
@@ -663,7 +681,7 @@ fn apply_hunk_addresses(
     plan: &mut Plan,
     hunk_paths: &HunkAssignments,
     evidence: &BTreeMap<&str, &EvidenceFile>,
-    catalog: &gitmonger_core::hunks::Catalog,
+    catalog: &Catalog,
 ) -> Result<(), HcError> {
     for unit in &mut plan.units {
         unit.hunks.clear();
@@ -691,7 +709,8 @@ fn apply_hunk_addresses(
         mapped
             .try_reserve(file.hunks.len())
             .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
-        for (position, (record, hc)) in text.records.iter().zip(&file.hunks).enumerate() {
+        let records = text.records.iter().zip(&file.hunks).enumerate();
+        for (position, (record, hc)) in records {
             let expected_index = position;
             if hc.index != expected_index {
                 return Err(unsupported(format!(
@@ -699,25 +718,24 @@ fn apply_hunk_addresses(
                 )));
             }
             validate_hunk_match(path, record, hc)?;
-            mapped.push((
-                expected_index,
-                record.index,
-                try_clone_string(&record.fingerprint)?,
-            ));
+            mapped.push(HunkAddress {
+                local_index: record.index,
+                fingerprint: try_clone_string(&record.fingerprint)?,
+            });
         }
-        for (unit_index, indices) in assignments {
+        for assignment in assignments {
             let unit = plan
                 .units
-                .get_mut(*unit_index)
+                .get_mut(assignment.unit_index)
                 .ok_or_else(|| unsupported("hc unit mapping is outside the projected plan"))?;
-            for &hc_index in indices {
-                let (_, local_index, fingerprint) = mapped.get(hc_index).ok_or_else(|| {
+            for &hc_index in &assignment.indices {
+                let address = mapped.get(hc_index).ok_or_else(|| {
                     unsupported(format!("hc hunk index {hc_index} for `{path}` is missing"))
                 })?;
                 unit.hunks.push(Hunk {
                     path: try_clone_string(path)?,
-                    index: *local_index,
-                    fingerprint: try_clone_string(fingerprint)?,
+                    index: address.local_index,
+                    fingerprint: try_clone_string(&address.fingerprint)?,
                     lines: None,
                 });
             }
@@ -726,11 +744,7 @@ fn apply_hunk_addresses(
     Ok(())
 }
 
-fn validate_hunk_match(
-    path: &str,
-    record: &gitmonger_vcs::hunks::HunkRecord,
-    hc: &EvidenceHunk,
-) -> Result<(), HcError> {
+fn validate_hunk_match(path: &str, record: &HunkRecord, hc: &EvidenceHunk) -> Result<(), HcError> {
     let (before_start, before_count, after_start, after_count) = parse_hunk_header(&hc.header)?;
     let old_count = record
         .before_end
@@ -949,7 +963,7 @@ mod tests {
             message: "update".to_owned(),
             files: vec![file],
         };
-        let mut budgets = (0, 0);
+        let mut budgets = AssignmentBudget::default();
         let mut by_unit = UnitAssignments::new();
 
         let error = build_unit(&commit, 0, &mut budgets, &mut by_unit)
@@ -960,6 +974,21 @@ mod tests {
             by_unit.is_empty(),
             "reject before cloning the path into the map"
         );
+    }
+
+    #[test]
+    fn assignment_count_stops_at_the_existing_assignment_limit() {
+        let mut budgets = AssignmentBudget {
+            assignment_count: MAX_PLAN_ASSIGNMENTS,
+            path_bytes: 0,
+        };
+
+        let error = account_assignment_budget(&mut budgets, 0, 1)
+            .expect_err("assignment count exceeds existing plan limit");
+
+        assert_eq!(error.code(), "hc.resources");
+        assert_eq!(budgets.assignment_count, MAX_PLAN_ASSIGNMENTS + 1);
+        assert_eq!(budgets.path_bytes, 0);
     }
 
     #[test]

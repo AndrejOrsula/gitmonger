@@ -225,27 +225,31 @@ fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, Chu
         groups.entry(root).or_default().push(path);
     }
 
-    let messages = seed_messages(&seed);
-    let mut units = Vec::new();
-    units
-        .try_reserve(groups.len())
-        .map_err(|_| resource("churn.resources", "cannot reserve churn units"))?;
-    for paths in groups.values_mut() {
-        paths.sort_unstable();
-        let message = paths
-            .first()
-            .and_then(|path| messages.get(path))
-            .cloned()
-            .unwrap_or_else(|| {
-                default_message(seed.policy.style, paths.first().map_or("", String::as_str))
+    let units = {
+        let messages = seed_messages(&seed);
+        let mut units = Vec::new();
+        units
+            .try_reserve(groups.len())
+            .map_err(|_| resource("churn.resources", "cannot reserve churn units"))?;
+        for paths in groups.values_mut() {
+            paths.sort_unstable();
+            let message = paths
+                .first()
+                .and_then(|path| messages.get(path.as_str()))
+                .map_or_else(
+                    || default_message(seed.policy.style, paths.first().map_or("", String::as_str)),
+                    |message| (*message).to_owned(),
+                );
+            units.push(Unit {
+                message,
+                body: None,
+                paths: std::mem::take(paths),
+                hunks: Vec::new(),
             });
-        units.push(Unit {
-            message,
-            body: None,
-            paths: std::mem::take(paths),
-            hunks: Vec::new(),
-        });
-    }
+        }
+        units.sort_by(|left, right| left.paths.first().cmp(&right.paths.first()));
+        units
+    };
     let mut plan = seed;
     plan.units = units;
     Ok(plan)
@@ -323,7 +327,7 @@ fn validate_history_evidence<'a>(
     evidence: &'a ChangedPaths,
     known_paths: &BTreeSet<&str>,
     path_text_bytes: &mut usize,
-) -> Result<BTreeMap<&'a str, usize>, ChurnError> {
+) -> Result<BTreeMap<OidText<'a>, usize>, ChurnError> {
     let mut history_positions = BTreeMap::new();
     for (position, commit) in evidence.history.iter().enumerate() {
         if !valid_oid_text(&commit.oid, evidence.base.len()) {
@@ -339,7 +343,7 @@ fn validate_history_evidence<'a>(
             ));
         }
         if history_positions
-            .insert(commit.oid.as_str(), position)
+            .insert(OidText(&commit.oid), position)
             .is_some()
         {
             return Err(resource(
@@ -368,7 +372,7 @@ fn validate_history_evidence<'a>(
 
 fn validate_cochange_evidence(
     evidence: &ChangedPaths,
-    history_positions: &BTreeMap<&str, usize>,
+    history_positions: &BTreeMap<OidText<'_>, usize>,
     path_text_bytes: &mut usize,
 ) -> Result<(), ChurnError> {
     let mut observations = 0_usize;
@@ -407,8 +411,21 @@ fn validate_cochange_evidence(
                 "co-change commits do not match repeated historical evidence",
             ));
         }
+        let mut observed_commits = BTreeSet::new();
         for oid in &pair.commits {
-            let Some(&position) = history_positions.get(oid.as_str()) else {
+            if !valid_oid_text(oid, evidence.base.len()) {
+                return Err(resource(
+                    "churn.coverage",
+                    "co-change commits do not match repeated historical evidence",
+                ));
+            }
+            if !observed_commits.insert(OidText(oid)) {
+                return Err(resource(
+                    "churn.coverage",
+                    "co-change commits contain duplicate historical observations",
+                ));
+            }
+            let Some(&position) = history_positions.get(&OidText(oid)) else {
                 return Err(resource(
                     "churn.coverage",
                     "co-change commits do not match repeated historical evidence",
@@ -460,13 +477,13 @@ fn add_path_text(path_text_bytes: &mut usize, text: &str) -> Result<(), ChurnErr
     Ok(())
 }
 
-fn seed_messages(seed: &Plan) -> BTreeMap<String, String> {
+fn seed_messages(seed: &Plan) -> BTreeMap<&str, &str> {
     let mut messages = BTreeMap::new();
     for unit in &seed.units {
         for path in &unit.paths {
             messages
-                .entry(path.clone())
-                .or_insert_with(|| unit.message.clone());
+                .entry(path.as_str())
+                .or_insert(unit.message.as_str());
         }
     }
     messages
@@ -476,6 +493,32 @@ fn valid_oid_text(oid: &str, expected_len: usize) -> bool {
     matches!(expected_len, 40 | 64)
         && oid.len() == expected_len
         && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OidText<'a>(&'a str);
+
+impl PartialEq for OidText<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for OidText<'_> {}
+
+impl PartialOrd for OidText<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OidText<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(other.0.bytes().map(|byte| byte.to_ascii_lowercase()))
+    }
 }
 
 fn default_message(style: MessageStyle, path: &str) -> String {
@@ -490,13 +533,13 @@ fn join_shared_origins(
     index: &BTreeMap<String, usize>,
     evidence: &[gitmonger_vcs::churn::PathEvidence],
 ) -> Result<(), ChurnError> {
-    let mut origins = BTreeMap::<String, usize>::new();
+    let mut origins = BTreeMap::<OidText<'_>, usize>::new();
     for path in evidence {
         let Some(&path_index) = index.get(&path.path) else {
             continue;
         };
         for origin in &path.base_origins {
-            if let Some(previous) = origins.insert(origin.clone(), path_index) {
+            if let Some(previous) = origins.insert(OidText(origin), path_index) {
                 unions.union(previous, path_index)?;
             }
         }
@@ -509,17 +552,14 @@ fn join_builtin_couples(
     index: &BTreeMap<String, usize>,
     paths: &[String],
 ) -> Result<(), ChurnError> {
-    let mut by_directory = BTreeMap::<String, Vec<&str>>::new();
+    let mut by_directory = BTreeMap::<&str, Vec<&str>>::new();
     for path in paths {
         let directory = directory_of(path);
         if BUILT_IN_COUPLES
             .iter()
             .any(|group| group.iter().any(|member| path_is_member(path, member)))
         {
-            by_directory
-                .entry(directory.to_owned())
-                .or_default()
-                .push(path);
+            by_directory.entry(directory).or_default().push(path);
         }
     }
     for candidates in by_directory.values() {
@@ -689,9 +729,10 @@ fn resource(code: &'static str, message: impl Into<String>) -> ChurnError {
 mod tests {
     use std::error::Error as StdError;
 
+    use gitmonger_core::{Meta, Plan, Policy, Timestamps, Unit};
     use gitmonger_fixtures::GitRepository;
 
-    use super::churn;
+    use super::{churn, seed_messages};
 
     fn ensure(condition: bool, message: &str) -> Result<(), Box<dyn StdError>> {
         if condition {
@@ -721,6 +762,39 @@ mod tests {
         repository.add_all()?;
         let target = repository.commit_at("target", 1_700_000_003)?;
         Ok((repository, target))
+    }
+
+    #[test]
+    fn seed_messages_preserve_the_first_message_for_a_path() -> Result<(), Box<dyn StdError>> {
+        let seed = Plan {
+            meta: Meta {
+                target: "target".to_owned(),
+                base: "base".to_owned(),
+                timestamps: Timestamps::default(),
+                schedule: None,
+            },
+            policy: Policy::default(),
+            units: vec![
+                Unit {
+                    message: "first message".to_owned(),
+                    body: None,
+                    paths: vec!["shared.txt".to_owned()],
+                    hunks: Vec::new(),
+                },
+                Unit {
+                    message: "later message".to_owned(),
+                    body: None,
+                    paths: vec!["shared.txt".to_owned()],
+                    hunks: Vec::new(),
+                },
+            ],
+        };
+
+        ensure(
+            seed_messages(&seed).get("shared.txt").copied() == Some("first message"),
+            "later seed message replaced the first message for a path",
+        )?;
+        Ok(())
     }
 
     #[test]

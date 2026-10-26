@@ -2,8 +2,8 @@
 
 use gitmonger_core::order::Analysis;
 use gitmonger_fixtures::GitRepository;
-use gitmonger_plan::{Churn, PlanContext, PlannerBackend, dependency, directory};
-use gitmonger_vcs::churn::changed_paths;
+use gitmonger_plan::{Churn, PlanContext};
+use gitmonger_vcs::churn;
 
 fn unit_index(units: &[gitmonger_core::Unit], path: &str) -> Option<usize> {
     units.iter().position(|unit| {
@@ -38,14 +38,16 @@ fn assert_replacement_grouping(
     member: &str,
     lookalike: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use gitmonger_plan::PlannerBackend;
+
     let analysis = Analysis::read(repository.path(), target, "auto")?;
-    let dependency = dependency(repository.path(), target)?;
+    let dependency = gitmonger_plan::dependency(repository.path(), target)?;
     ensure(
         dependency.report.ok(),
         format!("dependency findings: {:?}", dependency.report.findings),
     )?;
-    let directory = directory(&analysis.snapshot);
-    let evidence = changed_paths(repository.path(), target, "auto")?;
+    let directory = gitmonger_plan::directory(&analysis.snapshot);
+    let evidence = churn::changed_paths(repository.path(), target, "auto")?;
     let churn = Churn::new(&analysis, &evidence).propose(&PlanContext {
         snapshot: &analysis.snapshot,
     })?;
@@ -119,16 +121,20 @@ fn leaf_to_directory_replacement_keeps_all_target_leaves_and_rename_together() {
     )
     .expect("planner structural grouping");
     let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
-    let dependency = dependency(repository.path(), &target).expect("dependency plan");
+    let dependency =
+        gitmonger_plan::dependency(repository.path(), &target).expect("dependency plan");
     assert_eq!(
         unit_index(&dependency.plan.units, "assets/gui/icon.png").expect("renamed target unit"),
         unit_index(&dependency.plan.units, "old/gui/icon.png").expect("rename source unit"),
         "the structural group must retain the full rename pair"
     );
-    assert!(analysis.snapshot.renames.contains(&(
-        "old/gui/icon.png".to_owned(),
-        "assets/gui/icon.png".to_owned()
-    )));
+    assert!(
+        analysis.snapshot.renames.contains(&(
+            "old/gui/icon.png".to_owned(),
+            "assets/gui/icon.png".to_owned()
+        )),
+        "analysis must preserve the detected rename pair"
+    );
 }
 
 #[test]
@@ -175,10 +181,16 @@ fn directory_to_leaf_replacement_keeps_all_removed_leaves_together() {
     )
     .expect("planner structural grouping");
     let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
-    let dependency = dependency(repository.path(), &target).expect("dependency plan");
+    let dependency =
+        gitmonger_plan::dependency(repository.path(), &target).expect("dependency plan");
     assert_eq!(
         unit_index(&dependency.plan.units, "assets/gui/icon.png").expect("first removed unit"),
-        unit_index(&dependency.plan.units, "assets/sub/other.png").expect("second removed unit")
+        unit_index(&dependency.plan.units, "assets/sub/other.png").expect("second removed unit"),
+        "all removed leaves must share one structural unit"
     );
-    assert_eq!(analysis.snapshot.renames, Vec::<(String, String)>::new());
+    assert_eq!(
+        analysis.snapshot.renames,
+        Vec::<(String, String)>::new(),
+        "directory-to-leaf replacement must not be classified as a rename"
+    );
 }

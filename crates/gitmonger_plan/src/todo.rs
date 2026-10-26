@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use gitmonger_core::{CheckReport, Plan, Unit};
-use gitmonger_vcs::{RangeInput, Snapshot, Storage, VcsBackend, Writer};
+use gitmonger_vcs::{BackendError, RangeInput, RangeSource, Snapshot, Storage, Writer};
 use thiserror::Error;
 
 use crate::limits::{
@@ -25,6 +25,7 @@ pub struct TodoPlan {
 }
 
 /// A malformed todo list or repository read failure.
+#[must_use]
 #[derive(Debug, Error)]
 #[error("{message}")]
 pub struct TodoError {
@@ -55,8 +56,8 @@ impl TodoError {
     }
 }
 
-impl From<gitmonger_vcs::BackendError> for TodoError {
-    fn from(error: gitmonger_vcs::BackendError) -> Self {
+impl From<BackendError> for TodoError {
+    fn from(error: BackendError) -> Self {
         Self::new(error.code(), 5, error.to_string())
     }
 }
@@ -94,6 +95,8 @@ struct TodoEntry {
 /// returns a [`TodoPlan`] even when its final [`CheckReport`] contains plan
 /// errors such as missing coverage.
 pub fn import_todo(repository: &Path, target: &str, todo: &str) -> Result<TodoPlan, TodoError> {
+    use gitmonger_vcs::VcsBackend;
+
     validate_todo_bounds(todo)?;
     require_explicit_range(target)?;
 
@@ -267,7 +270,11 @@ fn parse_todo_line(
             "todo source entry is outside the selected range",
         )
     })?;
-    if command != TodoCommand::Drop && split_source_message(&source_record.message).0.is_empty() {
+    if command != TodoCommand::Drop
+        && split_source_message(&source_record.message)
+            .subject
+            .is_empty()
+    {
         return Err(todo_line_error(
             "todo.message",
             line_number,
@@ -394,6 +401,8 @@ fn source_change_paths(
     snapshot: &Snapshot,
     range: &RangeInput,
 ) -> Result<Vec<BTreeSet<String>>, TodoError> {
+    use gitmonger_vcs::VcsBackend;
+
     let mut changes = Vec::new();
     changes
         .try_reserve(range.commits.len())
@@ -536,16 +545,17 @@ fn project_new_unit(
             entry.source + 1
         ))
     })?;
-    let (message, body) = split_source_message(&source.message);
+    let message = split_source_message(&source.message);
     let unit_message_bytes = message
+        .subject
         .len()
-        .checked_add(body.as_ref().map_or(0, String::len))
+        .checked_add(message.body.as_ref().map_or(0, String::len))
         .ok_or_else(|| TodoError::new("todo.resources", 2, "projected message size overflow"))?;
     *message_bytes = checked_message_bytes(*message_bytes, unit_message_bytes)?;
     let unit_index = units.len();
     units.push(Unit {
-        message,
-        body,
+        message: message.subject,
+        body: message.body,
         paths: Vec::new(),
         hunks: Vec::new(),
     });
@@ -604,28 +614,38 @@ fn mapping_error(message: String) -> TodoError {
     TodoError::new("todo.mapping", 2, message)
 }
 
-fn split_source_message(message: &str) -> (String, Option<String>) {
+struct SourceMessage {
+    subject: String,
+    body: Option<String>,
+}
+
+fn split_source_message(message: &str) -> SourceMessage {
     let message = message.trim_end_matches(['\r', '\n']);
     let Some((subject, body)) = message.split_once('\n') else {
-        return (message.to_owned(), None);
+        return SourceMessage {
+            subject: message.to_owned(),
+            body: None,
+        };
     };
     let body = body.strip_prefix('\n').unwrap_or(body);
-    (
-        subject.trim_end_matches('\r').to_owned(),
-        (!body.is_empty()).then(|| body.to_owned()),
-    )
+    SourceMessage {
+        subject: subject.trim_end_matches('\r').to_owned(),
+        body: (!body.is_empty()).then(|| body.to_owned()),
+    }
 }
 
 fn append_squashed_message(
     unit: &mut Unit,
-    source: &gitmonger_vcs::RangeSource,
+    source: &RangeSource,
     message_bytes: &mut usize,
 ) -> Result<(), TodoError> {
-    let (subject, body) = split_source_message(&source.message);
-    let mut addition = subject;
-    if let Some(body) = body {
-        addition.push_str("\n\n");
-        addition.push_str(&body);
+    use std::fmt::Write as _;
+
+    let source_message = split_source_message(&source.message);
+    let mut addition = source_message.subject;
+    if let Some(body) = source_message.body {
+        // String's fmt::Write implementation cannot return fmt::Error.
+        let _ = write!(&mut addition, "\n\n{body}");
     }
     let separator = if unit
         .body
@@ -663,9 +683,11 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::{
-        OidMatch, import_todo, indexed_matching_source, require_explicit_range, source_oid_index,
+        OidMatch, append_squashed_message, import_todo, indexed_matching_source,
+        require_explicit_range, source_oid_index,
     };
     use crate::limits::MAX_TODO_LINES;
+    use gitmonger_core::Unit;
     use gitmonger_fixtures::ranges::range_fixture;
     use gitmonger_vcs::{RangeInput, RangeSource, Signature};
 
@@ -913,6 +935,56 @@ mod tests {
         let body = first.body.as_deref().expect("squashed message body");
         assert!(body.contains("fixture: range delete path"));
         assert!(!body.contains("fixture: range restore transient change"));
+    }
+
+    #[test]
+    fn squash_message_format_preserves_subject_body_and_empty_body_bytes() {
+        let source = RangeSource {
+            oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            author: Signature {
+                name: "author".into(),
+                email: "author@example.test".into(),
+                seconds: 0,
+                offset: 0,
+            },
+            message: "next subject\n\nnext body\n\n".into(),
+        };
+        let mut unit = Unit {
+            message: "base subject".into(),
+            body: Some("base body".into()),
+            paths: Vec::new(),
+            hunks: Vec::new(),
+        };
+        let mut message_bytes = unit.message.len() + unit.body.as_ref().map_or(0, String::len);
+
+        append_squashed_message(&mut unit, &source, &mut message_bytes)
+            .expect("append source subject and body");
+
+        assert_eq!(unit.message, "base subject");
+        assert_eq!(
+            unit.body.as_deref(),
+            Some("base body\n\nnext subject\n\nnext body")
+        );
+        assert_eq!(
+            message_bytes,
+            "base subject".len()
+                + "base body".len()
+                + 2
+                + "next subject".len()
+                + 2
+                + "next body".len()
+        );
+
+        let empty_body_source = RangeSource {
+            message: "subject only\n\n".into(),
+            ..source
+        };
+        append_squashed_message(&mut unit, &empty_body_source, &mut message_bytes)
+            .expect("append subject with empty body");
+        assert_eq!(
+            unit.body.as_deref(),
+            Some("base body\n\nnext subject\n\nnext body\n\nsubject only")
+        );
     }
 
     #[test]
