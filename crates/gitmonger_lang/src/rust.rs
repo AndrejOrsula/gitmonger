@@ -1,21 +1,18 @@
 //! Rust dependency and declaration extraction.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use tree_sitter::Node;
 
 use crate::limits::MAX_USE_TASKS;
-use crate::{
-    BinarySize, ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol,
-    line_span, node_text, walk_nodes,
-};
+use crate::{BinarySize, ExtractError, Extraction, ReferenceKind};
 
 pub(crate) fn extract(
     root: Node<'_>,
     bytes: &[u8],
     output: &mut Extraction,
 ) -> Result<(), ExtractError> {
-    walk_nodes(root, |node| {
+    crate::walk_nodes(root, |node| {
         extract_symbol(node, bytes, output)?;
         match node.kind() {
             "mod_item" => extract_module(node, bytes, output)?,
@@ -24,10 +21,16 @@ pub(crate) fn extract(
                 extract_extern_crate(node, bytes, output)?;
             }
             "scoped_identifier" if should_extract_scoped(node) => {
-                let text = node_text(node, bytes)?;
+                let text = crate::node_text(node, bytes)?;
                 if text.contains("::") {
-                    let (start_line, end_line) = line_span(node);
-                    add_reference(output, text, ReferenceKind::Import, start_line, end_line)?;
+                    let (start_line, end_line) = crate::line_span(node);
+                    crate::add_reference(
+                        output,
+                        &normalize_module_path(text)?,
+                        ReferenceKind::Import,
+                        start_line,
+                        end_line,
+                    )?;
                 }
             }
             "token_tree" if inside_macro_invocation(node) && !inside_inline_module(node) => {
@@ -61,9 +64,9 @@ fn extract_symbol(
     let Some(name) = node.child_by_field_name("name") else {
         return Ok(());
     };
-    let name = node_text(name, bytes)?;
-    let (start_line, end_line) = line_span(node);
-    add_symbol(output, name, start_line, end_line)
+    let name = crate::node_text(name, bytes)?;
+    let (start_line, end_line) = crate::line_span(node);
+    crate::add_symbol(output, name, start_line, end_line)
 }
 
 fn extract_module(
@@ -78,20 +81,21 @@ fn extract_module(
         return Ok(());
     };
     if node.child_by_field_name("body").is_some() {
-        let (line, _) = line_span(node);
-        add_diagnostic(output, "inline module path scope is not resolved", line)?;
+        let (line, _) = crate::line_span(node);
+        crate::add_diagnostic(output, "inline module path scope is not resolved", line)?;
         return Ok(());
     }
     if has_path_attribute(node, bytes)? {
-        let (line, _) = line_span(node);
-        add_diagnostic(output, "Rust #[path] module mapping is not resolved", line)?;
+        let (line, _) = crate::line_span(node);
+        crate::add_diagnostic(output, "Rust #[path] module mapping is not resolved", line)?;
         return Ok(());
     }
-    let name_text = node_text(name, bytes)?;
-    let (start_line, end_line) = line_span(name);
-    add_reference(
+    let name_text = crate::node_text(name, bytes)?;
+    let name_text = normalize_module_path(name_text)?;
+    let (start_line, end_line) = crate::line_span(name);
+    crate::add_reference(
         output,
-        name_text,
+        &name_text,
         ReferenceKind::Declaration,
         start_line,
         end_line,
@@ -113,10 +117,68 @@ fn has_path_attribute(node: Node<'_>, bytes: &[u8]) -> Result<bool, ExtractError
             previous = attribute_item.prev_named_sibling();
             continue;
         };
-        if name.kind() == "identifier" && node_text(name, bytes)? == "path" {
+        if name.kind() == "identifier" && crate::node_text(name, bytes)? == "path" {
+            return Ok(true);
+        }
+        if name.kind() == "identifier"
+            && crate::node_text(name, bytes)? == "cfg_attr"
+            && cfg_attr_has_path_mapping(attribute, bytes)?
+        {
             return Ok(true);
         }
         previous = attribute_item.prev_named_sibling();
+    }
+    Ok(false)
+}
+
+fn cfg_attr_has_path_mapping(attribute: Node<'_>, bytes: &[u8]) -> Result<bool, ExtractError> {
+    let Some(arguments) = attribute.child_by_field_name("arguments") else {
+        return Ok(false);
+    };
+    cfg_attr_arguments_have_path_mapping(arguments, bytes)
+}
+
+/// Inspect only `cfg_attr`'s attribute arguments, after its predicate comma.
+/// Nested `cfg_attr` token trees have their own predicate comma and are parsed
+/// recursively, so a `path` in any predicate is never mistaken for a mapping.
+fn cfg_attr_arguments_have_path_mapping(
+    arguments: Node<'_>,
+    bytes: &[u8],
+) -> Result<bool, ExtractError> {
+    let mut after_predicate = false;
+    let mut index = 0;
+    while index < arguments.child_count() {
+        let Some(child) = arguments.child(index) else {
+            index += 1;
+            continue;
+        };
+        if child.kind() == "," && !after_predicate {
+            after_predicate = true;
+            index += 1;
+            continue;
+        }
+        if after_predicate {
+            if child.kind() == "identifier" && crate::node_text(child, bytes)? == "path" {
+                let equal = child.next_sibling();
+                let value = equal.and_then(|equal| equal.next_sibling());
+                if equal.is_some_and(|equal| equal.kind() == "=")
+                    && value.is_some_and(|value| {
+                        matches!(value.kind(), "string_literal" | "raw_string_literal")
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+            if child.kind() == "identifier"
+                && crate::node_text(child, bytes)? == "cfg_attr"
+                && let Some(nested) = child.next_sibling()
+                && nested.kind() == "token_tree"
+                && cfg_attr_arguments_have_path_mapping(nested, bytes)?
+            {
+                return Ok(true);
+            }
+        }
+        index += 1;
     }
     Ok(false)
 }
@@ -129,9 +191,10 @@ fn extract_extern_crate(
     let Some(name) = node.child_by_field_name("name") else {
         return Ok(());
     };
-    let text = node_text(name, bytes)?;
-    let (start_line, end_line) = line_span(name);
-    add_reference(output, text, ReferenceKind::Import, start_line, end_line)
+    let text = crate::node_text(name, bytes)?;
+    let text = normalize_module_path(text)?;
+    let (start_line, end_line) = crate::line_span(name);
+    crate::add_reference(output, &text, ReferenceKind::Import, start_line, end_line)
 }
 
 fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<(), ExtractError> {
@@ -142,7 +205,7 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
     tasks
         .try_reserve(1)
         .map_err(|error| resource(format!("use traversal allocation failed: {error}")))?;
-    tasks.push((argument, Arc::from("")));
+    tasks.push((argument, Rc::from("")));
 
     while let Some((current, prefix)) = tasks.pop() {
         match current.kind() {
@@ -150,30 +213,30 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
                 let Some(path) = current.child_by_field_name("path") else {
                     continue;
                 };
-                let path = node_text(path, bytes)?;
+                let path = crate::node_text(path, bytes)?;
                 let joined = join_module(&prefix, path)?;
                 let Some(list) = current.child_by_field_name("list") else {
                     continue;
                 };
-                push_use_task(&mut tasks, list, Arc::from(joined))?;
+                push_use_task(&mut tasks, list, Rc::from(joined))?;
             }
             "use_list" => {
                 push_named_children_reverse(&mut tasks, current, &prefix)?;
             }
             "use_as_clause" => {
-                let Some(path) = current.child_by_field_name("path") else {
+                let Some(path_node) = current.child_by_field_name("path") else {
                     continue;
                 };
-                let path = node_text(path, bytes)?;
+                let path = crate::node_text(path_node, bytes)?;
                 let joined = join_module(&prefix, path)?;
-                let (start_line, end_line) = line_span(path_node(current, path));
-                add_reference(output, &joined, ReferenceKind::Import, start_line, end_line)?;
+                let (start_line, end_line) = crate::line_span(path_node);
+                crate::add_reference(output, &joined, ReferenceKind::Import, start_line, end_line)?;
             }
             "use_wildcard" | "identifier" | "scoped_identifier" | "self" | "super" | "crate" => {
-                let text = node_text(current, bytes)?;
+                let text = crate::node_text(current, bytes)?;
                 let joined = join_module(&prefix, text)?;
-                let (start_line, end_line) = line_span(current);
-                add_reference(output, &joined, ReferenceKind::Import, start_line, end_line)?;
+                let (start_line, end_line) = crate::line_span(current);
+                crate::add_reference(output, &joined, ReferenceKind::Import, start_line, end_line)?;
             }
             _ => {
                 let had_child = current.named_child_count() != 0;
@@ -181,11 +244,11 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
                     push_named_children_reverse(&mut tasks, current, &prefix)?;
                 }
                 if !had_child {
-                    let text = node_text(current, bytes)?;
+                    let text = crate::node_text(current, bytes)?;
                     if !text.is_empty() {
                         let joined = join_module(&prefix, text)?;
-                        let (start_line, end_line) = line_span(current);
-                        add_reference(
+                        let (start_line, end_line) = crate::line_span(current);
+                        crate::add_reference(
                             output,
                             &joined,
                             ReferenceKind::Import,
@@ -201,9 +264,9 @@ fn extract_use(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
 }
 
 fn push_named_children_reverse<'tree>(
-    tasks: &mut Vec<(Node<'tree>, Arc<str>)>,
+    tasks: &mut Vec<(Node<'tree>, Rc<str>)>,
     node: Node<'tree>,
-    prefix: &Arc<str>,
+    prefix: &Rc<str>,
 ) -> Result<(), ExtractError> {
     let mut index = node.named_child_count();
     while index > 0 {
@@ -213,15 +276,15 @@ fn push_named_children_reverse<'tree>(
         let Some(child) = node.named_child(child_index) else {
             continue;
         };
-        push_use_task(tasks, child, Arc::clone(prefix))?;
+        push_use_task(tasks, child, Rc::clone(prefix))?;
     }
     Ok(())
 }
 
 fn push_use_task<'tree>(
-    tasks: &mut Vec<(Node<'tree>, Arc<str>)>,
+    tasks: &mut Vec<(Node<'tree>, Rc<str>)>,
     node: Node<'tree>,
-    prefix: Arc<str>,
+    prefix: Rc<str>,
 ) -> Result<(), ExtractError> {
     if tasks.len() >= MAX_USE_TASKS {
         return Err(resource(format!(
@@ -335,9 +398,24 @@ fn emit_token_path(
     let text = std::str::from_utf8(&bytes[start..end]).map_err(|error| ExtractError::NodeUtf8 {
         offset: start + error.valid_up_to(),
     })?;
-    let (start_line, _) = line_span(first);
-    let (_, end_line) = line_span(last);
-    add_reference(output, text, ReferenceKind::Import, start_line, end_line)
+    let (start_line, _) = crate::line_span(first);
+    let (_, end_line) = crate::line_span(last);
+    let text = normalize_module_path(text)?;
+    crate::add_reference(output, &text, ReferenceKind::Import, start_line, end_line)
+}
+
+fn normalize_module_path(path: &str) -> Result<String, ExtractError> {
+    let mut normalized = String::new();
+    normalized
+        .try_reserve(path.len())
+        .map_err(|error| resource(format!("module path allocation failed: {error}")))?;
+    for (index, segment) in path.split("::").enumerate() {
+        if index != 0 {
+            normalized.push_str("::");
+        }
+        normalized.push_str(segment.strip_prefix("r#").unwrap_or(segment));
+    }
+    Ok(normalized)
 }
 
 fn is_path_segment(node: Node<'_>) -> bool {
@@ -383,11 +461,7 @@ fn join_module(prefix: &str, path: &str) -> Result<String, ExtractError> {
         joined.push_str("::");
     }
     joined.push_str(path);
-    Ok(joined)
-}
-
-fn path_node<'tree>(node: Node<'tree>, _path: &str) -> Node<'tree> {
-    node.child_by_field_name("path").unwrap_or(node)
+    normalize_module_path(&joined)
 }
 
 fn resource(message: impl Into<String>) -> ExtractError {
@@ -433,7 +507,7 @@ mod tests {
             .child_by_field_name("list")
             .ok_or_else(|| resource("grouped use list has no list node"))?;
         let mut tasks = Vec::new();
-        let prefix = Arc::<str>::from(prefix);
+        let prefix = Rc::<str>::from(prefix);
         push_named_children_reverse(&mut tasks, list, &prefix)?;
         if tasks.len() != 2_000 {
             return Err(resource(format!(
@@ -443,7 +517,7 @@ mod tests {
         }
         if !tasks
             .iter()
-            .all(|(_, queued_prefix)| Arc::ptr_eq(&prefix, queued_prefix))
+            .all(|(_, queued_prefix)| Rc::ptr_eq(&prefix, queued_prefix))
         {
             return Err(resource(
                 "grouped use children do not share their queued prefix allocation",
@@ -561,6 +635,116 @@ trait Contract {}
             .any(|diagnostic| diagnostic.message.contains("#[path]"))
         {
             return Err(resource("path attribute diagnostic was not emitted"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normalizes_raw_identifier_module_references() -> Result<(), ExtractError> {
+        let extraction = extract_deps("src/lib.rs", b"mod r#type; use crate::r#type::Marker;\n")?;
+        if !extraction.references.iter().any(|reference| {
+            reference.module == "type" && reference.kind == ReferenceKind::Declaration
+        }) {
+            return Err(resource("raw module declaration was not normalized"));
+        }
+        if !extraction.references.iter().any(|reference| {
+            reference.module == "crate::type::Marker" && reference.kind == ReferenceKind::Import
+        }) {
+            return Err(resource("raw module import was not normalized"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn diagnoses_cfg_attr_path_module_mapping() -> Result<(), ExtractError> {
+        let extraction = extract_deps(
+            "src/lib.rs",
+            b"#[cfg_attr(unix, path = \"special.rs\")]\nmod component;\n",
+        )?;
+        if extraction
+            .references
+            .iter()
+            .any(|reference| reference.module == "component")
+        {
+            return Err(resource("cfg_attr path module edge was emitted"));
+        }
+        if !extraction
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("#[path]"))
+        {
+            return Err(resource("cfg_attr path diagnostic was not emitted"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cfg_attr_path_in_predicate_does_not_suppress_module_edge() -> Result<(), ExtractError> {
+        let extraction = extract_deps(
+            "src/lib.rs",
+            b"#[cfg_attr(path = \"foo\", allow(dead_code))]\nmod child;\n",
+        )?;
+        if !extraction.references.iter().any(|reference| {
+            reference.module == "child" && reference.kind == ReferenceKind::Declaration
+        }) {
+            return Err(resource(
+                "cfg_attr predicate suppressed a normal module edge",
+            ));
+        }
+        if extraction
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("#[path]"))
+        {
+            return Err(resource("cfg_attr predicate produced a path diagnostic"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cfg_attr_nested_predicates_and_mappings_are_position_aware() -> Result<(), ExtractError> {
+        let predicates = extract_deps(
+            "src/lib.rs",
+            b"#[cfg_attr(cfg_attr(path = \"predicate.rs\", unix), allow(dead_code))]\nmod child;\n",
+        )?;
+        if !predicates.references.iter().any(|reference| {
+            reference.module == "child" && reference.kind == ReferenceKind::Declaration
+        }) {
+            return Err(resource(
+                "nested cfg_attr predicate suppressed a module edge",
+            ));
+        }
+        if predicates
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("#[path]"))
+        {
+            return Err(resource(
+                "nested cfg_attr predicate produced a path diagnostic",
+            ));
+        }
+
+        let mappings = extract_deps(
+            "src/lib.rs",
+            b"#[cfg_attr(unix, cfg_attr(windows, path = \"special.rs\"))]\nmod child;\n",
+        )?;
+        if mappings
+            .references
+            .iter()
+            .any(|reference| reference.module == "child")
+        {
+            return Err(resource(
+                "nested cfg_attr path mapping emitted a module edge",
+            ));
+        }
+        if !mappings
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("#[path]"))
+        {
+            return Err(resource(
+                "nested cfg_attr path mapping diagnostic was not emitted",
+            ));
         }
         Ok(())
     }

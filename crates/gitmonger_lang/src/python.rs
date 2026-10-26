@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use tree_sitter::{Node, Parser};
 
 use crate::{
-    BinarySize, ExtractError, Extraction, ReferenceKind, add_diagnostic, add_reference, add_symbol,
-    line_span, node_text, walk_nodes,
+    BinarySize, ExtractError, Extraction, PythonModuleExports, PythonRelativeSubmodule,
+    ReferenceKind,
 };
 
 pub(crate) fn extract(
@@ -15,7 +15,7 @@ pub(crate) fn extract(
     output: &mut Extraction,
 ) -> Result<(), ExtractError> {
     let dynamic_import_names = dynamic_import_names(root, bytes)?;
-    walk_nodes(root, |node| match node.kind() {
+    crate::walk_nodes(root, |node| match node.kind() {
         "import_statement" => imports(node, bytes, output),
         "import_from_statement" => from_import(node, bytes, output),
         "function_definition" | "class_definition" => symbol(node, bytes, output),
@@ -41,22 +41,22 @@ fn dynamic_import_names(root: Node<'_>, bytes: &[u8]) -> Result<HashSet<String>,
     ] {
         insert_dynamic_name(&mut names, name, "")?;
     }
-    walk_nodes(root, |statement| {
+    crate::walk_nodes(root, |statement| {
         match statement.kind() {
             "import_from_statement" => {
                 let Some(module) = statement.child_by_field_name("module_name") else {
                     return Ok(());
                 };
-                let module = node_text(module, bytes)?;
+                let module = crate::node_text(module, bytes)?;
                 let mut cursor = statement.walk();
                 for imported in statement.children_by_field_name("name", &mut cursor) {
                     let imported_name = imported.child_by_field_name("name").unwrap_or(imported);
-                    let member = node_text(imported_name, bytes)?;
+                    let member = crate::node_text(imported_name, bytes)?;
                     if DYNAMIC_IMPORTERS.contains(&(module, member)) {
                         let binding = imported
                             .child_by_field_name("alias")
                             .unwrap_or(imported_name);
-                        insert_dynamic_name(&mut names, node_text(binding, bytes)?, "")?;
+                        insert_dynamic_name(&mut names, crate::node_text(binding, bytes)?, "")?;
                     }
                 }
             }
@@ -64,10 +64,10 @@ fn dynamic_import_names(root: Node<'_>, bytes: &[u8]) -> Result<HashSet<String>,
                 let mut cursor = statement.walk();
                 for imported in statement.children_by_field_name("name", &mut cursor) {
                     let imported_name = imported.child_by_field_name("name").unwrap_or(imported);
-                    let module = node_text(imported_name, bytes)?;
+                    let module = crate::node_text(imported_name, bytes)?;
                     let binding = imported
                         .child_by_field_name("alias")
-                        .map_or(Ok(module), |alias| node_text(alias, bytes))?;
+                        .map_or(Ok(module), |alias| crate::node_text(alias, bytes))?;
                     for (importer_module, member) in DYNAMIC_IMPORTERS {
                         if module == importer_module {
                             insert_dynamic_name(&mut names, binding, member)?;
@@ -123,7 +123,7 @@ fn insert_dynamic_name(
 
 pub(crate) fn module_scope_exports(
     bytes: &[u8],
-) -> Result<Option<crate::PythonModuleExports>, ExtractError> {
+) -> Result<Option<PythonModuleExports>, ExtractError> {
     if bytes.len() > crate::limits::MAX_SOURCE_BYTES {
         return Err(ExtractError::SourceTooLarge {
             actual: bytes.len(),
@@ -145,7 +145,7 @@ pub(crate) fn module_scope_exports(
         return Err(ExtractError::ParseFailed);
     };
     let root = tree.root_node();
-    walk_nodes(root, |_| Ok(()))?;
+    crate::walk_nodes(root, |_| Ok(()))?;
     if root.has_error() || has_dynamic_module_behavior(root, bytes) {
         return Ok(None);
     }
@@ -186,7 +186,7 @@ pub(crate) fn module_scope_exports(
     {
         return Ok(None);
     }
-    Ok(Some(crate::PythonModuleExports {
+    Ok(Some(PythonModuleExports {
         attributes: exports,
         relative_submodules,
     }))
@@ -214,7 +214,7 @@ fn has_dynamic_module_behavior(root: Node<'_>, bytes: &[u8]) -> bool {
             && statement
                 .child_by_field_name("module_name")
                 .is_some_and(|module| {
-                    node_text(module, bytes)
+                    crate::node_text(module, bytes)
                         .is_ok_and(|text| text.len() > 1 && text.bytes().all(|byte| byte == b'.'))
                 })
         {
@@ -305,7 +305,7 @@ fn collect_module_bindings(
     node: Node<'_>,
     bytes: &[u8],
     exports: &mut Vec<String>,
-    relative_submodules: &mut Vec<crate::PythonRelativeSubmodule>,
+    relative_submodules: &mut Vec<PythonRelativeSubmodule>,
     export_text_bytes: &mut usize,
 ) -> Result<(), ExtractError> {
     match node.kind() {
@@ -337,7 +337,7 @@ fn collect_module_bindings(
                     insert_export(exports, export_text_bytes, alias, bytes)?;
                 } else {
                     let imported_name = imported.child_by_field_name("name").unwrap_or(imported);
-                    let imported_name = node_text(imported_name, bytes)?;
+                    let imported_name = crate::node_text(imported_name, bytes)?;
                     insert_export_text(
                         exports,
                         export_text_bytes,
@@ -349,7 +349,7 @@ fn collect_module_bindings(
         "import_from_statement" => {
             let current_package_import = node
                 .child_by_field_name("module_name")
-                .is_some_and(|module| node_text(module, bytes).ok() == Some("."));
+                .is_some_and(|module| crate::node_text(module, bytes).ok() == Some("."));
             let mut cursor = node.walk();
             for imported in node.children_by_field_name("name", &mut cursor) {
                 if imported.kind() == "wildcard_import" {
@@ -438,12 +438,12 @@ fn insert_export(
     node: Node<'_>,
     bytes: &[u8],
 ) -> Result<(), ExtractError> {
-    let name = node_text(node, bytes)?;
+    let name = crate::node_text(node, bytes)?;
     insert_export_text(exports, export_text_bytes, name)
 }
 
 fn insert_relative_submodule(
-    submodules: &mut Vec<crate::PythonRelativeSubmodule>,
+    submodules: &mut Vec<PythonRelativeSubmodule>,
     export_text_bytes: &mut usize,
     binding: Node<'_>,
     module: Node<'_>,
@@ -452,8 +452,8 @@ fn insert_relative_submodule(
     if submodules.len() >= crate::limits::MAX_OUTPUT_ITEMS {
         return Err(resource("too many Python package exports"));
     }
-    let binding = node_text(binding, bytes)?;
-    let module = node_text(module, bytes)?;
+    let binding = crate::node_text(binding, bytes)?;
+    let module = crate::node_text(module, bytes)?;
     for name in [binding, module] {
         if name.len() > crate::limits::MAX_ITEM_TEXT_BYTES {
             return Err(resource(format!(
@@ -474,7 +474,7 @@ fn insert_relative_submodule(
     submodules
         .try_reserve(1)
         .map_err(|error| resource(error.to_string()))?;
-    submodules.push(crate::PythonRelativeSubmodule {
+    submodules.push(PythonRelativeSubmodule {
         binding: binding.to_owned(),
         module: module.to_owned(),
     });
@@ -525,15 +525,20 @@ fn emit(
     kind: ReferenceKind,
     node: Node<'_>,
 ) -> Result<(), ExtractError> {
-    let (start, end) = line_span(node);
-    add_reference(output, module, kind, start, end)
+    let (start, end) = crate::line_span(node);
+    crate::add_reference(output, module, kind, start, end)
 }
 
 fn imports(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<(), ExtractError> {
     let mut cursor = node.walk();
     for imported in node.children_by_field_name("name", &mut cursor) {
         if let Some(name) = imported_name(imported) {
-            emit(output, node_text(name, bytes)?, ReferenceKind::Import, node)?;
+            emit(
+                output,
+                crate::node_text(name, bytes)?,
+                ReferenceKind::Import,
+                node,
+            )?;
         }
     }
     Ok(())
@@ -541,20 +546,20 @@ fn imports(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<(), 
 
 fn from_import(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<(), ExtractError> {
     let Some(module_node) = node.child_by_field_name("module_name") else {
-        return add_diagnostic(
+        return crate::add_diagnostic(
             output,
             "Python from-import has no module name",
             node.start_position().row,
         );
     };
-    let module = node_text(module_node, bytes)?;
+    let module = crate::node_text(module_node, bytes)?;
     emit(output, module, ReferenceKind::Import, node)?;
     let mut cursor = node.walk();
     for imported in node.children_by_field_name("name", &mut cursor) {
         let Some(name) = imported_name(imported) else {
             continue;
         };
-        let name = node_text(name, bytes)?;
+        let name = crate::node_text(name, bytes)?;
         let length = module
             .len()
             .checked_add(name.len())
@@ -582,8 +587,8 @@ fn from_import(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<
 
 fn symbol(node: Node<'_>, bytes: &[u8], output: &mut Extraction) -> Result<(), ExtractError> {
     if let Some(name) = node.child_by_field_name("name") {
-        let (start, end) = line_span(node);
-        add_symbol(output, node_text(name, bytes)?, start, end)?;
+        let (start, end) = crate::line_span(node);
+        crate::add_symbol(output, crate::node_text(name, bytes)?, start, end)?;
     }
     Ok(())
 }
@@ -595,9 +600,9 @@ fn dynamic_import(
     output: &mut Extraction,
 ) -> Result<(), ExtractError> {
     if let Some(function) = node.child_by_field_name("function")
-        && dynamic_import_names.contains(node_text(function, bytes)?)
+        && dynamic_import_names.contains(crate::node_text(function, bytes)?)
     {
-        add_diagnostic(
+        crate::add_diagnostic(
             output,
             "dynamic Python import cannot be resolved statically",
             node.start_position().row,
@@ -615,7 +620,7 @@ fn resource(message: impl Into<String>) -> ExtractError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::extract_deps;
+    use crate::{Diagnostic, extract_deps};
 
     #[test]
     fn distinguishes_exact_imports_from_optional_members_and_preserves_spans() {
@@ -690,7 +695,7 @@ mod tests {
             }));
         }
         let extraction = extract_deps("pkg/api.py", b"load('pkg')\n").expect("extract");
-        assert_eq!(extraction.diagnostics, [] as [crate::Diagnostic; 0]);
+        assert_eq!(extraction.diagnostics, [] as [Diagnostic; 0]);
     }
 
     #[test]
@@ -733,7 +738,7 @@ mod tests {
         assert_eq!(relative.attributes, Vec::<String>::new());
         assert_eq!(
             relative.relative_submodules,
-            [crate::PythonRelativeSubmodule {
+            [PythonRelativeSubmodule {
                 binding: "Alias".into(),
                 module: "Child".into(),
             }]

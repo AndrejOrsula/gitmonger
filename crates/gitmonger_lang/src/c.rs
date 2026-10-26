@@ -262,7 +262,7 @@ typedef struct Named { int value; } Alias;
 int run(void) { return 0; }
 "#;
         let result = extract_deps("native/main.c", source);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(extraction) = result else { return };
         assert_eq!(extraction.language, Some(Language::C));
         assert!(
@@ -301,7 +301,7 @@ class Widget {};
 namespace detail { int run() { return 0; } }
 "#;
         let result = extract_deps("native/widget.cpp", source);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(extraction) = result else { return };
         assert_eq!(extraction.language, Some(Language::Cpp));
         assert!(

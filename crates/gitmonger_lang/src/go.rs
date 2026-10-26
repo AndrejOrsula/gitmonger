@@ -71,7 +71,7 @@ fn append_import(
         return Ok(());
     };
     let (start_line, end_line) = crate::line_span(owner);
-    crate::add_reference(output, &module, ReferenceKind::Import, start_line, end_line)
+    super::support::add_owned_reference(output, module, ReferenceKind::Import, start_line, end_line)
 }
 
 fn append_named_symbol(
@@ -199,21 +199,21 @@ fn append_codepoint(output: &mut Vec<u8>, value: u32) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Language, extract_deps};
+    use super::super::Language;
 
     #[test]
     fn extracts_grouped_alias_and_raw_string_imports() {
         let source = br#"package main
 
 import (
-    alias "example.com/one"
+    alias "example.com/one\x2fdecoded"
     _ `example.com/raw\x2fpath`
 )
 
 func run() {}
 type Item struct{}
 "#;
-        let result = extract_deps("cmd/main.go", source);
+        let result = super::super::extract_deps("cmd/main.go", source);
         assert!(result.is_ok());
         let Ok(extraction) = result else { return };
         assert_eq!(extraction.language, Some(Language::Go));
@@ -221,7 +221,7 @@ type Item struct{}
             extraction
                 .references
                 .iter()
-                .any(|reference| reference.module == "example.com/one")
+                .any(|reference| reference.module == "example.com/one/decoded")
         );
         assert!(
             extraction

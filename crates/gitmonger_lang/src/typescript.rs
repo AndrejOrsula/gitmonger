@@ -1,5 +1,7 @@
 //! TypeScript and TSX dependency and symbol extraction.
 
+use std::collections::HashSet;
+
 use tree_sitter::Node;
 
 use super::{ExtractError, Extraction, ReferenceKind};
@@ -11,6 +13,7 @@ pub(crate) fn extract(
     bytes: &[u8],
     output: &mut Extraction,
 ) -> Result<(), ExtractError> {
+    let (require_bindings, bindings_complete) = collect_require_bindings(root, bytes)?;
     let mut pending = vec![root];
     let mut traversed = 0_usize;
     while let Some(node) = pending.pop() {
@@ -36,7 +39,21 @@ pub(crate) fn extract(
                 } else if let Some(function) = function
                     && crate::node_text(function, bytes)? == "require"
                 {
-                    append_require(node, bytes, output)?;
+                    if !bindings_complete {
+                        append_diagnostic(
+                            node,
+                            "require binding analysis is incomplete; dependency was not extracted",
+                            output,
+                        )?;
+                    } else if is_require_shadowed(node, &require_bindings) {
+                        append_diagnostic(
+                            node,
+                            "require call is shadowed by a lexical binding; dependency was not extracted",
+                            output,
+                        )?;
+                    } else {
+                        append_require(node, bytes, output)?;
+                    }
                 }
             }
             "internal_module" | "module" => {
@@ -80,6 +97,255 @@ pub(crate) fn extract(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct ScopeKey {
+    start_byte: usize,
+    end_byte: usize,
+    kind: ScopeKeyKind,
+}
+
+fn collect_require_bindings(
+    root: Node<'_>,
+    bytes: &[u8],
+) -> Result<(HashSet<ScopeKey>, bool), ExtractError> {
+    let mut scopes = HashSet::new();
+    let mut cursor = root.walk();
+    let mut visited = 0_usize;
+    loop {
+        visited = visited.saturating_add(1);
+        if visited > MAX_NODES {
+            return Ok((scopes, false));
+        }
+        let node = cursor.node();
+        if node.kind() != "identifier" || crate::node_text(node, bytes)? != "require" {
+            // Continue below.
+        } else {
+            let Some(scope) = require_binding_scope(node) else {
+                if cursor.goto_first_child() {
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() {
+                        return Ok((scopes, true));
+                    }
+                }
+                continue;
+            };
+            scopes.try_reserve(1).map_err(|error| {
+                crate::resource(format!(
+                    "TypeScript require binding allocation failed: {error}"
+                ))
+            })?;
+            scopes.insert(scope_key(scope));
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return Ok((scopes, true));
+            }
+        }
+    }
+}
+
+fn require_binding_scope(node: Node<'_>) -> Option<Node<'_>> {
+    let mut parent = node.parent();
+    while let Some(current) = parent {
+        match current.kind() {
+            "variable_declarator" => {
+                if let Some(name) = current.child_by_field_name("name")
+                    && contains_node(name, node)
+                {
+                    let declaration = current.parent();
+                    let is_var = declaration
+                        .is_some_and(|declaration| declaration.kind() == "variable_declaration");
+                    return nearest_scope(
+                        current,
+                        if is_var {
+                            ScopeKind::Function
+                        } else {
+                            ScopeKind::Lexical
+                        },
+                    );
+                }
+            }
+            "required_parameter" | "optional_parameter" | "rest_pattern" | "formal_parameter" => {
+                if current
+                    .child_by_field_name("pattern")
+                    .or_else(|| current.child_by_field_name("name"))
+                    .is_some_and(|pattern| contains_node(pattern, node))
+                {
+                    return nearest_scope(current, ScopeKind::Function);
+                }
+            }
+            "catch_clause" => {
+                if current
+                    .child_by_field_name("parameter")
+                    .is_some_and(|parameter| contains_node(parameter, node))
+                {
+                    return Some(current);
+                }
+            }
+            "function_declaration"
+            | "function_expression"
+            | "class_declaration"
+            | "class_expression" => {
+                if current
+                    .child_by_field_name("name")
+                    .is_some_and(|name| contains_node(name, node))
+                {
+                    let kind = match current.kind() {
+                        "function_expression" => ScopeKind::Function,
+                        "class_expression" => ScopeKind::Class,
+                        _ => ScopeKind::Lexical,
+                    };
+                    return nearest_scope(current, kind);
+                }
+            }
+            "enum_declaration" => {
+                if current
+                    .child_by_field_name("name")
+                    .is_some_and(|name| contains_node(name, node))
+                {
+                    return nearest_scope(current, ScopeKind::Lexical);
+                }
+            }
+            "import_clause" | "namespace_import" => {
+                let binding = current.child_by_field_name("name").or_else(|| {
+                    current
+                        .named_child(0)
+                        .filter(|name| name.kind() == "identifier")
+                });
+                if binding.is_some_and(|name| contains_node(name, node)) {
+                    return nearest_scope(current, ScopeKind::Lexical);
+                }
+            }
+            "import_specifier" => {
+                let local_name = current
+                    .child_by_field_name("alias")
+                    .or_else(|| current.child_by_field_name("name"));
+                if local_name.is_some_and(|name| contains_node(name, node)) {
+                    return nearest_scope(current, ScopeKind::Lexical);
+                }
+            }
+            _ => {}
+        }
+        parent = current.parent();
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum ScopeKind {
+    Lexical,
+    Function,
+    Class,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ScopeKeyKind {
+    Program,
+    StatementBlock,
+    ModuleBlock,
+    InternalModule,
+    CatchClause,
+    ForStatement,
+    ForInStatement,
+    SwitchStatement,
+    FunctionDeclaration,
+    FunctionExpression,
+    ArrowFunction,
+    GeneratorFunction,
+    MethodDefinition,
+    ClassStaticBlock,
+    ClassExpression,
+    ClassDeclaration,
+    Other,
+}
+
+fn nearest_scope(mut node: Node<'_>, kind: ScopeKind) -> Option<Node<'_>> {
+    while let Some(parent) = node.parent() {
+        let is_function = matches!(
+            parent.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "arrow_function"
+                | "generator_function"
+                | "method_definition"
+        );
+        let is_lexical = matches!(
+            parent.kind(),
+            "program"
+                | "statement_block"
+                | "module_block"
+                | "internal_module"
+                | "catch_clause"
+                | "for_statement"
+                | "for_in_statement"
+                | "switch_statement"
+        );
+        let is_class = matches!(parent.kind(), "class_expression" | "class_declaration");
+        let is_var_scope = matches!(
+            parent.kind(),
+            "program" | "module_block" | "internal_module" | "class_static_block"
+        );
+        if matches!(kind, ScopeKind::Function) && (is_function || is_var_scope) {
+            return Some(parent);
+        }
+        if matches!(kind, ScopeKind::Lexical) && is_lexical {
+            return Some(parent);
+        }
+        if matches!(kind, ScopeKind::Class) && is_class {
+            return Some(parent);
+        }
+        node = parent;
+    }
+    None
+}
+
+fn contains_node(container: Node<'_>, candidate: Node<'_>) -> bool {
+    container.start_byte() <= candidate.start_byte() && candidate.end_byte() <= container.end_byte()
+}
+
+fn scope_key(scope: Node<'_>) -> ScopeKey {
+    let kind = match scope.kind() {
+        "program" => ScopeKeyKind::Program,
+        "statement_block" => ScopeKeyKind::StatementBlock,
+        "module_block" => ScopeKeyKind::ModuleBlock,
+        "internal_module" => ScopeKeyKind::InternalModule,
+        "catch_clause" => ScopeKeyKind::CatchClause,
+        "for_statement" => ScopeKeyKind::ForStatement,
+        "for_in_statement" => ScopeKeyKind::ForInStatement,
+        "switch_statement" => ScopeKeyKind::SwitchStatement,
+        "function_declaration" => ScopeKeyKind::FunctionDeclaration,
+        "function_expression" => ScopeKeyKind::FunctionExpression,
+        "arrow_function" => ScopeKeyKind::ArrowFunction,
+        "generator_function" => ScopeKeyKind::GeneratorFunction,
+        "method_definition" => ScopeKeyKind::MethodDefinition,
+        "class_static_block" => ScopeKeyKind::ClassStaticBlock,
+        "class_expression" => ScopeKeyKind::ClassExpression,
+        "class_declaration" => ScopeKeyKind::ClassDeclaration,
+        _ => ScopeKeyKind::Other,
+    };
+    ScopeKey {
+        start_byte: scope.start_byte(),
+        end_byte: scope.end_byte(),
+        kind,
+    }
+}
+
+fn is_require_shadowed(call: Node<'_>, bindings: &HashSet<ScopeKey>) -> bool {
+    let mut current = Some(call);
+    while let Some(node) = current {
+        if bindings.contains(&scope_key(node)) {
+            return true;
+        }
+        current = node.parent();
+    }
+    false
 }
 
 fn append_literal_reference(
@@ -267,7 +533,7 @@ fn decode_escaped(raw: &str) -> Result<Option<String>, ExtractError> {
                         value = next;
                         count += 1;
                     }
-                    if !closed || count == 0 || count > 6 {
+                    if !closed || count == 0 {
                         return Ok(None);
                     }
                     value
@@ -331,7 +597,7 @@ interface Shape {}
 type Alias = string;
 "#;
         let result = extract_deps("src/main.ts", source);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(extraction) = result else { return };
         assert_eq!(extraction.language, Some(Language::TypeScript));
         for module in ["./value", "./reexport", "./lazy", "./required"] {
@@ -361,7 +627,7 @@ type Alias = string;
             "src/view.tsx",
             br"import React from 'react'; export function View() { return <div />; }",
         );
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(extraction) = result else { return };
         assert_eq!(extraction.language, Some(Language::TypeScript));
         assert!(
@@ -386,7 +652,7 @@ import braced from './\u{1F600}';
 import unpaired from './\uD800';
 ";
         let result = extract_deps("src/main.ts", source);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(extraction) = result else { return };
         assert!(extraction.references.iter().any(|reference| {
             reference.module == "./😀" && reference.kind == ReferenceKind::Import
@@ -404,6 +670,124 @@ import unpaired from './\uD800';
                 .message
                 .contains("not a decodable string literal")
         }));
+    }
+
+    #[test]
+    fn decodes_braced_unicode_escapes_with_leading_zeroes() {
+        let result = extract_deps("src/main.ts", br"import child from '\u{0000002e}/child';");
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        assert!(extraction.references.iter().any(|reference| {
+            reference.module == "./child" && reference.kind == ReferenceKind::Import
+        }));
+        assert_eq!(extraction.diagnostics, [] as [crate::Diagnostic; 0]);
+    }
+
+    #[test]
+    fn ignores_require_calls_shadowed_in_their_lexical_scope() {
+        let result = extract_deps(
+            "src/main.ts",
+            br#"
+import { require as other } from "./shim";
+const root = require("./root");
+function parameter(require: (name: string) => unknown) { return require("./parameter"); }
+function local() { const require = (name: string) => name; return require("./local"); }
+function global() { return require("./global"); }
+const afterAlias = require("./after-alias");
+"#,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        for module in ["./shim", "./root", "./global", "./after-alias"] {
+            assert!(extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        for module in ["./parameter", "./local"] {
+            assert!(!extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        assert_eq!(
+            extraction
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.message.contains("require call is shadowed"))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn respects_namespace_var_scope_and_enum_bindings_for_require() {
+        let result = extract_deps(
+            "src/main.ts",
+            br#"
+namespace N { var require = local; }
+const global = require("./real");
+function enumShadow() { enum require { X } return require("./enum-shadow"); }
+function stillGlobal() { return require("./global-after"); }
+"#,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        assert!(extraction.references.iter().any(|reference| {
+            ["./real", "./global-after"].contains(&reference.module.as_str())
+                && reference.kind == ReferenceKind::Import
+        }));
+        assert!(!extraction.references.iter().any(|reference| {
+            reference.module == "./enum-shadow" && reference.kind == ReferenceKind::Import
+        }));
+        assert!(
+            extraction
+                .diagnostics
+                .iter()
+                .any(|diagnostic| { diagnostic.message.contains("require call is shadowed") })
+        );
+    }
+
+    #[test]
+    fn scopes_static_block_var_require_bindings_to_their_static_block() {
+        let result = extract_deps(
+            "src/main.ts",
+            br#"
+class Outer {
+    static {
+        var require = local;
+        require("./static-local");
+        {
+            require("./nested-block-local");
+        }
+    }
+}
+class Independent {
+    static {
+        require("./independent-static-global");
+    }
+}
+const outside = require("./global");
+"#,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        for module in ["./independent-static-global", "./global"] {
+            assert!(extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        for module in ["./static-local", "./nested-block-local"] {
+            assert!(!extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        assert_eq!(
+            extraction
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.message.contains("require call is shadowed"))
+                .count(),
+            2
+        );
     }
 
     #[test]
