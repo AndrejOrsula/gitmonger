@@ -4,11 +4,9 @@
 //! add hunks and must reproduce the entire observed blob. Keeping all matching
 //! states avoids guessing between identical repeated-line reconstructions.
 
-use std::mem::size_of;
+use gitmonger_vcs::{DiffError, TextEdit};
 
-use gitmonger_vcs::{DiffError, TextEdit, line_edits};
-
-use super::{VerifyError, allocation_error};
+use super::VerifyError;
 use crate::limits::{MAX_REPEATED_TEXT_CANDIDATES, MAX_REPEATED_TEXT_PROOF_BYTES};
 
 struct Piece<'a> {
@@ -31,10 +29,9 @@ impl Candidate {
     }
 
     fn select(&mut self, hunk: usize) -> Result<(), VerifyError> {
-        let word = self
-            .selected
-            .get_mut(hunk / 64)
-            .ok_or_else(|| allocation_error("canonical hunk selection index exceeds its bitset"))?;
+        let word = self.selected.get_mut(hunk / 64).ok_or_else(|| {
+            super::allocation_error("canonical hunk selection index exceeds its bitset")
+        })?;
         *word |= 1 << (hunk % 64);
         Ok(())
     }
@@ -43,7 +40,9 @@ impl Candidate {
         let mut selected = Vec::new();
         selected
             .try_reserve_exact(self.selected.len())
-            .map_err(|error| allocation_error(&format!("canonical hunk candidate: {error}")))?;
+            .map_err(|error| {
+                super::allocation_error(&format!("canonical hunk candidate: {error}"))
+            })?;
         selected.extend_from_slice(&self.selected);
         Ok(Self {
             selected,
@@ -62,7 +61,7 @@ pub(super) struct CanonicalAudit<'a> {
 
 impl<'a> CanonicalAudit<'a> {
     pub(super) fn new(before: &'a [u8], after: &'a [u8]) -> Result<Option<Self>, VerifyError> {
-        let edits = match line_edits(before, after) {
+        let edits = match gitmonger_vcs::line_edits(before, after) {
             Ok(edits) => edits,
             Err(DiffError::Binary) => return Ok(None),
             Err(DiffError::Resources { message }) => {
@@ -76,7 +75,7 @@ impl<'a> CanonicalAudit<'a> {
         let mut selected = Vec::new();
         selected
             .try_reserve_exact(words)
-            .map_err(|error| allocation_error(&format!("canonical hunk bitset: {error}")))?;
+            .map_err(|error| super::allocation_error(&format!("canonical hunk bitset: {error}")))?;
         selected.resize(words, 0);
         let mut states = candidate_buffer(limit)?;
         states.push(Candidate {
@@ -181,7 +180,7 @@ fn candidate_buffer(limit: usize) -> Result<Vec<Candidate>, VerifyError> {
     let mut candidates = Vec::new();
     candidates
         .try_reserve_exact(limit)
-        .map_err(|error| allocation_error(&format!("canonical hunk frontier: {error}")))?;
+        .map_err(|error| super::allocation_error(&format!("canonical hunk frontier: {error}")))?;
     Ok(candidates)
 }
 
@@ -230,11 +229,11 @@ fn pieces<'a>(
     let mut pieces = Vec::new();
     pieces
         .try_reserve_exact(edits.len())
-        .map_err(|error| allocation_error(&format!("canonical hunk layout: {error}")))?;
+        .map_err(|error| super::allocation_error(&format!("canonical hunk layout: {error}")))?;
     for edit in edits {
         let unchanged = before.take_to(edit.before_start)?;
         if unchanged != after.take_to(edit.after_start)? {
-            return Err(allocation_error(
+            return Err(super::allocation_error(
                 "canonical hunk context differs between endpoints",
             ));
         }
@@ -245,7 +244,7 @@ fn pieces<'a>(
         });
     }
     if before.remaining != after.remaining {
-        return Err(allocation_error(
+        return Err(super::allocation_error(
             "canonical hunk tail differs between endpoints",
         ));
     }
@@ -267,14 +266,14 @@ impl<'a> LineCursor<'a> {
 
     fn take_to(&mut self, end: usize) -> Result<&'a [u8], VerifyError> {
         if end < self.line {
-            return Err(allocation_error(
+            return Err(super::allocation_error(
                 "canonical hunk line positions are not ordered",
             ));
         }
         let original = self.remaining;
         while self.line < end {
             if self.remaining.is_empty() {
-                return Err(allocation_error(
+                return Err(super::allocation_error(
                     "canonical hunk line position exceeds endpoint",
                 ));
             }
@@ -283,14 +282,13 @@ impl<'a> LineCursor<'a> {
                 .iter()
                 .position(|&byte| byte == b'\n')
                 .map_or(self.remaining.len(), |position| position + 1);
-            self.remaining = self
-                .remaining
-                .get(length..)
-                .ok_or_else(|| allocation_error("canonical hunk line length exceeds endpoint"))?;
+            self.remaining = self.remaining.get(length..).ok_or_else(|| {
+                super::allocation_error("canonical hunk line length exceeds endpoint")
+            })?;
             self.line += 1;
         }
         original
             .get(..original.len() - self.remaining.len())
-            .ok_or_else(|| allocation_error("canonical hunk byte range exceeds endpoint"))
+            .ok_or_else(|| super::allocation_error("canonical hunk byte range exceeds endpoint"))
     }
 }

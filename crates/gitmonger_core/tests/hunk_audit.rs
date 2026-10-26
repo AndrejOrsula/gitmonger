@@ -8,11 +8,9 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use gitmonger_core::{
-        ApplyOptions, Hunk, Plan, PlanFormat, VerifyOptions, apply, hunks, model, undo, verify,
-    };
-    use gitmonger_fixtures::{GitRepository, RustCrateFixture, rust_crate_fixture};
-    use gitmonger_vcs::{RefEdit, Storage, VcsBackend, Writer};
+    use gitmonger_core::{ApplyOptions, Hunk, Plan, PlanFormat, VerifyOptions, model};
+    use gitmonger_fixtures::{GitRepository, RustCrateFixture};
+    use gitmonger_vcs::{RefEdit, Storage, Writer};
 
     fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut result = BTreeMap::new();
@@ -36,7 +34,8 @@ mod tests {
         let mut plan = model::parse(fixture.reference_plan(), PlanFormat::Toml).expect("plan");
         plan.policy.sign = Some(false);
         let report =
-            hunks(fixture.fixture().repository().path(), &plan.meta.target).expect("hunks");
+            gitmonger_core::hunks(fixture.fixture().repository().path(), &plan.meta.target)
+                .expect("hunks");
         let spine = report
             .paths
             .iter()
@@ -56,6 +55,8 @@ mod tests {
     }
 
     fn replace_plan_ref(repository: &GitRepository, plan: &Plan) -> Result<(), Box<dyn Error>> {
+        use gitmonger_vcs::VcsBackend;
+
         let target_ref = format!("refs/gitmonger/plans/{}", plan.meta.target);
         let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
         let previous = writer
@@ -78,11 +79,11 @@ mod tests {
     #[test]
     fn hunk_apply_verifies_provenance_and_undo_restores_source() {
         let result: Result<(), Box<dyn Error>> = (|| {
-            let fixture = rust_crate_fixture()?;
+            let fixture = gitmonger_fixtures::rust_crate_fixture()?;
             let repository = fixture.fixture().repository();
             let plan = hunk_plan(&fixture);
             let original_files = files(repository.path())?;
-            let applied = apply(
+            let applied = gitmonger_core::apply(
                 repository.path(),
                 &plan,
                 &ApplyOptions {
@@ -92,7 +93,7 @@ mod tests {
             )?;
 
             let before_verify = files(repository.path())?;
-            let report = verify(
+            let report = gitmonger_core::verify(
                 repository.path(),
                 &format!("{}..{}", plan.meta.base, applied.head),
                 &plan.meta.target,
@@ -106,7 +107,7 @@ mod tests {
             );
             assert_eq!(files(repository.path())?, before_verify);
 
-            let undone = undo(repository.path(), true)?;
+            let undone = gitmonger_core::undo(repository.path(), true)?;
             assert!(undone.applied);
             assert_eq!(repository.head_oid()?, plan.meta.target);
             assert_eq!(files(repository.path())?, original_files);
@@ -118,10 +119,10 @@ mod tests {
     #[test]
     fn wrong_hunk_grouping_drifts_and_refuses_undo_without_worktree_changes() {
         let result: Result<(), Box<dyn Error>> = (|| {
-            let fixture = rust_crate_fixture()?;
+            let fixture = gitmonger_fixtures::rust_crate_fixture()?;
             let repository = fixture.fixture().repository();
             let plan = hunk_plan(&fixture);
-            let applied = apply(
+            let applied = gitmonger_core::apply(
                 repository.path(),
                 &plan,
                 &ApplyOptions {
@@ -138,7 +139,7 @@ mod tests {
             replace_plan_ref(repository, &wrong)?;
 
             let before_verify = files(repository.path())?;
-            let report = verify(
+            let report = gitmonger_core::verify(
                 repository.path(),
                 &format!("{}..{}", plan.meta.base, applied.head),
                 &plan.meta.target,
@@ -152,7 +153,8 @@ mod tests {
             );
             assert_eq!(files(repository.path())?, before_verify);
 
-            let error = undo(repository.path(), true).expect_err("wrong grouping must refuse undo");
+            let error = gitmonger_core::undo(repository.path(), true)
+                .expect_err("wrong grouping must refuse undo");
             assert_eq!(error.code(), "repo.undo_no_completed_backup");
             assert_eq!(repository.head_oid()?, applied.head);
             assert_eq!(files(repository.path())?, before_verify);

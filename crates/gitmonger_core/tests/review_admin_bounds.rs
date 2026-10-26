@@ -1,8 +1,8 @@
 //! Resource regressions for guarded reparent undo.
 #![forbid(unsafe_code)]
 
+use gitmonger_core::ApplyOptions;
 use gitmonger_core::model::{self, Plan, Timestamps, Unit};
-use gitmonger_core::{ApplyOptions, apply, undo};
 use gitmonger_fixtures::GitRepository;
 use gitmonger_vcs::{RefEdit, Storage, VcsBackend, Writer};
 
@@ -92,7 +92,7 @@ fn undo_accepts_near_limit_large_header_reparent_series() -> Result<(), Box<dyn 
             hunks: Vec::new(),
         }],
     };
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -104,7 +104,7 @@ fn undo_accepts_near_limit_large_header_reparent_series() -> Result<(), Box<dyn 
         return Err("apply changed the recorded original head".into());
     }
 
-    let undone = undo(repository.path(), true)?;
+    let undone = gitmonger_core::undo(repository.path(), true)?;
     if !undone.applied || undone.to != original_head || repository.head_oid()? != original_head {
         return Err("undo did not restore the original head".into());
     }
@@ -140,7 +140,7 @@ fn undo_rejects_oversized_receipt_before_branch_move() -> Result<(), Box<dyn std
             hunks: Vec::new(),
         }],
     };
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -179,7 +179,7 @@ fn undo_rejects_oversized_receipt_before_branch_move() -> Result<(), Box<dyn std
     )?;
     let before = repository_state(&repository)?;
 
-    let Err(error) = undo(repository.path(), true) else {
+    let Err(error) = gitmonger_core::undo(repository.path(), true) else {
         return Err("oversized receipt unexpectedly succeeded".into());
     };
     if error.code() != "repo.undo_no_completed_backup" || repository_state(&repository)? != before {
@@ -218,7 +218,7 @@ fn undo_rejects_oversized_run_record_before_branch_move() -> Result<(), Box<dyn 
             hunks: Vec::new(),
         }],
     };
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -259,7 +259,7 @@ fn undo_rejects_oversized_run_record_before_branch_move() -> Result<(), Box<dyn 
     )?;
     let before = repository_state(&repository)?;
 
-    let Err(error) = undo(repository.path(), true) else {
+    let Err(error) = gitmonger_core::undo(repository.path(), true) else {
         return Err("oversized run unexpectedly succeeded".into());
     };
     if error.code() != "repo.undo_no_completed_backup" || repository_state(&repository)? != before {

@@ -6,6 +6,7 @@ use crate::gate::process;
 use crate::gate::process::{ProcessResult, ProcessStatus};
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::Duration;
 
 #[test]
 fn standalone_cargo_probe_does_not_claim_ambient_target_ownership() {
@@ -82,7 +83,7 @@ fn cargo_probe_accepts_only_fresh_sources_from_the_fixture() {
         ];
 
         let base = process::run(repository.path(), &argv)?;
-        assert!(base.status.success);
+        assert!(base.status.success, "{base:?}");
         repository.git(&[
             "checkout",
             "--quiet",
@@ -90,9 +91,13 @@ fn cargo_probe_accepts_only_fresh_sources_from_the_fixture() {
             fixture.fixture().target_oid(),
         ])?;
         let target = process::run(repository.path(), &argv)?;
-        assert!(target.status.success);
-        let snapshot =
-            super::capture_before_with_target_dir(repository.path(), &argv, Some(&target_dir))?;
+        assert!(target.status.success, "{target:?}");
+        let snapshot = super::capture_before_with_target_dir(
+            repository.path(),
+            &argv,
+            Some(&target_dir),
+            Duration::from_secs(10),
+        )?;
         let stale = snapshot.clone().after(repository.path())?;
         assert!(!stale.complete);
         assert!(stale.sources.is_empty());
@@ -108,7 +113,7 @@ fn cargo_probe_accepts_only_fresh_sources_from_the_fixture() {
             b"pub fn alpha() -> &'static str { \"unreachable\" }\n",
         )?;
         let gate = process::run(repository.path(), &argv)?;
-        assert!(gate.status.success);
+        assert!(gate.status.success, "{gate:?}");
         let evidence = snapshot.after_for_paths(repository.path(), &["src/alpha.rs".into()])?;
         assert!(evidence.complete);
         assert!(evidence.sources.contains("src/lib.rs"));
@@ -173,7 +178,12 @@ fn workspace_absence_is_unknown_when_a_member_target_is_cached() {
         let baseline = process::run(root, &argv)?;
         assert!(baseline.status.success, "{baseline:?}");
 
-        let snapshot = super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
+        let snapshot = super::capture_before_with_target_dir(
+            root,
+            &argv,
+            Some(target_dir.path()),
+            Duration::from_secs(10),
+        )?;
         fs::write(
             root.join("crates/c/src/lib.rs"),
             "pub fn value() -> u8 { 2 }\n",
@@ -269,7 +279,12 @@ fn cross_package_import_does_not_prove_another_target_fresh() {
         assert!(lock.status.success, "{lock:?}");
         let baseline = process::run(root, &argv)?;
         assert!(baseline.status.success, "{baseline:?}");
-        let snapshot = super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
+        let snapshot = super::capture_before_with_target_dir(
+            root,
+            &argv,
+            Some(target_dir.path()),
+            Duration::from_secs(10),
+        )?;
         fs::write(
             root.join("crates/c/src/lib.rs"),
             "#[path = \"../../a/src/lib.rs\"] mod imported_a;\npub fn value() -> u8 { imported_a::value() + 1 }\n",
@@ -345,7 +360,12 @@ fn shared_target_root_does_not_prove_package_scope_fresh() {
         assert!(lock.status.success, "{lock:?}");
         let baseline = process::run(root, &argv)?;
         assert!(baseline.status.success, "{baseline:?}");
-        let snapshot = super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
+        let snapshot = super::capture_before_with_target_dir(
+            root,
+            &argv,
+            Some(target_dir.path()),
+            Duration::from_secs(10),
+        )?;
         assert_eq!(snapshot.packages.len(), 2);
         assert!(
             snapshot
@@ -417,7 +437,12 @@ fn unlisted_nested_manifest_is_not_owned_by_root_package() {
         assert!(lock.status.success, "{lock:?}");
         let baseline = process::run(root, &argv)?;
         assert!(baseline.status.success, "{baseline:?}");
-        let snapshot = super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
+        let snapshot = super::capture_before_with_target_dir(
+            root,
+            &argv,
+            Some(target_dir.path()),
+            Duration::from_secs(10),
+        )?;
         fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 2 }\n")?;
         let gate = process::run(root, &argv)?;
         assert!(gate.status.success, "{gate:?}");
@@ -513,7 +538,12 @@ fn external_path_dependency_include_does_not_prove_workspace_target_fresh() {
         assert!(lock.status.success, "{lock:?}");
         let baseline = process::run(root, &argv)?;
         assert!(baseline.status.success, "{baseline:?}");
-        let snapshot = super::capture_before_with_target_dir(root, &argv, Some(target_dir.path()))?;
+        let snapshot = super::capture_before_with_target_dir(
+            root,
+            &argv,
+            Some(target_dir.path()),
+            Duration::from_secs(10),
+        )?;
         assert!(
             snapshot
                 .packages
@@ -523,13 +553,14 @@ fn external_path_dependency_include_does_not_prove_workspace_target_fresh() {
         );
         let invocation = CargoInvocation::parse(&argv)
             .ok_or("could not parse the fixture's Cargo gate command")?;
-        let (metadata, reason) = super::cargo_metadata(root, &argv, &invocation, None);
-        let metadata = metadata.ok_or_else(|| {
-            format!(
-                "Cargo metadata was unavailable: {}",
-                reason.unwrap_or_default()
-            )
-        })?;
+        let metadata = super::metadata::cargo_metadata(
+            root,
+            &argv,
+            &invocation,
+            None,
+            Duration::from_secs(10),
+        )
+        .map_err(|reason| format!("Cargo metadata was unavailable: {reason}"))?;
         assert!(
             metadata
                 .packages
@@ -590,7 +621,7 @@ fn external_path_dependency_include_does_not_prove_workspace_target_fresh() {
         let Some(target_dir) = snapshot.target_dir.as_deref() else {
             return Err("Cargo target directory was not resolved".into());
         };
-        let scan = super::collect_dep_info(root, target_dir, known_roots)?;
+        let scan = super::dep_info::collect_dep_info(root, target_dir, known_roots)?;
         let attributed_external_dependency = scan.files.iter().any(|(path, current)| {
             super::dep_info::is_fresh(snapshot.before.get(path), current)
                 && current.target_roots.as_ref().is_some_and(|roots| {
@@ -655,9 +686,13 @@ fn cargo_probe_accepts_body_only_recompilation_with_unchanged_dependencies() {
         ];
 
         let baseline = process::run(repository.path(), &argv)?;
-        assert!(baseline.status.success);
-        let snapshot =
-            super::capture_before_with_target_dir(repository.path(), &argv, Some(&target_dir))?;
+        assert!(baseline.status.success, "{baseline:?}");
+        let snapshot = super::capture_before_with_target_dir(
+            repository.path(),
+            &argv,
+            Some(&target_dir),
+            Duration::from_secs(10),
+        )?;
         let source = fs::read_to_string(fixture.lib_path())?;
         let changed = source.replace("gamma::gamma()", "format!(\"{}\", gamma::gamma())");
         if source == changed {
@@ -665,7 +700,7 @@ fn cargo_probe_accepts_body_only_recompilation_with_unchanged_dependencies() {
         }
         repository.write_file("src/lib.rs", changed.as_bytes())?;
         let gate = process::run(repository.path(), &argv)?;
-        assert!(gate.status.success);
+        assert!(gate.status.success, "{gate:?}");
         let evidence = snapshot.after(repository.path())?;
         assert!(evidence.complete);
         assert!(evidence.sources.contains("src/lib.rs"));

@@ -24,11 +24,16 @@ fn proc_line(path: &str) -> Option<String> {
         .map(|text| text.trim().to_owned())
 }
 
+fn proc_link(path: &str) -> Option<String> {
+    std::fs::read_link(path).ok()?.to_str().map(str::to_owned)
+}
+
 /// A lock payload naming this host and boot but a process that has exited.
 fn stale_payload() -> std::io::Result<Option<String>> {
-    let (Some(host), Some(boot_id)) = (
+    let (Some(host), Some(boot_id), Some(pid_namespace)) = (
         proc_line("/proc/sys/kernel/hostname"),
         proc_line("/proc/sys/kernel/random/boot_id"),
+        proc_link("/proc/self/ns/pid"),
     ) else {
         return Ok(None);
     };
@@ -36,7 +41,8 @@ fn stale_payload() -> std::io::Result<Option<String>> {
     let pid = child.id();
     child.wait()?;
     Ok(Some(format!(
-        "gitmonger operation lock v1\npid {pid}\nstart_ticks 1\nboot_id {boot_id}\nhost {host}\n"
+        "gitmonger operation lock v1\npid {pid}\nstart_ticks 1\nboot_id {boot_id}\nhost {host}\n\
+         pid_namespace {pid_namespace}\n"
     )))
 }
 

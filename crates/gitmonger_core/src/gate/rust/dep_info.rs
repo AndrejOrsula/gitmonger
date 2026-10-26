@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -183,6 +183,7 @@ pub(super) fn record_dep_info(
     Ok(())
 }
 
+#[must_use]
 pub(super) fn is_fresh(previous: Option<&DepFingerprint>, current: &DepFingerprint) -> bool {
     let Some(previous) = previous else {
         return true;
@@ -196,38 +197,21 @@ pub(super) fn is_fresh(previous: Option<&DepFingerprint>, current: &DepFingerpri
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(super) enum ScanError {
+    #[error("could not inspect {0}: {1}")]
     Io(PathBuf, io::Error),
+    #[error("Cargo target path is not a directory: {0}")]
     NotDirectory(PathBuf),
+    #[error("refusing symlink traversal at {0}")]
     Symlink(PathBuf),
+    #[error("{0}")]
     Bound(String),
 }
 
-impl std::fmt::Display for ScanError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(path, source) => {
-                write!(formatter, "could not inspect {}: {source}", path.display())
-            }
-            Self::NotDirectory(path) => write!(
-                formatter,
-                "Cargo target path is not a directory: {}",
-                path.display()
-            ),
-            Self::Symlink(path) => write!(
-                formatter,
-                "refusing symlink traversal at {}",
-                path.display()
-            ),
-            Self::Bound(reason) => formatter.write_str(reason),
-        }
-    }
-}
-
-impl std::error::Error for ScanError {}
-
 pub(super) fn read_dep_info(path: &Path) -> Result<Vec<u8>, ScanError> {
+    use std::io::Read;
+
     let file = File::open(path).map_err(|error| ScanError::Io(path.to_owned(), error))?;
     let mut reader = file.take(MAX_DEP_INFO_BYTES_U64.saturating_add(1));
     let mut bytes = Vec::new();
@@ -273,8 +257,40 @@ pub(super) fn read_dep_info(path: &Path) -> Result<Vec<u8>, ScanError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DepFingerprint, is_fresh};
+    use super::{DepFingerprint, ScanError, is_fresh};
+    use std::io;
+    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn scan_error_display_and_source_are_unchanged() {
+        let errors = [
+            (
+                ScanError::Io(
+                    PathBuf::from("target"),
+                    io::Error::other("permission denied"),
+                ),
+                "could not inspect target: permission denied",
+            ),
+            (
+                ScanError::NotDirectory(PathBuf::from("target")),
+                "Cargo target path is not a directory: target",
+            ),
+            (
+                ScanError::Symlink(PathBuf::from("target")),
+                "refusing symlink traversal at target",
+            ),
+            (
+                ScanError::Bound("scan exceeded bound".to_owned()),
+                "scan exceeded bound",
+            ),
+        ];
+
+        for (error, expected) in errors {
+            assert_eq!(error.to_string(), expected);
+            assert!(std::error::Error::source(&error).is_none());
+        }
+    }
 
     #[test]
     fn unchanged_bytes_need_two_distinct_available_mtimes() {

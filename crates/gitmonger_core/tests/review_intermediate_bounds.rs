@@ -2,21 +2,19 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
 use gitmonger_core::model::{Meta, Policy, Unit};
-use gitmonger_core::{
-    ApplyOptions, Hunk, Plan, Timestamps, VerifyOptions, apply, check_repository, hunks, undo,
-    verify,
-};
+use gitmonger_core::{ApplyOptions, Hunk, Plan, Timestamps, VerifyOptions};
 use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
 fn large_hunk_plan(repository: &GitRepository) -> Result<(Plan, usize)> {
+    use std::fmt::Write as _;
+
     let mut separator = String::new();
     for index in 0..12 {
         writeln!(separator, "// unchanged {index}")?;
@@ -33,7 +31,7 @@ fn large_hunk_plan(repository: &GitRepository) -> Result<(Plan, usize)> {
     repository.write_file("lib.rs", &after)?;
     repository.add_all()?;
     let target = repository.commit_at("target", 1_700_000_001)?;
-    let report = hunks(repository.path(), &target)?;
+    let report = gitmonger_core::hunks(repository.path(), &target)?;
     let path = report.paths.first().ok_or("missing hunk path")?;
     ensure(path.path == "lib.rs", "unexpected hunk path")?;
     ensure(path.hunks.len() == 2, "expected two separate hunks")?;
@@ -82,11 +80,11 @@ fn signed_hunk_intermediate_larger_than_endpoint_cap_verifies_and_undoes() -> Re
     let base = plan.meta.base.as_str();
     let target = plan.meta.target.as_str();
     ensure(
-        check_repository(repository.path(), &plan)?.ok(),
+        gitmonger_core::check_repository(repository.path(), &plan)?.ok(),
         "invalid plan",
     )?;
     let _signer = configure_ssh_signer(&repository)?;
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -121,7 +119,7 @@ fn signed_hunk_intermediate_larger_than_endpoint_cap_verifies_and_undoes() -> Re
         repository.tree_oid(&applied.head)? == repository.tree_oid(target)?,
         "final tree differs from target",
     )?;
-    let verified = verify(
+    let verified = gitmonger_core::verify(
         repository.path(),
         &format!("{base}..{}", applied.head),
         target,
@@ -135,7 +133,7 @@ fn signed_hunk_intermediate_larger_than_endpoint_cap_verifies_and_undoes() -> Re
         &format!("verification failed: {:?}", verified.findings),
     )?;
     ensure(
-        undo(repository.path(), true)?.applied,
+        gitmonger_core::undo(repository.path(), true)?.applied,
         "undo was not applied",
     )?;
     ensure(
@@ -165,7 +163,7 @@ fn repeated_text_rejects_blob_above_combined_endpoint_capacity() -> Result {
     repository.write_file("lib.rs", b"b\n")?;
     repository.add_all()?;
     let head = repository.commit_at("same final tree", 1_700_000_003)?;
-    let error = verify(
+    let error = gitmonger_core::verify(
         repository.path(),
         &format!("{base}..{head}"),
         &target,

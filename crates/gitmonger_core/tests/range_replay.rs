@@ -8,9 +8,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use gitmonger_core::{
-        ApplyOptions, Plan, Timestamps, VerifyOptions, apply, check_repository, model, undo, verify,
-    };
+    use gitmonger_core::{ApplyOptions, Plan, Timestamps, VerifyOptions, check_repository, model};
     use gitmonger_fixtures::ranges::range_fixture;
 
     fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
@@ -21,7 +19,8 @@ mod tests {
             if entry.file_type()?.is_dir() {
                 result.extend(files(&path)?);
             } else {
-                result.insert(path.clone(), fs::read(path)?);
+                let contents = fs::read(&path)?;
+                result.insert(path, contents);
             }
         }
         Ok(result)
@@ -62,7 +61,8 @@ mod tests {
         let repository = fixture.repository;
         let plan = plan(&fixture.base, &fixture.head);
         let before = files(repository.path()).expect("before files");
-        let report = apply(repository.path(), &plan, &ApplyOptions::default()).expect("preview");
+        let report = gitmonger_core::apply(repository.path(), &plan, &ApplyOptions::default())
+            .expect("preview");
 
         assert!(!report.applied);
         assert_eq!(report.source, fixture.head);
@@ -80,7 +80,7 @@ mod tests {
         let fixture = range_fixture(false).expect("range fixture");
         let repository = fixture.repository;
         let plan = plan(&fixture.base, &fixture.head);
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -112,7 +112,7 @@ mod tests {
         let before = repository
             .git(&["for-each-ref", "--format=%(refname) %(objectname)"])
             .expect("refs");
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &multi_plan,
             &ApplyOptions {
@@ -148,7 +148,7 @@ mod tests {
             let selected_repository = selected_fixture.repository;
             let mut selected_plan = plan(&selected_fixture.base, &selected_fixture.head);
             selected_plan.policy.author = policy.map(str::to_owned);
-            let report = apply(
+            let report = gitmonger_core::apply(
                 selected_repository.path(),
                 &selected_plan,
                 &ApplyOptions {
@@ -165,7 +165,7 @@ mod tests {
         }
 
         multi_plan.policy.author = Some("not an identity".to_owned());
-        let error = apply(repository.path(), &multi_plan, &ApplyOptions::default())
+        let error = gitmonger_core::apply(repository.path(), &multi_plan, &ApplyOptions::default())
             .expect_err("malformed author policy");
         assert_eq!(error.code(), "plan.author");
         assert_eq!(error.exit_code(), 2);
@@ -176,7 +176,8 @@ mod tests {
         let fixture = range_fixture(false).expect("range fixture");
         let repository = fixture.repository;
         let plan = plan(&fixture.base, &fixture.head);
-        let report = apply(repository.path(), &plan, &ApplyOptions::default()).expect("preview");
+        let report = gitmonger_core::apply(repository.path(), &plan, &ApplyOptions::default())
+            .expect("preview");
         for commit in &report.commits {
             assert_eq!(
                 commit
@@ -204,8 +205,8 @@ mod tests {
 
         let mut denied = plan;
         denied.policy.deny_trailers = vec!["co-authored-by".to_owned()];
-        let report =
-            apply(repository.path(), &denied, &ApplyOptions::default()).expect("denied preview");
+        let report = gitmonger_core::apply(repository.path(), &denied, &ApplyOptions::default())
+            .expect("denied preview");
         assert!(report.commits.iter().all(|commit| {
             !commit
                 .message
@@ -219,7 +220,7 @@ mod tests {
         let fixture = range_fixture(false).expect("range fixture");
         let repository = fixture.repository;
         let plan = plan(&fixture.base, &fixture.head);
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -241,7 +242,7 @@ mod tests {
         );
 
         let output_range = format!("{}..{}", fixture.base, report.head);
-        let verification = verify(
+        let verification = gitmonger_core::verify(
             repository.path(),
             &output_range,
             &fixture.head,
@@ -257,7 +258,7 @@ mod tests {
             verification.findings
         );
 
-        let undo_report = undo(repository.path(), true).expect("undo");
+        let undo_report = gitmonger_core::undo(repository.path(), true).expect("undo");
         assert!(undo_report.applied);
         assert_eq!(repository.head_oid().expect("restored head"), fixture.head);
     }
@@ -275,7 +276,7 @@ mod tests {
             ])
             .expect("published prefix");
         let before = files(repository.path()).expect("before files");
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -286,7 +287,7 @@ mod tests {
         .expect_err("published prefix requires acknowledgement");
         assert_eq!(error.exit_code(), 5);
         assert_eq!(files(repository.path()).expect("after files"), before);
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {

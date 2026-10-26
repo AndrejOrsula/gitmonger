@@ -1,6 +1,6 @@
 //! Prune selection over the inventory.
 
-use super::{AdminError, BackupKind, SlotKey, SlotRef, is_pair};
+use super::{AdminError, BackupKind, SlotKey, SlotRef};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub(super) fn select_prune(
@@ -10,7 +10,10 @@ pub(super) fn select_prune(
 ) -> Vec<String> {
     let mut by_branch: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
     for key in groups.keys() {
-        by_branch.entry(key.0.as_str()).or_default().push(key.1);
+        by_branch
+            .entry(key.branch.as_str())
+            .or_default()
+            .push(key.slot);
     }
     for slots in by_branch.values_mut() {
         slots.sort_unstable_by(|left, right| right.cmp(left));
@@ -21,11 +24,11 @@ pub(super) fn select_prune(
         .flat_map(|(branch, slots)| slots.iter().take(keep).map(|slot| (*branch, *slot)))
         .collect::<BTreeSet<_>>();
     let mut selected = Vec::new();
-    for ((branch, slot), members) in groups {
-        if retained.contains(&(branch.as_str(), *slot)) {
+    for (key, members) in groups {
+        if retained.contains(&(key.branch.as_str(), key.slot)) {
             continue;
         }
-        let paired = is_pair(members);
+        let paired = super::is_pair(members);
         for entry in members {
             // A backup-only orphan is retained for diagnosis.  A run-only
             // object is a failed build result and can be pruned once its

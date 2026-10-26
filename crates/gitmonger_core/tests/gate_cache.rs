@@ -6,16 +6,17 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
+    use std::process::Command;
 
     use gitmonger_core::gate::process::{ProcessResult, ProcessStatus};
     use gitmonger_core::gate::{argv_hash, cache};
     use gitmonger_core::{
         ApplyOptions, ApplyReport, CacheMode, GateOptions, GateReport, GateRun, GateStage, Plan,
-        PlanFormat, Severity, apply, model, undo,
+        PlanFormat, Severity, model,
     };
-    use gitmonger_fixtures::{GitRepository, blob_fixture, skip_without_host_tool};
+    use gitmonger_fixtures::GitRepository;
     use gitmonger_vcs::{Storage, VcsBackend, Writer};
-    use tempfile::{TempDir, tempdir};
+    use tempfile::TempDir;
 
     const COUNTER_GATE: &str = r#"
 import pathlib
@@ -53,10 +54,11 @@ counter.write_text(str(value + 1))
     }
 
     fn counter(path: &Path) -> usize {
-        fs::read_to_string(path)
+        let count: usize = fs::read_to_string(path)
             .expect("gate counter")
             .parse()
-            .expect("numeric gate counter")
+            .expect("numeric gate counter");
+        count
     }
 
     fn assert_successful_gate(report: &ApplyReport) -> &GateReport {
@@ -108,28 +110,63 @@ counter.write_text(str(value + 1))
     }
 
     fn restore_source(repository: &GitRepository, source: &str) {
-        undo(repository.path(), true).expect("undo gated replay");
+        gitmonger_core::undo(repository.path(), true).expect("undo gated replay");
         assert_eq!(repository.head_oid().expect("read restored HEAD"), source);
     }
 
+    fn clone_repository(source: &GitRepository, destination: &Path) {
+        let destination = destination.to_str().expect("UTF-8 destination");
+        let output = source
+            .command()
+            .args(["clone", "--quiet", "--no-hardlinks", ".", destination])
+            .output()
+            .expect("spawn git clone");
+        assert!(
+            output.status.success(),
+            "git clone failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (key, value) in [
+            ("user.name", "gitmonger cache test"),
+            ("user.email", "cache@gitmonger.invalid"),
+        ] {
+            let output = Command::new("git")
+                .args(["-C", destination, "config", key, value])
+                .output()
+                .expect("spawn git config");
+            assert!(output.status.success(), "git config {key}");
+        }
+    }
+
+    fn restore_source_at(repository: &Path, source: &str) {
+        gitmonger_core::undo(repository, true).expect("undo gated replay");
+        let repository = repository.to_str().expect("UTF-8 repository path");
+        let output = Command::new("git")
+            .args(["-C", repository, "rev-parse", "HEAD"])
+            .output()
+            .expect("spawn git rev-parse");
+        assert!(output.status.success(), "git rev-parse HEAD");
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), source);
+    }
+
     fn counter_dir() -> TempDir {
-        tempdir().expect("external counter directory")
+        tempfile::tempdir().expect("external counter directory")
     }
 
     #[test]
     fn changed_unit_41_invalidates_only_its_tree_and_keeps_baselines_cached() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "changed_unit_41_invalidates_only_its_tree_and_keeps_baselines_cached",
             &["python3"],
         ) {
             return;
         }
-        let fixture = blob_fixture().expect("68-unit fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
         let counter_path = counter_dir.path().join("invocations");
         let mut plan = plan(&fixture);
-        let first = apply(
+        let first = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "same", CacheMode::Use),
@@ -141,7 +178,7 @@ counter.write_text(str(value + 1))
 
         restore_source(repository, fixture.fixture().target_oid());
         plan.units.swap(40, 41);
-        let second = apply(
+        let second = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "same", CacheMode::Use),
@@ -166,15 +203,18 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn changed_gate_argv_misses_every_cached_stage() {
-        if skip_without_host_tool("changed_gate_argv_misses_every_cached_stage", &["python3"]) {
+        if gitmonger_fixtures::skip_without_host_tool(
+            "changed_gate_argv_misses_every_cached_stage",
+            &["python3"],
+        ) {
             return;
         }
-        let fixture = blob_fixture().expect("68-unit fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
         let counter_path = counter_dir.path().join("invocations");
         let plan = plan(&fixture);
-        let first = apply(
+        let first = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "argv-a", CacheMode::Use),
@@ -184,7 +224,7 @@ counter.write_text(str(value + 1))
         assert_eq!(counter(&counter_path), 70);
 
         restore_source(repository, fixture.fixture().target_oid());
-        let second = apply(
+        let second = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "argv-b", CacheMode::Use),
@@ -201,18 +241,18 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn bypass_reruns_every_stage_without_changing_existing_notes() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "bypass_reruns_every_stage_without_changing_existing_notes",
             &["python3"],
         ) {
             return;
         }
-        let fixture = blob_fixture().expect("68-unit fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
         let counter_path = counter_dir.path().join("invocations");
         let plan = plan(&fixture);
-        let first = apply(
+        let first = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "same", CacheMode::Use),
@@ -229,7 +269,7 @@ counter.write_text(str(value + 1))
         assert!(notes_before.values().all(Option::is_some));
 
         restore_source(repository, fixture.fixture().target_oid());
-        let second = apply(
+        let second = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "same", CacheMode::Bypass),
@@ -243,18 +283,18 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn malformed_tree_note_is_a_cache_miss_for_that_tree_only() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "malformed_tree_note_is_a_cache_miss_for_that_tree_only",
             &["python3"],
         ) {
             return;
         }
-        let fixture = blob_fixture().expect("68-unit fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
         let counter_path = counter_dir.path().join("invocations");
         let plan = plan(&fixture);
-        let first = apply(
+        let first = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "same", CacheMode::Use),
@@ -266,7 +306,7 @@ counter.write_text(str(value + 1))
 
         restore_source(repository, fixture.fixture().target_oid());
         write_gate_note(repository.path(), &unit_41_tree, b"{");
-        let second = apply(
+        let second = gitmonger_core::apply(
             repository.path(),
             &plan,
             &counter_gate(&counter_path, "same", CacheMode::Use),
@@ -287,7 +327,7 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn cached_nonzero_baseline_fails_without_running_the_child() {
-        let fixture = blob_fixture().expect("68-unit fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
         let counter_path = counter_dir.path().join("invocations");
@@ -321,7 +361,8 @@ counter.write_text(str(value + 1))
         let note = cache::encode(&entry).expect("valid nonzero cache note");
         write_gate_note(repository.path(), &base_tree, &note);
 
-        let error = apply(repository.path(), &plan, &options).expect_err("cached gate failure");
+        let error = gitmonger_core::apply(repository.path(), &plan, &options)
+            .expect_err("cached gate failure");
         assert_eq!(error.exit_code(), 5);
         assert_eq!(error.code(), "gate.base_failed");
         let gate = error.gate.as_ref().expect("cached failure gate report");
@@ -346,13 +387,13 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn other_host_and_version_two_failures_are_rerun_not_honoured() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "other_host_and_version_two_failures_are_rerun_not_honoured",
             &["python3"],
         ) {
             return;
         }
-        let fixture = blob_fixture().expect("68-unit fixture");
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
         let repository = fixture.fixture().repository();
         let counter_dir = counter_dir();
         let counter_path = counter_dir.path().join("invocations");
@@ -399,10 +440,145 @@ counter.write_text(str(value + 1))
         let note = serde_json::to_vec(&version_two).expect("version-two note");
         write_gate_note(repository.path(), &target_tree, &note);
 
-        let report = apply(repository.path(), &plan, &options).expect("gated apply reruns");
+        let report =
+            gitmonger_core::apply(repository.path(), &plan, &options).expect("gated apply reruns");
         let gate = assert_successful_gate(&report);
         assert_eq!(counter(&counter_path), 70, "both baselines rerun");
         assert!(!baseline_run(gate, &GateStage::Base).cached);
         assert!(!baseline_run(gate, &GateStage::Target).cached);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_the_configured_cargo_compiler_invalidates_cached_gates() {
+        if gitmonger_fixtures::skip_without_host_tool(
+            "replacing_the_configured_cargo_compiler_invalidates_cached_gates",
+            &["python3"],
+        ) {
+            return;
+        }
+        if std::env::var_os("RUSTC").is_some() || std::env::var_os("CARGO_BUILD_RUSTC").is_some() {
+            eprintln!("skip: explicit compiler environment overrides Cargo config");
+            return;
+        }
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
+        let outer = tempfile::tempdir().expect("outer repository directory");
+        let repository_path = outer.path().join("repository");
+        clone_repository(fixture.fixture().repository(), &repository_path);
+        let counter_dir = counter_dir();
+        let counter_path = counter_dir.path().join("invocations");
+        let compiler = counter_dir.path().join("rustc");
+        let install_compiler = |release: &str| {
+            if compiler.exists() {
+                fs::remove_file(&compiler).expect("remove prior fake compiler");
+            }
+            gitmonger_fixtures::write_executable(
+                &compiler,
+                format!(
+                    "#!/bin/sh\nprintf 'release: {release}\\ncommit-hash: same\\nhost: test-host\\n'\n"
+                )
+                .as_bytes(),
+            )
+            .expect("write fake compiler");
+        };
+        install_compiler("1.92.0-test-a");
+        let cargo = outer.path().join(".cargo");
+        fs::create_dir_all(&cargo).expect("Cargo config directory");
+        fs::write(
+            cargo.join("config.toml"),
+            format!("[build]\nrustc = {compiler:?}\n"),
+        )
+        .expect("Cargo config");
+
+        let plan = plan(&fixture);
+        let first = gitmonger_core::apply(
+            &repository_path,
+            &plan,
+            &counter_gate(&counter_path, "same", CacheMode::Use),
+        )
+        .expect("first gated apply");
+        assert_successful_gate(&first);
+        assert_eq!(counter(&counter_path), 70);
+
+        restore_source_at(&repository_path, fixture.fixture().target_oid());
+        install_compiler("1.92.0-test-b");
+        let second = gitmonger_core::apply(
+            &repository_path,
+            &plan,
+            &counter_gate(&counter_path, "same", CacheMode::Use),
+        )
+        .expect("gated apply after compiler replacement");
+        let gate = assert_successful_gate(&second);
+        assert_eq!(counter(&counter_path), 140);
+        assert!(gate.runs.iter().all(|run| !run.cached));
+    }
+
+    #[test]
+    fn a_cargo_config_path_override_disables_cache_reads_and_writes() {
+        if gitmonger_fixtures::skip_without_host_tool(
+            "a_cargo_config_path_override_disables_cache_reads_and_writes",
+            &["cargo", "python3"],
+        ) {
+            return;
+        }
+        let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");
+        let repository = fixture.fixture().repository();
+        let config_dir = counter_dir();
+        let config_path = config_dir.path().join("cargo-config.toml");
+        fs::write(&config_path, "[build]\njobs = 1\n").expect("initial config");
+        let config = config_path.to_str().expect("UTF-8 config path").to_owned();
+        let options = ApplyOptions {
+            write: true,
+            gate: Some(GateOptions {
+                argv: vec![
+                    "cargo".to_owned(),
+                    "--config".to_owned(),
+                    config,
+                    "--version".to_owned(),
+                ],
+                keep_going: false,
+                cache: CacheMode::Use,
+                timeout: None,
+            }),
+            ..ApplyOptions::default()
+        };
+        let plan = plan(&fixture);
+        let first =
+            gitmonger_core::apply(repository.path(), &plan, &options).expect("first gated apply");
+        let first_gate = assert_successful_gate(&first);
+        assert!(first_gate.runs.iter().all(|run| !run.cached));
+        assert_eq!(
+            first_gate
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "gate.cache_read")
+                .count(),
+            1
+        );
+        assert!(
+            gate_notes(repository.path(), first_gate)
+                .values()
+                .all(Option::is_none)
+        );
+
+        restore_source(repository, fixture.fixture().target_oid());
+        fs::write(&config_path, "[build]\njobs = 2\n").expect("replacement config");
+        let second = gitmonger_core::apply(repository.path(), &plan, &options)
+            .expect("gated apply after config replacement");
+        let second_gate = assert_successful_gate(&second);
+        assert!(second_gate.runs.iter().all(|run| !run.cached));
+        assert_eq!(
+            second_gate
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "gate.cache_read")
+                .count(),
+            1
+        );
+        assert!(
+            gate_notes(repository.path(), second_gate)
+                .values()
+                .all(Option::is_none)
+        );
     }
 }

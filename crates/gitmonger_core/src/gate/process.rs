@@ -17,6 +17,13 @@ use crate::process::{self as supervisor, Options};
 
 pub use crate::limits::MAX_CAPTURE_BYTES;
 
+/// Default wall-clock limit for each auxiliary reachability probe.
+///
+/// An authored gate may choose a longer or shorter timeout. When it does not,
+/// auxiliary metadata and language probes use the same finite limit as the
+/// host's `rustc -vV` probe.
+pub(super) const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Which captured output stream encountered a process error.
 pub use crate::process::Stream as ProcessStream;
 

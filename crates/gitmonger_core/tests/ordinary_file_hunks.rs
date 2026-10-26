@@ -6,8 +6,8 @@ use std::error::Error;
 use std::process::Command;
 
 use gitmonger_core::{
-    ApplyOptions, CacheMode, GateOptions, Hunk, Meta, Plan, Policy, Timestamps, Unit,
-    VerifyOptions, apply, check_repository, explain, hunks, model, undo, verify,
+    ApplyOptions, CacheMode, GateOptions, Hunk, HunkInfo, Meta, Plan, Policy, Timestamps, Unit,
+    VerifyOptions, model,
 };
 use gitmonger_fixtures::GitRepository;
 
@@ -39,7 +39,7 @@ fn rust_fixture() -> Result<(GitRepository, String, String), Box<dyn Error>> {
     Ok((repository, base, target))
 }
 
-fn plan(base: &str, target: &str, addresses: &[gitmonger_core::HunkInfo]) -> Plan {
+fn plan(base: &str, target: &str, addresses: &[HunkInfo]) -> Plan {
     assert_eq!(
         addresses.len(),
         2,
@@ -76,24 +76,20 @@ fn plan(base: &str, target: &str, addresses: &[gitmonger_core::HunkInfo]) -> Pla
 
 fn ordinary_plan_fixture() -> Result<(GitRepository, String, String, Plan), Box<dyn Error>> {
     let (repository, base, target) = rust_fixture()?;
-    let report = hunks(repository.path(), &target)?;
+    let report = gitmonger_core::hunks(repository.path(), &target)?;
     let path = report
         .paths
         .iter()
         .find(|path| path.path == "src/logic.rs")
         .ok_or_else(|| std::io::Error::other("ordinary Rust path missing from hunk report"))?;
-    Ok((
-        repository,
-        base.clone(),
-        target.clone(),
-        plan(&base, &target, &path.hunks),
-    ))
+    let plan = plan(&base, &target, &path.hunks);
+    Ok((repository, base, target, plan))
 }
 
 #[test]
 fn ordinary_hunks_check_explain_order_and_reject_bad_addresses() -> Result<(), Box<dyn Error>> {
     let (repository, _base, _target, plan) = ordinary_plan_fixture()?;
-    let report = hunks(repository.path(), &plan.meta.target)?;
+    let report = gitmonger_core::hunks(repository.path(), &plan.meta.target)?;
     let path = report
         .paths
         .iter()
@@ -105,7 +101,7 @@ fn ordinary_hunks_check_explain_order_and_reject_bad_addresses() -> Result<(), B
     let mut missing = plan.clone();
     missing.units.pop();
     assert!(
-        check_repository(repository.path(), &missing)?
+        gitmonger_core::check_repository(repository.path(), &missing)?
             .findings
             .iter()
             .any(|finding| finding.code == "coverage.missing")
@@ -114,7 +110,7 @@ fn ordinary_hunks_check_explain_order_and_reject_bad_addresses() -> Result<(), B
     let first_hunk = duplicate.units[0].hunks[0].clone();
     duplicate.units[0].hunks.push(first_hunk);
     assert!(
-        check_repository(repository.path(), &duplicate)?
+        gitmonger_core::check_repository(repository.path(), &duplicate)?
             .findings
             .iter()
             .any(|finding| finding.code == "coverage.duplicate")
@@ -122,15 +118,15 @@ fn ordinary_hunks_check_explain_order_and_reject_bad_addresses() -> Result<(), B
     let mut stale = plan.clone();
     stale.units[0].hunks[0].fingerprint = "00000000".to_owned();
     assert!(
-        check_repository(repository.path(), &stale)?
+        gitmonger_core::check_repository(repository.path(), &stale)?
             .findings
             .iter()
             .any(|finding| finding.code == "hunk.stale")
     );
 
-    let check = check_repository(repository.path(), &plan)?;
+    let check = gitmonger_core::check_repository(repository.path(), &plan)?;
     assert!(check.ok(), "{:?}", check.findings);
-    let explanation = explain(repository.path(), &plan)?;
+    let explanation = gitmonger_core::explain(repository.path(), &plan)?;
     assert_eq!(explanation.units.len(), 2);
     assert!(
         explanation.findings.is_empty(),
@@ -153,8 +149,8 @@ fn ordinary_hunks_check_explain_order_and_reject_bad_addresses() -> Result<(), B
 #[test]
 fn ordinary_hunk_apply_gates_provenance_verify_and_undo() -> Result<(), Box<dyn Error>> {
     let (repository, base, target, plan) = ordinary_plan_fixture()?;
-    let applied = apply(repository.path(), &plan, &gated_options())?;
-    assert!(applied.applied);
+    let applied = gitmonger_core::apply(repository.path(), &plan, &gated_options())?;
+    assert!(applied.applied, "{:?}", applied.findings);
     assert_eq!(applied.commits.len(), 2);
     assert_eq!(repository.head_oid()?, applied.head);
     assert_eq!(repository.tree_oid("HEAD")?, repository.tree_oid(&target)?);
@@ -163,11 +159,20 @@ fn ordinary_hunk_apply_gates_provenance_verify_and_undo() -> Result<(), Box<dyn 
         .ok_or_else(|| std::io::Error::other("apply report omitted gate evidence"))?;
     assert!(gate.restored);
     assert_eq!(gate.runs.len(), 4, "base, two units, and target baselines");
-    assert!(gate.runs.iter().all(|run| {
-        run.result
-            .as_ref()
-            .is_some_and(|result| result.status.success)
-    }));
+    let failed_runs: Vec<_> = gate
+        .runs
+        .iter()
+        .filter(|run| {
+            !run.result
+                .as_ref()
+                .is_some_and(|result| result.status.success)
+        })
+        .map(|run| (&run.stage, run.result.as_ref().map(|result| result.status)))
+        .collect();
+    assert!(
+        failed_runs.is_empty(),
+        "failed gate runs (stage, process status): {failed_runs:?}"
+    );
     assert_eq!(repository.git(&["status", "--porcelain"])?, "");
 
     for commit in &applied.commits {
@@ -178,7 +183,7 @@ fn ordinary_hunk_apply_gates_provenance_verify_and_undo() -> Result<(), Box<dyn 
         repository.git(&["show", &format!("refs/gitmonger/plans/{target}:plan.toml")])?;
     let stored = model::parse(&provenance, gitmonger_core::PlanFormat::Toml)?;
     assert_eq!(stored.units.len(), 2);
-    let verification = verify(
+    let verification = gitmonger_core::verify(
         repository.path(),
         &format!("{base}..{}", applied.head),
         &target,
@@ -193,7 +198,7 @@ fn ordinary_hunk_apply_gates_provenance_verify_and_undo() -> Result<(), Box<dyn 
         verification.findings
     );
 
-    let undone = undo(repository.path(), true)?;
+    let undone = gitmonger_core::undo(repository.path(), true)?;
     assert!(undone.applied);
     assert_eq!(repository.head_oid()?, target);
     assert_eq!(repository.tree_oid("HEAD")?, applied.tree);
@@ -247,7 +252,7 @@ fn ordinary_file_deletion_uses_indexed_address_and_rejects_line_sugar() -> Resul
     repository.add_all()?;
     let target = repository.commit_at("fixture: deletion target", 1_700_000_001)?;
 
-    let report = hunks(repository.path(), &target)?;
+    let report = gitmonger_core::hunks(repository.path(), &target)?;
     let path = report
         .paths
         .iter()
@@ -278,7 +283,7 @@ fn ordinary_file_deletion_uses_indexed_address_and_rejects_line_sugar() -> Resul
             }],
         }],
     };
-    assert!(check_repository(repository.path(), &plan)?.ok());
+    assert!(gitmonger_core::check_repository(repository.path(), &plan)?.ok());
 
     plan.units[0].hunks[0] = Hunk {
         path: "src/logic.rs".to_owned(),
@@ -287,7 +292,7 @@ fn ordinary_file_deletion_uses_indexed_address_and_rejects_line_sugar() -> Resul
         lines: Some("2-2".to_owned()),
     };
     assert!(
-        check_repository(repository.path(), &plan)?
+        gitmonger_core::check_repository(repository.path(), &plan)?
             .findings
             .iter()
             .any(|finding| finding.code == "hunk.unsupported")
@@ -298,7 +303,7 @@ fn ordinary_file_deletion_uses_indexed_address_and_rejects_line_sugar() -> Resul
 #[test]
 fn unselected_large_whole_path_does_not_block_hunk_plan_or_undo() -> Result<(), Box<dyn Error>> {
     let (repository, base, first_target) = rust_fixture()?;
-    let report = hunks(repository.path(), &first_target)?;
+    let report = gitmonger_core::hunks(repository.path(), &first_target)?;
     let addresses = &report
         .paths
         .iter()
@@ -327,9 +332,9 @@ fn unselected_large_whole_path_does_not_block_hunk_plan_or_undo() -> Result<(), 
         paths: vec!["large.dat".to_owned()],
         hunks: Vec::new(),
     });
-    let checked = check_repository(repository.path(), &plan)?;
+    let checked = gitmonger_core::check_repository(repository.path(), &plan)?;
     assert!(checked.ok(), "{:?}", checked.findings);
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -342,7 +347,7 @@ fn unselected_large_whole_path_does_not_block_hunk_plan_or_undo() -> Result<(), 
     let stored = repository.git(&["show", &format!("refs/gitmonger/plans/{target}:plan.toml")])?;
     let stored = model::parse(&stored, gitmonger_core::PlanFormat::Toml)?;
     assert_eq!(stored.units.len(), 3);
-    let undone = undo(repository.path(), true)?;
+    let undone = gitmonger_core::undo(repository.path(), true)?;
     assert!(undone.applied);
     assert_eq!(repository.head_oid()?, target);
     Ok(())

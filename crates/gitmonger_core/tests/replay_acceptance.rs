@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use gitmonger_core::{ApplyOptions, PlanFormat, apply, model};
-use gitmonger_fixtures::blob_fixture;
+use gitmonger_core::{ApplyOptions, PlanFormat, model};
 
 fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
     let mut result = BTreeMap::new();
@@ -16,7 +15,8 @@ fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
         if entry.file_type()?.is_dir() {
             result.extend(files(&path)?);
         } else {
-            result.insert(path.clone(), fs::read(path)?);
+            let contents = fs::read(&path)?;
+            result.insert(path, contents);
         }
     }
     Ok(result)
@@ -24,13 +24,14 @@ fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
 
 #[test]
 fn dry_run_hashes_the_complete_reference_series_without_repository_writes() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let mut plan =
         model::parse(fixture.reference_plan(), PlanFormat::Toml).expect("reference plan");
     plan.policy.sign = Some(false);
     let before = files(repository.path()).expect("before state");
-    let report = apply(repository.path(), &plan, &ApplyOptions::default()).expect("dry run");
+    let report = gitmonger_core::apply::apply(repository.path(), &plan, &ApplyOptions::default())
+        .expect("dry run");
     assert!(!report.applied);
     assert!(report.unsigned_preview);
     assert_eq!(report.commits.len(), 68);
@@ -43,7 +44,7 @@ fn dry_run_hashes_the_complete_reference_series_without_repository_writes() {
 
 #[test]
 fn reference_series_publishes_only_after_tree_identity_and_keeps_provenance() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let mut plan =
         model::parse(fixture.reference_plan(), PlanFormat::Toml).expect("reference plan");
@@ -52,7 +53,7 @@ fn reference_series_publishes_only_after_tree_identity_and_keeps_provenance() {
     let target_tree = repository
         .git(&["rev-parse", "HEAD^{tree}"])
         .expect("source tree");
-    let report = apply(
+    let report = gitmonger_core::apply::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -93,13 +94,13 @@ fn reference_series_publishes_only_after_tree_identity_and_keeps_provenance() {
 
 #[test]
 fn invalid_plan_fails_before_writing_any_repository_file() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let mut plan =
         model::parse(fixture.reference_plan(), PlanFormat::Toml).expect("reference plan");
     plan.units.pop();
     let before = files(repository.path()).expect("before state");
-    let error = apply(
+    let error = gitmonger_core::apply::apply(
         repository.path(),
         &plan,
         &ApplyOptions {

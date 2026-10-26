@@ -10,16 +10,20 @@
 //! exposes them, the process start time, the boot ID and the host name. A lock
 //! whose owner provably exited can be removed with [`remove_stale_lock`]; one
 //! whose owner is running, or cannot be checked, cannot.
+//!
+//! A stable sibling guard file serializes every lock-file creation, removal
+//! and release. It is retained after use so waiters and linked worktrees lock
+//! the same filesystem object.
 
-use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::limits::MAX_LOCK_PAYLOAD_BYTES;
+use crate::limits::{MAX_GIT_STDERR_BYTES, MAX_LOCK_PAYLOAD_BYTES};
 use crate::write::{BackendError, Storage, Writer};
 
 const LOCK_FILE: &str = "gitmonger-gate.lock";
+const COORDINATION_FILE: &str = "gitmonger-gate.lock.guard";
 const PAYLOAD_HEADER: &str = "gitmonger operation lock v1";
 
 /// Identity of the process that took an operation lock.
@@ -79,7 +83,23 @@ impl OperationLock {
     /// Returns `repo.gate_lock` when another operation holds the lock or the
     /// lock file cannot be written.
     pub(crate) fn acquire(common_dir: &Path) -> Result<Self, BackendError> {
+        use std::io::Write as _;
+
         let path = common_dir.join(LOCK_FILE);
+        let _coordination = coordination_try_lock(common_dir).map_err(|error| {
+            if error.kind() == ErrorKind::WouldBlock {
+                lock_error(format!(
+                    "operation lock `{}` is held{}; run `gitmonger unlock` to inspect it",
+                    path.display(),
+                    describe_holder(common_dir)
+                ))
+            } else {
+                lock_error(format!(
+                    "could not coordinate operation lock `{}`: {error}",
+                    path.display()
+                ))
+            }
+        })?;
         let payload = encode(&current_owner());
         let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
             Ok(file) => file,
@@ -121,6 +141,20 @@ impl OperationLock {
     /// lock stays until `gitmonger unlock --apply` removes it after this
     /// process exits.
     fn release_with(&self, remove: impl FnOnce(&Path) -> std::io::Result<()>) {
+        let Some(common_dir) = self.path.parent() else {
+            return;
+        };
+        let _coordination = match coordination_lock(common_dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "could not coordinate operation lock release"
+                );
+                return;
+            }
+        };
         if !read_payload(&self.path).is_ok_and(|payload| payload == self.payload) {
             return;
         }
@@ -161,6 +195,27 @@ impl Writer {
         OperationLock::acquire(&self.common_dir())
     }
 
+    /// Return whether the operation lock and its coordination guard are absent.
+    ///
+    /// This read-only result is a conservative hint for callers deciding whether
+    /// they can do validation before the first persistent operation bootstraps
+    /// the stable guard file. Existing entries, including symlinks, and metadata
+    /// errors return `false`. The result can become stale immediately; callers
+    /// must still acquire the operation lock and repeat validation under it
+    /// before writing.
+    #[must_use]
+    pub fn operation_lock_files_absent(&self) -> bool {
+        fn is_missing(path: &Path) -> bool {
+            matches!(
+                std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == ErrorKind::NotFound
+            )
+        }
+
+        let common_dir = self.common_dir();
+        is_missing(&common_dir.join(LOCK_FILE)) && is_missing(&common_dir.join(COORDINATION_FILE))
+    }
+
     /// Return the operation lock file's path in this repository.
     #[must_use]
     pub fn operation_lock_path(&self) -> PathBuf {
@@ -199,7 +254,13 @@ pub fn inspect_lock(common_dir: &Path) -> Result<Option<LockInspection>, Backend
                 "the lock records no owner (an older release or an interrupted write)".to_owned(),
             )
         },
-        owner_state,
+        |owner| {
+            owner_state_with_namespace(
+                owner,
+                payload_pid_namespace(&payload).as_deref(),
+                process_start_ticks,
+            )
+        },
     );
     Ok(Some(LockInspection {
         path,
@@ -211,31 +272,32 @@ pub fn inspect_lock(common_dir: &Path) -> Result<Option<LockInspection>, Backend
 
 /// Remove an inspected lock whose owner provably exited.
 ///
-/// The file is removed only while it still holds the inspected payload, so a
-/// lock taken by a new operation after the inspection is left alone.
+/// The file is removed under the repository's coordination lock only while it
+/// still holds the inspected payload and its owner is still proven exited.
+/// Acquisitions and guard releases use the same coordination lock.
 ///
 /// # Errors
 ///
 /// Returns `repo.gate_lock` when the owner is running or its liveness is
 /// unknown, when the lock changed since the inspection, or on an I/O failure.
 pub fn remove_stale_lock(inspection: &LockInspection) -> Result<(), BackendError> {
+    remove_stale_lock_with(inspection, |_| {})
+}
+
+fn remove_stale_lock_with(
+    inspection: &LockInspection,
+    before_remove: impl FnOnce(&Path),
+) -> Result<(), BackendError> {
     let path = &inspection.path;
-    match &inspection.state {
-        OwnerState::Exited(_) => {}
-        OwnerState::Running => {
-            return Err(lock_error(format!(
-                "refusing to remove operation lock `{}`: its owner is still running",
-                path.display()
-            )));
-        }
-        OwnerState::Unknown(reason) => {
-            return Err(lock_error(format!(
-                "refusing to remove operation lock `{}`: {reason}; confirm that no gitmonger \
-                 process uses this repository, then delete the file",
-                path.display()
-            )));
-        }
-    }
+    let common_dir = path
+        .parent()
+        .ok_or_else(|| lock_error(format!("operation lock `{}` has no parent", path.display())))?;
+    let _coordination = coordination_lock(common_dir).map_err(|error| {
+        lock_error(format!(
+            "could not coordinate operation lock `{}` removal: {error}",
+            path.display()
+        ))
+    })?;
     match read_payload(path) {
         Ok(current) if current == inspection.payload => {}
         Ok(_) => {
@@ -252,6 +314,33 @@ pub fn remove_stale_lock(inspection: &LockInspection) -> Result<(), BackendError
             )));
         }
     }
+    let owner = decode(&inspection.payload).ok_or_else(|| {
+        lock_error(format!(
+            "operation lock `{}` no longer has a recognised owner; inspect it again",
+            path.display()
+        ))
+    })?;
+    match owner_state_with_namespace(
+        &owner,
+        payload_pid_namespace(&inspection.payload).as_deref(),
+        process_start_ticks,
+    ) {
+        OwnerState::Exited(_) => {}
+        OwnerState::Running => {
+            return Err(lock_error(format!(
+                "refusing to remove operation lock `{}`: its owner is still running",
+                path.display()
+            )));
+        }
+        OwnerState::Unknown(reason) => {
+            return Err(lock_error(format!(
+                "refusing to remove operation lock `{}`: {reason}; confirm that no gitmonger \
+                 process uses this repository, then delete the file",
+                path.display()
+            )));
+        }
+    }
+    before_remove(path);
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -260,6 +349,38 @@ pub fn remove_stale_lock(inspection: &LockInspection) -> Result<(), BackendError
             path.display()
         ))),
     }
+}
+
+struct CoordinationLock(File);
+
+impl Drop for CoordinationLock {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "could not unlock operation-lock coordination guard");
+        }
+    }
+}
+
+fn coordination_lock(common_dir: &Path) -> std::io::Result<CoordinationLock> {
+    let file = coordination_file(common_dir)?;
+    file.lock()?;
+    Ok(CoordinationLock(file))
+}
+
+fn coordination_try_lock(common_dir: &Path) -> std::io::Result<CoordinationLock> {
+    let file = coordination_file(common_dir)?;
+    file.try_lock()?;
+    Ok(CoordinationLock(file))
+}
+
+fn coordination_file(common_dir: &Path) -> std::io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(common_dir.join(COORDINATION_FILE))?;
+    Ok(file)
 }
 
 fn lock_error(message: String) -> BackendError {
@@ -288,6 +409,8 @@ fn describe_holder(common_dir: &Path) -> String {
 }
 
 fn read_payload(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
     let mut payload = Vec::new();
     File::open(path)?
         .take(MAX_LOCK_PAYLOAD_BYTES)
@@ -299,13 +422,15 @@ fn current_owner() -> LockOwner {
     let pid = std::process::id();
     LockOwner {
         pid,
-        start_ticks: process_start_ticks(pid),
+        start_ticks: process_start_ticks(pid).ok().flatten(),
         boot_id: proc_text("/proc/sys/kernel/random/boot_id"),
         host: proc_text("/proc/sys/kernel/hostname"),
     }
 }
 
 fn encode(owner: &LockOwner) -> Vec<u8> {
+    use std::fmt::Write as _;
+
     let mut text = format!("{PAYLOAD_HEADER}\npid {}\n", owner.pid);
     if let Some(ticks) = owner.start_ticks {
         let _ = writeln!(text, "start_ticks {ticks}");
@@ -315,6 +440,9 @@ fn encode(owner: &LockOwner) -> Vec<u8> {
     }
     if let Some(host) = &owner.host {
         let _ = writeln!(text, "host {host}");
+    }
+    if let Some(namespace) = current_pid_namespace() {
+        let _ = writeln!(text, "pid_namespace {namespace}");
     }
     text.into_bytes()
 }
@@ -346,7 +474,28 @@ fn decode(payload: &[u8]) -> Option<LockOwner> {
     Some(owner)
 }
 
+#[cfg(test)]
 fn owner_state(owner: &LockOwner) -> OwnerState {
+    owner_state_with_namespace(
+        owner,
+        current_pid_namespace().as_deref(),
+        process_start_ticks,
+    )
+}
+
+#[cfg(test)]
+fn owner_state_with(
+    owner: &LockOwner,
+    process_start: impl FnOnce(u32) -> Result<Option<u64>, ()>,
+) -> OwnerState {
+    owner_state_with_namespace(owner, current_pid_namespace().as_deref(), process_start)
+}
+
+fn owner_state_with_namespace(
+    owner: &LockOwner,
+    recorded_namespace: Option<&str>,
+    process_start: impl FnOnce(u32) -> Result<Option<u64>, ()>,
+) -> OwnerState {
     let here = current_owner();
     if here.start_ticks.is_none() || here.host.is_none() || here.boot_id.is_none() {
         return OwnerState::Unknown(
@@ -360,19 +509,96 @@ fn owner_state(owner: &LockOwner) -> OwnerState {
         ));
     }
     if owner.boot_id.is_some() && owner.boot_id != here.boot_id {
-        return OwnerState::Exited("the host rebooted since the lock was taken".to_owned());
+        return OwnerState::Unknown(
+            "the lock records a different boot ID, but shared storage may belong to another host"
+                .to_owned(),
+        );
+    }
+    if owner.boot_id.is_none() || owner.host.is_none() {
+        return OwnerState::Unknown("the lock records no complete host identity".to_owned());
+    }
+    if owner.pid == 0 {
+        return OwnerState::Unknown("the lock records an invalid process ID".to_owned());
+    }
+    let Some(current_namespace) = current_pid_namespace() else {
+        return OwnerState::Unknown(
+            "the current process namespace cannot be identified".to_owned(),
+        );
+    };
+    if recorded_namespace != Some(current_namespace.as_str()) {
+        return OwnerState::Unknown("the lock records no matching process namespace".to_owned());
     }
     let Some(recorded) = owner.start_ticks else {
         return OwnerState::Unknown("the lock records no process start time".to_owned());
     };
-    match process_start_ticks(owner.pid) {
-        None => OwnerState::Exited(format!("process {} no longer exists", owner.pid)),
-        Some(ticks) if ticks != recorded => OwnerState::Exited(format!(
+    match process_start(owner.pid) {
+        Ok(None) if proc_mount_hides_missing_pids() => {
+            OwnerState::Unknown("the proc mount can hide live process IDs".to_owned())
+        }
+        Ok(None) => OwnerState::Exited(format!("process {} no longer exists", owner.pid)),
+        Err(()) => OwnerState::Unknown(format!(
+            "could not read or parse process {} identity",
+            owner.pid
+        )),
+        Ok(Some(ticks)) if ticks != recorded => OwnerState::Exited(format!(
             "process ID {} now belongs to a later process",
             owner.pid
         )),
-        Some(_) => OwnerState::Running,
+        Ok(Some(_)) => OwnerState::Running,
     }
+}
+
+fn current_pid_namespace() -> Option<String> {
+    std::fs::read_link("/proc/self/ns/pid")
+        .ok()?
+        .to_str()
+        .map(str::to_owned)
+}
+
+fn payload_pid_namespace(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    text.lines().find_map(|line| {
+        let (key, value) = line.split_once(' ')?;
+        (key == "pid_namespace" && !value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+fn proc_mount_hides_missing_pids() -> bool {
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    let read = match File::open("/proc/mounts") {
+        Ok(file) => file
+            .take((MAX_GIT_STDERR_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut bytes),
+        Err(_) => return true,
+    };
+    if read.is_err() || bytes.len() > MAX_GIT_STDERR_BYTES {
+        return true;
+    }
+    let Ok(mounts) = std::str::from_utf8(&bytes) else {
+        return true;
+    };
+    proc_mount_hides_missing_pids_in(mounts)
+}
+
+fn proc_mount_hides_missing_pids_in(mounts: &str) -> bool {
+    let Some(options) = mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let _source = fields.next()?;
+        let mount_point = fields.next()?;
+        let file_system = fields.next()?;
+        let options = fields.next()?;
+        (mount_point == "/proc" && file_system == "proc").then_some(options)
+    }) else {
+        return true;
+    };
+    options.split(',').any(|option| {
+        option == "hidepid"
+            || option
+                .strip_prefix("hidepid=")
+                .is_some_and(|value| value != "0")
+    })
 }
 
 fn proc_text(path: &str) -> Option<String> {
@@ -383,10 +609,27 @@ fn proc_text(path: &str) -> Option<String> {
 
 /// Field 22 of `/proc/<pid>/stat`, counted after the parenthesised command
 /// name, which may itself contain spaces and parentheses.
-fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (_, fields) = stat.rsplit_once(')')?;
-    fields.split_whitespace().nth(19)?.parse().ok()
+fn process_start_ticks(pid: u32) -> Result<Option<u64>, ()> {
+    process_start_ticks_with(pid, |path| std::fs::read_to_string(path))
+}
+
+fn process_start_ticks_with(
+    pid: u32,
+    mut read: impl FnMut(&str) -> std::io::Result<String>,
+) -> Result<Option<u64>, ()> {
+    let stat = match read(&format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let (_, fields) = stat.rsplit_once(')').ok_or(())?;
+    fields
+        .split_whitespace()
+        .nth(19)
+        .ok_or(())?
+        .parse()
+        .map(Some)
+        .map_err(|_| ())
 }
 
 #[cfg(test)]
@@ -397,7 +640,7 @@ mod tests {
 
     use super::{
         LockOwner, OwnerState, Writer, decode, encode, inspect_lock, owner_state,
-        process_start_ticks, remove_stale_lock,
+        process_start_ticks, process_start_ticks_with, remove_stale_lock, remove_stale_lock_with,
     };
     use crate::{BackendError, Storage};
 
@@ -459,6 +702,60 @@ mod tests {
             Ok(())
         })();
         result.expect("operation lock fixture");
+    }
+
+    #[test]
+    fn operation_lock_files_absent_is_conservative() {
+        let result = (|| -> Result {
+            let repository = GitRepository::new()?;
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            assert!(writer.operation_lock_files_absent());
+
+            let lock_path = writer.operation_lock_path();
+            let guard_path = lock_path.with_file_name(super::COORDINATION_FILE);
+            std::fs::write(&guard_path, b"")?;
+            assert!(!writer.operation_lock_files_absent());
+            std::fs::remove_file(&guard_path)?;
+
+            // Older releases can leave an owner lock without the stable guard.
+            // An unrecognized payload remains an existing owner entry.
+            std::fs::write(&lock_path, b"legacy or malformed lock")?;
+            assert!(!writer.operation_lock_files_absent());
+            std::fs::remove_file(&lock_path)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::symlink;
+
+                let missing_target = repository.path().join("missing-symlink-target");
+                symlink(&missing_target, &lock_path)?;
+                assert!(!writer.operation_lock_files_absent());
+            }
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn coordination_release_unlocks_a_cloned_file_handle() {
+        let result = (|| -> Result {
+            let common_dir = tempfile::tempdir()?;
+            let held = super::coordination_try_lock(common_dir.path())?;
+            let inherited = held.0.try_clone()?;
+
+            assert!(matches!(
+                super::coordination_try_lock(common_dir.path()),
+                Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+
+            drop(held);
+            let replacement = super::coordination_try_lock(common_dir.path())
+                .expect("dropping the lock guard must unlock cloned file handles");
+            drop(replacement);
+            drop(inherited);
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]
@@ -563,7 +860,7 @@ mod tests {
             boot_id: Some("another-boot".to_owned()),
             ..here.clone()
         };
-        assert!(matches!(owner_state(&rebooted), OwnerState::Exited(_)));
+        assert!(matches!(owner_state(&rebooted), OwnerState::Unknown(_)));
         let reused = LockOwner {
             start_ticks: here.start_ticks.map(|ticks| ticks + 1),
             ..here.clone()
@@ -579,9 +876,120 @@ mod tests {
             .expect("spawn true");
         let pid = child.id();
         child.wait().expect("wait for true");
-        assert_eq!(process_start_ticks(pid), None, "reaped child still listed");
+        assert_eq!(
+            process_start_ticks(pid),
+            Ok(None),
+            "reaped child still listed"
+        );
         let gone = LockOwner { pid, ..here };
         assert!(matches!(owner_state(&gone), OwnerState::Exited(_)));
+    }
+
+    #[test]
+    fn proc_read_and_parse_failures_are_unknown() {
+        let denied = process_start_ticks_with(42, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert_eq!(denied, Err(()));
+        let malformed = process_start_ticks_with(42, |_| Ok("not a stat record".to_owned()));
+        assert_eq!(malformed, Err(()));
+        let missing = process_start_ticks_with(42, |_| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert_eq!(missing, Ok(None));
+        assert!(super::proc_mount_hides_missing_pids_in(
+            "proc /proc proc rw,relatime,hidepid=2 0 0\n"
+        ));
+        assert!(super::proc_mount_hides_missing_pids_in(
+            "proc /proc proc rw,relatime,hidepid=1 0 0\n"
+        ));
+        assert!(super::proc_mount_hides_missing_pids_in(
+            "proc /proc proc rw,relatime,hidepid=future 0 0\n"
+        ));
+        assert!(!super::proc_mount_hides_missing_pids_in(
+            "proc /proc proc rw 0 0\n"
+        ));
+        assert!(super::proc_mount_hides_missing_pids_in(""));
+        assert!(super::proc_mount_hides_missing_pids_in(&format!(
+            "{}x",
+            " ".repeat(crate::limits::MAX_GIT_STDERR_BYTES)
+        )));
+
+        let current = this_process();
+        let Some(_) = current.start_ticks else {
+            return;
+        };
+        let owner = LockOwner { pid: 42, ..current };
+        assert!(matches!(
+            super::owner_state_with(&owner, |_| Err(())),
+            OwnerState::Unknown(_)
+        ));
+        assert!(matches!(
+            super::owner_state_with_namespace(&owner, Some("pid:[different]"), |_| Ok(None)),
+            OwnerState::Unknown(_)
+        ));
+    }
+
+    #[test]
+    fn stale_removal_and_reacquisition_are_serialized() {
+        let result = (|| -> Result {
+            let repository = GitRepository::new()?;
+            let writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let mut old = writer.acquire_operation_lock()?;
+            let path = writer.operation_lock_path();
+
+            let here = this_process();
+            let mut child = std::process::Command::new("true").spawn()?;
+            let pid = child.id();
+            child.wait()?;
+            let stale_payload = encode(&LockOwner { pid, ..here });
+            std::fs::write(&path, &stale_payload)?;
+            old.payload = stale_payload;
+            let stale =
+                inspect_lock(&repository.path().join(".git"))?.expect("stale lock is visible");
+            assert!(matches!(stale.state, OwnerState::Exited(_)));
+
+            let common_dir = path.parent().expect("lock parent").to_owned();
+            let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
+            let (released_tx, released_rx) = std::sync::mpsc::channel();
+            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+            let replacement_writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let replacer = std::thread::spawn(move || {
+                let blocked = match super::coordination_try_lock(&common_dir) {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+                    Ok(lock) => {
+                        drop(lock);
+                        false
+                    }
+                    Err(_) => false,
+                };
+                attempted_tx.send(blocked).expect("attempt receiver");
+                drop(old);
+                released_tx.send(()).expect("release receiver");
+                let replacement = replacement_writer
+                    .acquire_operation_lock()
+                    .expect("replacement acquisition");
+                acquired_tx.send(replacement).expect("acquisition receiver");
+            });
+
+            let outcome = remove_stale_lock_with(&stale, |_| {
+                assert!(
+                    attempted_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("replacer reached the coordination lock"),
+                    "replacer was not blocked by the stale-removal coordination lock"
+                );
+            });
+            outcome?;
+            released_rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            let replacement = acquired_rx.recv_timeout(std::time::Duration::from_secs(5))?;
+            replacer.join().map_err(|_| "replacer thread panicked")?;
+            assert!(path.is_file(), "replacement lock must remain present");
+            drop(replacement);
+            assert!(!path.exists());
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]

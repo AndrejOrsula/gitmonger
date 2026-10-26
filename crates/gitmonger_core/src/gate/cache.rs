@@ -8,8 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::io;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -76,6 +75,37 @@ const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v3\0";
 /// Separator between the variables and the Cargo configuration files in the
 /// build-environment digest encoding.
 const CARGO_CONFIG_DOMAIN: &[u8] = b"gitmonger-gate-cargo-config-v1\0";
+
+/// Whether a direct Cargo gate supplies config or a working directory outside
+/// the files this module fingerprints. The contents of `--config PATH` can
+/// change while the gate argv stays the same, and `-C` changes Cargo's config
+/// search root, so these invocations cannot safely use notes.
+pub(super) fn has_cargo_config_override(argv: &[String]) -> bool {
+    let Some(program) = argv
+        .first()
+        .and_then(|program| Path::new(program).file_name())
+    else {
+        return false;
+    };
+    if !program.to_string_lossy().eq_ignore_ascii_case("cargo")
+        && !program.to_string_lossy().eq_ignore_ascii_case("cargo.exe")
+    {
+        return false;
+    }
+    for argument in argv.iter().skip(1) {
+        if argument == "--" {
+            break;
+        }
+        if argument == "--config"
+            || argument.starts_with("--config=")
+            || argument == "-C"
+            || argument.starts_with("-C")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// A versioned gate result stored in a tree-keyed repository note.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -213,8 +243,9 @@ pub enum FingerprintError {
 /// Fingerprint the toolchain and build environment that a gate started in
 /// `work_dir` inherits.
 ///
-/// The compiler is the one Cargo selects from the environment: `RUSTC`, else
-/// `CARGO_BUILD_RUSTC`, else `rustc` from `PATH`. It runs once per call as
+/// The compiler follows Cargo's precedence: `RUSTC`, `CARGO_BUILD_RUSTC`, the
+/// effective supported `build.rustc` config value, then `rustc` from `PATH`.
+/// It runs once per call as
 /// `<compiler> -vV`, directly and under the bounded supervisor: from
 /// `work_dir`, so a `rust-toolchain.toml` override applies as it does for the
 /// gate, with the inherited environment, a null standard input, a ten-second
@@ -229,7 +260,8 @@ pub enum FingerprintError {
 /// `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS` and C toolchain variables (see
 /// [`HostFingerprint::build_env_sha256`]) exceed 1 MiB together, or when a
 /// Cargo configuration file exists but cannot be read, exceeds 1 MiB, is not
-/// valid UTF-8 TOML or has a top-level `include` key. Callers must then treat
+/// valid UTF-8 TOML or has a top-level `include` key, or a configured compiler
+/// cannot be resolved accurately. Callers must then treat
 /// every note as a cache miss. A compiler that is not installed is not an
 /// error: all three compiler fields read `absent`, so notes recorded without
 /// a compiler match only while it stays absent.
@@ -251,23 +283,27 @@ pub(crate) fn fingerprint_host(
         reason: error.to_string(),
     };
     let selected = build_env_variables(variables)?;
+    let canonical_work_dir = work_dir.canonicalize().map_err(environment)?;
     let cargo_home = build_env_value(&selected, "CARGO_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .or_else(|| home_dir.map(|home| home.join(".cargo")))
-        .map(std::path::absolute)
-        .transpose()
-        .map_err(environment)?;
+        .map(|home| {
+            if home.is_absolute() {
+                home
+            } else {
+                canonical_work_dir.join(home)
+            }
+        });
     // Cargo searches from its physical working directory, so resolve
     // symbolic links in `work_dir` the way `getcwd` does.
-    let configs = cargo_config_digests(
-        &work_dir.canonicalize().map_err(environment)?,
-        cargo_home.as_deref(),
-    )?;
+    let configs = cargo_config_digests(&canonical_work_dir, cargo_home.as_deref())?;
+    let configured_rustc = cargo_config_rustc(&configs)?;
     let build_env_sha256 = build_env_digest(&selected, &configs)?;
     let program = rustc_program(
         build_env_value(&selected, "RUSTC"),
         build_env_value(&selected, "CARGO_BUILD_RUSTC"),
+        configured_rustc,
     );
     let (rustc_release, rustc_commit_hash, rustc_host) =
         probe_rustc(work_dir, &program, RUSTC_PROBE_TIMEOUT)?;
@@ -279,12 +315,127 @@ pub(crate) fn fingerprint_host(
     })
 }
 
-fn rustc_program(rustc: Option<OsString>, cargo_build_rustc: Option<OsString>) -> OsString {
-    [rustc, cargo_build_rustc]
+fn rustc_program(
+    rustc: Option<OsString>,
+    cargo_build_rustc: Option<OsString>,
+    configured_rustc: Option<OsString>,
+) -> OsString {
+    [rustc, cargo_build_rustc, configured_rustc]
         .into_iter()
         .flatten()
         .find(|program| !program.is_empty())
         .unwrap_or_else(|| OsString::from("rustc"))
+}
+
+/// Return Cargo's effective `build.rustc` setting from the supported config
+/// files. `config` overrides `config.toml` in one directory; the nearest
+/// directory overrides its parents, and Cargo home is last. Invalid setting
+/// shapes or relative paths with directory components cannot be resolved
+/// reliably here, so disable caching rather than probe a different compiler.
+fn cargo_config_rustc(configs: &[(PathBuf, String)]) -> Result<Option<OsString>, FingerprintError> {
+    let failure = |path: &Path, reason: String| FingerprintError::CargoConfig {
+        path: path.display().to_string(),
+        reason,
+    };
+    let mut directories = Vec::<PathBuf>::new();
+    for (path, _) in configs {
+        let Some(directory) = path.parent() else {
+            return Err(failure(path, "has no parent directory".to_owned()));
+        };
+        if !directories.iter().any(|known| known == directory) {
+            directories
+                .try_reserve(1)
+                .map_err(|_| FingerprintError::Environment {
+                    reason: "could not reserve the Cargo configuration list".to_owned(),
+                })?;
+            directories.push(directory.to_path_buf());
+        }
+    }
+    for directory in directories {
+        let selected = ["config", "config.toml"]
+            .into_iter()
+            .map(|name| directory.join(name))
+            .find_map(|path| {
+                configs
+                    .iter()
+                    .find(|(known, _)| known == &path)
+                    .map(|(_, digest)| (path, digest))
+            });
+        let Some((path, expected_digest)) = selected else {
+            continue;
+        };
+        let contents = read_cargo_config(&path)?;
+        let actual_digest = gitmonger_vcs::hash::sha256([contents.as_bytes()])
+            .map_err(|error| failure(&path, format!("could not verify its contents: {error}")))?;
+        if actual_digest != *expected_digest {
+            return Err(failure(
+                &path,
+                "changed while the compiler fingerprint was being built".to_owned(),
+            ));
+        }
+        let value = toml::from_str::<toml::Value>(&contents)
+            .map_err(|error| failure(&path, format!("is not valid TOML: {}", error.message())))?;
+        let Some(build) = value.get("build") else {
+            continue;
+        };
+        let Some(build) = build.as_table() else {
+            return Err(failure(&path, "`build` is not a table".to_owned()));
+        };
+        let Some(rustc) = build.get("rustc") else {
+            continue;
+        };
+        let Some(rustc) = rustc.as_str() else {
+            return Err(failure(&path, "`build.rustc` is not a string".to_owned()));
+        };
+        if rustc.is_empty() || rustc.contains('\0') {
+            return Err(failure(
+                &path,
+                "`build.rustc` is empty or invalid".to_owned(),
+            ));
+        }
+        let executable = Path::new(rustc);
+        if !executable.is_absolute() && executable.components().count() > 1 {
+            return Err(failure(
+                &path,
+                "relative `build.rustc` paths with directory components are not resolved"
+                    .to_owned(),
+            ));
+        }
+        return Ok(Some(OsString::from(rustc)));
+    }
+    Ok(None)
+}
+
+fn read_cargo_config(path: &Path) -> Result<String, FingerprintError> {
+    let failure = |reason: String| FingerprintError::CargoConfig {
+        path: path.display().to_string(),
+        reason,
+    };
+    let file = std::fs::File::open(path).map_err(|error| failure(error.to_string()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| failure(error.to_string()))?;
+    if metadata.len() > MAX_CARGO_CONFIG_BYTES {
+        return Err(failure(format!(
+            "larger than {MAX_CARGO_CONFIG_BYTES} bytes"
+        )));
+    }
+    let mut contents = Vec::new();
+    contents
+        .try_reserve_exact(
+            usize::try_from(metadata.len())
+                .map_err(|_| failure(format!("larger than {MAX_CARGO_CONFIG_BYTES} bytes")))?,
+        )
+        .map_err(|error| failure(error.to_string()))?;
+    file.take(MAX_CARGO_CONFIG_BYTES.saturating_add(1))
+        .read_to_end(&mut contents)
+        .map_err(|error| failure(error.to_string()))?;
+    if u64::try_from(contents.len()).map_or(true, |length| length > MAX_CARGO_CONFIG_BYTES) {
+        return Err(failure(format!(
+            "larger than {MAX_CARGO_CONFIG_BYTES} bytes"
+        )));
+    }
+    String::from_utf8(contents).map_err(|error| failure(format!("is not UTF-8: {error}")))
 }
 
 /// Run `<program> -vV` from `work_dir` and return the values of its
@@ -915,8 +1066,8 @@ mod tests {
     use super::{
         CACHE_VERSION, FingerprintError, HostFingerprint, MAX_BUILD_ENV_BYTES,
         MAX_CARGO_CONFIG_BYTES, MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES, SourceEvidence,
-        build_env_digest, build_env_variables, cargo_config_digests, decode, encode,
-        fingerprint_host, new, parse_rustc_version, rustc_program, valid_hash,
+        build_env_digest, build_env_variables, cargo_config_digests, cargo_config_rustc, decode,
+        encode, fingerprint_host, new, parse_rustc_version, rustc_program, valid_hash,
     };
     use crate::gate::process::{MAX_CAPTURE_BYTES, ProcessResult, ProcessStatus};
 
@@ -991,10 +1142,11 @@ mod tests {
             .is_none())
         );
 
-        let mut unknown_version = serde_json::to_value(&entry).unwrap_or_default();
-        if let Some(object) = unknown_version.as_object_mut() {
-            object.insert("version".to_owned(), serde_json::json!(CACHE_VERSION + 1));
-        }
+        let mut unknown_version = serde_json::to_value(&entry).expect("entry serializes");
+        let object = unknown_version
+            .as_object_mut()
+            .expect("serialized entry is a JSON object");
+        object.insert("version".to_owned(), serde_json::json!(CACHE_VERSION + 1));
         let bytes = serde_json::to_vec(&unknown_version);
         assert!(bytes.is_ok());
         assert!(
@@ -1014,10 +1166,11 @@ mod tests {
             result(success_status()),
             vec![evidence()],
         );
-        let mut value = serde_json::to_value(entry).unwrap_or_default();
-        if let Some(object) = value.as_object_mut() {
-            object.insert("version".to_owned(), serde_json::json!(1));
-        }
+        let mut value = serde_json::to_value(entry).expect("entry serializes");
+        let object = value
+            .as_object_mut()
+            .expect("serialized entry is a JSON object");
+        object.insert("version".to_owned(), serde_json::json!(1));
         let bytes = serde_json::to_vec(&value);
         assert!(bytes.is_ok());
         assert!(
@@ -1423,6 +1576,24 @@ mod tests {
             2,
             "without a Cargo home only the ancestors count"
         );
+    }
+
+    #[test]
+    fn relative_cargo_home_is_resolved_from_the_gate_work_dir() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let work_dir = root.path().join("repository");
+        let cargo_home = work_dir.join("relative-cargo-home");
+        std::fs::create_dir_all(&work_dir).expect("work directory");
+        let variables = variables(&[("CARGO_HOME", "relative-cargo-home")]);
+        let before = fingerprint_host(&work_dir, variables.clone(), None)
+            .expect("fingerprint without relative Cargo home config");
+
+        std::fs::create_dir_all(&cargo_home).expect("relative Cargo home");
+        std::fs::write(cargo_home.join("config.toml"), "[build]\njobs = 2\n")
+            .expect("Cargo home config");
+        let after = fingerprint_host(&work_dir, variables, None)
+            .expect("fingerprint with relative Cargo home config");
+        assert_ne!(before.build_env_sha256, after.build_env_sha256);
     }
 
     #[test]
@@ -1882,10 +2053,150 @@ mod tests {
     fn compiler_follows_cargo_environment_precedence() {
         let rustc = Some(OsString::from("/opt/a/rustc"));
         let build = Some(OsString::from("/opt/b/rustc"));
-        assert_eq!(rustc_program(rustc.clone(), build.clone()), "/opt/a/rustc");
-        assert_eq!(rustc_program(None, build.clone()), "/opt/b/rustc");
-        assert_eq!(rustc_program(Some(OsString::new()), build), "/opt/b/rustc");
-        assert_eq!(rustc_program(None, None), "rustc");
+        let configured = Some(OsString::from("/opt/c/rustc"));
+        assert_eq!(
+            rustc_program(rustc.clone(), build.clone(), configured.clone()),
+            "/opt/a/rustc"
+        );
+        assert_eq!(
+            rustc_program(None, build.clone(), configured.clone()),
+            "/opt/b/rustc"
+        );
+        assert_eq!(
+            rustc_program(Some(OsString::new()), build, configured.clone()),
+            "/opt/b/rustc"
+        );
+        assert_eq!(rustc_program(None, None, configured), "/opt/c/rustc");
+        assert_eq!(rustc_program(None, None, None), "rustc");
+    }
+
+    #[test]
+    fn cargo_config_compiler_uses_nearest_directory_and_legacy_file_precedence() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let work_dir = root.path().join("project/crate");
+        let nearest = work_dir.join(".cargo");
+        let parent = root.path().join("project/.cargo");
+        std::fs::create_dir_all(&nearest).expect("nearest config directory");
+        std::fs::create_dir_all(&parent).expect("parent config directory");
+        std::fs::write(
+            parent.join("config.toml"),
+            "[build]\nrustc = \"parent-rustc\"\n",
+        )
+        .expect("parent config");
+        std::fs::write(
+            nearest.join("config.toml"),
+            "[build]\nrustc = \"toml-rustc\"\n",
+        )
+        .expect("nearest TOML config");
+        std::fs::write(
+            nearest.join("config"),
+            "[build]\nrustc = \"legacy-rustc\"\n",
+        )
+        .expect("nearest legacy config");
+        let configs = cargo_config_digests(&work_dir, None).expect("config digests");
+        assert_eq!(
+            cargo_config_rustc(&configs).expect("configured compiler"),
+            Some(OsString::from("legacy-rustc"))
+        );
+    }
+
+    #[test]
+    fn legacy_config_without_rustc_hides_same_directory_toml_config() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let work_dir = root.path().join("project/crate");
+        let nearest = work_dir.join(".cargo");
+        let parent = root.path().join("project/.cargo");
+        std::fs::create_dir_all(&nearest).expect("nearest config directory");
+        std::fs::create_dir_all(&parent).expect("parent config directory");
+        std::fs::write(nearest.join("config"), "[net]\noffline = true\n")
+            .expect("nearest legacy config");
+        std::fs::write(
+            nearest.join("config.toml"),
+            "[build]\nrustc = \"ignored-rustc\"\n",
+        )
+        .expect("ignored TOML config");
+        std::fs::write(
+            parent.join("config.toml"),
+            "[build]\nrustc = \"parent-rustc\"\n",
+        )
+        .expect("parent config");
+        let configs = cargo_config_digests(&work_dir, None).expect("config digests");
+        assert_eq!(
+            cargo_config_rustc(&configs).expect("configured compiler"),
+            Some(OsString::from("parent-rustc"))
+        );
+    }
+
+    #[test]
+    fn cargo_config_compiler_with_unresolved_relative_path_disables_fingerprint() {
+        let root = tempfile::tempdir().expect("temporary directory");
+        let config_dir = root.path().join(".cargo");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[build]\nrustc = \"tools/rustc\"\n",
+        )
+        .expect("config");
+        let configs = cargo_config_digests(root.path(), None).expect("config digests");
+        assert!(matches!(
+            cargo_config_rustc(&configs),
+            Err(FingerprintError::CargoConfig { reason, .. })
+                if reason.contains("relative `build.rustc` paths")
+        ));
+    }
+
+    #[test]
+    fn cargo_config_override_detection_stops_at_argument_separator() {
+        assert!(super::has_cargo_config_override(&[
+            "cargo".to_owned(),
+            "check".to_owned(),
+            "--config".to_owned(),
+            "settings.toml".to_owned(),
+        ]));
+        assert!(super::has_cargo_config_override(&[
+            "/usr/bin/cargo".to_owned(),
+            "--config=build.rustc=rustc".to_owned(),
+        ]));
+        assert!(!super::has_cargo_config_override(&[
+            "python3".to_owned(),
+            "--config".to_owned(),
+            "settings.toml".to_owned(),
+        ]));
+        assert!(!super::has_cargo_config_override(&[
+            "cargo".to_owned(),
+            "run".to_owned(),
+            "--".to_owned(),
+            "--config".to_owned(),
+        ]));
+        assert!(super::has_cargo_config_override(&[
+            "cargo".to_owned(),
+            "+nightly".to_owned(),
+            "--quiet".to_owned(),
+            "-C".to_owned(),
+            "nested".to_owned(),
+            "check".to_owned(),
+        ]));
+        assert!(super::has_cargo_config_override(&[
+            "cargo".to_owned(),
+            "+nightly".to_owned(),
+            "--locked".to_owned(),
+            "-Cnested".to_owned(),
+            "check".to_owned(),
+        ]));
+        assert!(!super::has_cargo_config_override(&[
+            "cargo".to_owned(),
+            "check".to_owned(),
+            "--".to_owned(),
+            "-Cnested".to_owned(),
+        ]));
+        assert!(!super::has_cargo_config_override(&[
+            "rustup".to_owned(),
+            "run".to_owned(),
+            "nightly".to_owned(),
+            "cargo".to_owned(),
+            "-C".to_owned(),
+            "nested".to_owned(),
+        ]));
     }
 
     #[cfg(unix)]

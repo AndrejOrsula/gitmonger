@@ -2,23 +2,29 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::{Finding, Severity};
 
 use super::cache::SourceEvidence;
+use super::languages::LanguageEvidence;
+use super::process::{self, ProcessResult};
+use super::rust::DepSnapshot;
 use super::{languages, rust};
 
 /// Evidence captured before an authored gate runs.
+#[must_use]
 #[derive(Debug)]
 pub struct ProbeBefore {
-    rust: Result<rust::DepSnapshot, String>,
+    rust: Result<DepSnapshot, String>,
 }
 
 /// Language evidence and diagnostics produced after a successful gate.
+#[must_use]
 #[derive(Debug)]
 pub struct ProbeOutcome {
     /// Raw output of failed auxiliary language probes.
-    pub results: Vec<super::process::ProcessResult>,
+    pub results: Vec<ProcessResult>,
     /// Source lists retained in the tree-keyed cache.
     pub evidence: Vec<SourceEvidence>,
     /// Unit-independent diagnostics; the coordinator attaches the unit.
@@ -26,9 +32,8 @@ pub struct ProbeOutcome {
 }
 
 /// Capture available language metadata before running the exact gate argv.
-#[must_use]
 pub fn capture_before(repository: &Path, argv: &[String]) -> ProbeBefore {
-    capture_before_with_target_dir(repository, argv, None, None)
+    capture_before_with_target_dir(repository, argv, None, None, process::DEFAULT_PROBE_TIMEOUT)
 }
 
 pub(super) fn capture_before_with_target_dir(
@@ -36,24 +41,40 @@ pub(super) fn capture_before_with_target_dir(
     argv: &[String],
     target_dir: Option<&Path>,
     unavailable_reason: Option<&str>,
+    timeout: Duration,
 ) -> ProbeBefore {
     ProbeBefore {
         rust: if let Some(reason) = unavailable_reason {
             Err(reason.to_owned())
         } else {
-            rust::capture_before_with_target_dir(repository, argv, target_dir)
+            rust::capture_before_with_target_dir(repository, argv, target_dir, timeout)
                 .map_err(|error| error.to_string())
         },
     }
 }
 
 /// Complete probes after a successful authored gate.
-#[must_use]
 pub fn finish(
     before: ProbeBefore,
     repository: &Path,
     argv: &[String],
     paths: &[String],
+) -> ProbeOutcome {
+    finish_with_timeout(
+        before,
+        repository,
+        argv,
+        paths,
+        process::DEFAULT_PROBE_TIMEOUT,
+    )
+}
+
+pub(super) fn finish_with_timeout(
+    before: ProbeBefore,
+    repository: &Path,
+    argv: &[String],
+    paths: &[String],
+    timeout: Duration,
 ) -> ProbeOutcome {
     let rust = before.rust.and_then(|snapshot| {
         snapshot
@@ -86,7 +107,7 @@ pub fn finish(
     if !python_paths.is_empty() {
         append_language(
             "python",
-            languages::probe_python(repository, &python_paths),
+            languages::probe_python_with_timeout(repository, &python_paths, timeout),
             &mut evidence,
             &mut failures,
             &mut results,
@@ -98,7 +119,7 @@ pub fn finish(
     {
         append_language(
             "typescript",
-            languages::probe_typescript(repository, argv),
+            languages::probe_typescript_with_timeout(repository, argv, timeout),
             &mut evidence,
             &mut failures,
             &mut results,
@@ -114,22 +135,24 @@ pub fn finish(
 
 fn append_language(
     language: &str,
-    result: languages::LanguageEvidence,
+    result: LanguageEvidence,
     evidence: &mut Vec<SourceEvidence>,
     findings: &mut Vec<Finding>,
-    results: &mut Vec<super::process::ProcessResult>,
+    results: &mut Vec<ProcessResult>,
 ) {
     for failure in result.failures {
         if let Some(result) = failure.result {
             results.push(result);
         }
-        findings.push(Finding {
-            code: "gate.failed".into(),
-            severity: Severity::Error,
-            path: failure.path,
-            unit: None,
-            message: failure.message,
-        });
+        if !failure.message.contains("probe timed out") {
+            findings.push(Finding {
+                code: "gate.failed".into(),
+                severity: Severity::Error,
+                path: failure.path,
+                unit: None,
+                message: failure.message,
+            });
+        }
     }
     evidence.push(SourceEvidence {
         language: language.into(),
@@ -188,6 +211,7 @@ pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn cache_evidence_is_checked_against_each_current_unit() {
@@ -228,5 +252,56 @@ mod tests {
         let findings = evaluate(&evidence, &["crates/a/src/lib.rs".into()]);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].code, "gate.unprobed");
+    }
+
+    #[test]
+    fn timed_out_language_probe_yields_only_incomplete_reachability_evidence() {
+        if gitmonger_fixtures::skip_without_host_tool(
+            "timed_out_language_probe_yields_only_incomplete_reachability_evidence",
+            &["python3", "python"],
+        ) {
+            return;
+        }
+        let repository = tempfile::tempdir().expect("temporary repository");
+        fs::write(repository.path().join("hang.py"), "while True: pass\n")
+            .expect("write hanging Python source");
+        let started = std::time::Instant::now();
+        let outcome = finish_with_timeout(
+            ProbeBefore {
+                rust: Err("no Rust probe".to_owned()),
+            },
+            repository.path(),
+            &[],
+            &["hang.py".to_owned()],
+            Duration::from_millis(100),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        assert_eq!(outcome.results.len(), 1);
+        assert!(
+            outcome.findings.iter().any(|finding| {
+                finding.code == "gate.unprobed"
+                    && finding.severity == Severity::Warn
+                    && finding.path.as_deref() == Some("hang.py")
+            }),
+            "{:?}",
+            outcome.findings
+        );
+        assert!(
+            outcome
+                .findings
+                .iter()
+                .all(|finding| finding.code != "gate.failed"),
+            "{:?}",
+            outcome.findings
+        );
+        assert!(outcome.evidence.iter().any(|record| {
+            record.language == "python"
+                && !record.complete
+                && record
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("timed out"))
+        }));
     }
 }

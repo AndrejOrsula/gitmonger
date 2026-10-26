@@ -1,8 +1,6 @@
 //! Repeated-text audits over stable line spans of the canonical hunk series.
 
-use super::{
-    CommitPathChange, Range, TextEdit, VcsBackend, VerifyError, read_entry_bytes, repeated_text,
-};
+use super::{CommitPathChange, Range, TextEdit, VcsBackend, VerifyError, repeated_text};
 use crate::limits::MAX_REPEATED_TEXT_PROOF_BYTES;
 
 #[derive(Clone, Copy, Debug)]
@@ -25,28 +23,36 @@ pub(super) fn audit_repeated_text<B: VcsBackend>(
     intermediate_limit: usize,
 ) -> Result<RepeatedAudit, VerifyError> {
     let base_line_count = gitmonger_vcs::line_count(base_bytes);
-    let mut scripts = Vec::new();
-    scripts
-        .try_reserve(changes.len())
-        .map_err(|error| allocation_error(&format!("stable hunk scripts: {error}")))?;
+    let mut scripts = empty_script_collection(changes.len(), MAX_REPEATED_TEXT_PROOF_BYTES)?;
+    let mut script_bytes = scripts
+        .capacity()
+        .checked_mul(size_of::<Vec<TextEdit>>())
+        .ok_or_else(|| script_budget_error(MAX_REPEATED_TEXT_PROOF_BYTES))?;
     for change in changes {
-        let before = read_entry_bytes(backend, change.before.as_ref(), intermediate_limit)?;
-        let after = read_entry_bytes(backend, change.after.as_ref(), intermediate_limit)?;
-        let edits = match gitmonger_vcs::line_edits(&before, &after) {
-            Ok(edits) => edits,
-            Err(gitmonger_vcs::DiffError::Binary) => {
+        let before = super::read_entry_bytes(backend, change.before.as_ref(), intermediate_limit)?;
+        let after = super::read_entry_bytes(backend, change.after.as_ref(), intermediate_limit)?;
+        match append_edit_script(
+            &mut scripts,
+            &mut script_bytes,
+            &before,
+            &after,
+            MAX_REPEATED_TEXT_PROOF_BYTES,
+        )? {
+            AppendScript::Added => {}
+            AppendScript::Binary => {
                 return Ok(RepeatedAudit {
                     overlap: true,
                     commit: Some(change.commit),
                 });
             }
-            Err(gitmonger_vcs::DiffError::Resources { message }) => {
-                return Err(VerifyError::Resources { message });
-            }
-        };
-        scripts.push(edits);
+        }
     }
-    let mut audit = audit_stable_scripts(base_line_count, &scripts)?;
+    let mut audit = audit_stable_scripts_with_budget(
+        base_line_count,
+        &scripts,
+        script_bytes,
+        MAX_REPEATED_TEXT_PROOF_BYTES,
+    )?;
     // Scripts omit commits that do not touch this path. Translate their local
     // ordinal before exposing it as a unit in the complete output range.
     audit.commit = audit
@@ -72,6 +78,75 @@ pub(super) fn audit_repeated_text<B: VcsBackend>(
     Ok(audit)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AppendScript {
+    Added,
+    Binary,
+}
+
+fn empty_script_collection(
+    script_count: usize,
+    budget: usize,
+) -> Result<Vec<Vec<TextEdit>>, VerifyError> {
+    let requested_bytes = script_count
+        .checked_mul(size_of::<Vec<TextEdit>>())
+        .ok_or_else(|| script_budget_error(budget))?;
+    if requested_bytes > budget {
+        return Err(script_budget_error(budget));
+    }
+    let mut scripts = Vec::new();
+    scripts.try_reserve_exact(script_count).map_err(|error| {
+        allocation_error(&format!("stable hunk scripts ({script_count}): {error}"))
+    })?;
+    if scripts
+        .capacity()
+        .checked_mul(size_of::<Vec<TextEdit>>())
+        .is_none_or(|bytes| bytes > budget)
+    {
+        return Err(script_budget_error(budget));
+    }
+    Ok(scripts)
+}
+
+fn append_edit_script(
+    scripts: &mut Vec<Vec<TextEdit>>,
+    retained_bytes: &mut usize,
+    before: &[u8],
+    after: &[u8],
+    budget: usize,
+) -> Result<AppendScript, VerifyError> {
+    if *retained_bytes > budget {
+        return Err(script_budget_error(budget));
+    }
+    let remaining = budget - *retained_bytes;
+    let edits = match gitmonger_vcs::diff::line_edits_with_budget(before, after, remaining) {
+        Ok(edits) => edits,
+        Err(gitmonger_vcs::DiffError::Binary) => return Ok(AppendScript::Binary),
+        Err(gitmonger_vcs::DiffError::Resources { message }) => {
+            return Err(VerifyError::Resources { message });
+        }
+    };
+    let script_bytes = edits
+        .capacity()
+        .checked_mul(size_of::<TextEdit>())
+        .and_then(|bytes| (*retained_bytes).checked_add(bytes))
+        .ok_or_else(|| script_budget_error(budget))?;
+    if script_bytes > budget {
+        return Err(script_budget_error(budget));
+    }
+    scripts.push(edits);
+    *retained_bytes = script_bytes;
+    Ok(AppendScript::Added)
+}
+
+fn script_budget_error(budget: usize) -> VerifyError {
+    VerifyError::Resources {
+        message: format!(
+            "stable transition edit scripts exceed the {budget}-byte repeated-text proof budget"
+        ),
+    }
+}
+
 pub(super) fn canonical_hunk_series<B: VcsBackend>(
     backend: &B,
     base_bytes: &[u8],
@@ -83,7 +158,7 @@ pub(super) fn canonical_hunk_series<B: VcsBackend>(
         return Ok(false);
     };
     for change in changes {
-        let after = read_entry_bytes(backend, change.after.as_ref(), intermediate_limit)?;
+        let after = super::read_entry_bytes(backend, change.after.as_ref(), intermediate_limit)?;
         if !proof.advance(&after)? {
             return Ok(false);
         }
@@ -95,11 +170,30 @@ pub(super) fn canonical_hunk_series<B: VcsBackend>(
 /// are the [`StableSpan`]s alive at once while one script is applied (the
 /// current line labels, their replacement and the current hunk spans) plus
 /// the [`PriorHunks`] index of a base with `base_line_count` lines.
+#[cfg(test)]
 pub(super) fn ensure_stable_span_budget(
     base_line_count: usize,
     labels: usize,
     replacement: usize,
     current_hunks: usize,
+) -> Result<(), VerifyError> {
+    ensure_stable_span_budget_with_budget(
+        base_line_count,
+        labels,
+        replacement,
+        current_hunks,
+        0,
+        MAX_REPEATED_TEXT_PROOF_BYTES,
+    )
+}
+
+fn ensure_stable_span_budget_with_budget(
+    base_line_count: usize,
+    labels: usize,
+    replacement: usize,
+    current_hunks: usize,
+    retained_scripts: usize,
+    budget: usize,
 ) -> Result<(), VerifyError> {
     let spans = [labels, replacement, current_hunks]
         .into_iter()
@@ -109,33 +203,34 @@ pub(super) fn ensure_stable_span_budget(
         PriorHunks::slots(base_line_count).and_then(|slots| slots.checked_mul(size_of::<u32>()));
     let bytes = spans
         .zip(index)
-        .and_then(|(spans, index)| spans.checked_add(index));
+        .and_then(|(spans, index)| spans.checked_add(index))
+        .and_then(|proof| proof.checked_add(retained_scripts));
     match bytes {
-        Some(bytes) if bytes <= MAX_REPEATED_TEXT_PROOF_BYTES => Ok(()),
+        Some(bytes) if bytes <= budget => Ok(()),
         _ => Err(VerifyError::Resources {
             message: format!(
-                "stable line spans exceed the {MAX_REPEATED_TEXT_PROOF_BYTES}-byte repeated-text proof budget"
+                "stable line spans and retained transition scripts exceed the {budget}-byte repeated-text proof budget"
             ),
         }),
     }
 }
 
+#[cfg(test)]
 pub(super) fn audit_stable_scripts(
     base_line_count: usize,
     scripts: &[Vec<TextEdit>],
 ) -> Result<RepeatedAudit, VerifyError> {
-    ensure_stable_span_budget(base_line_count, base_line_count, 0, 0)?;
-    let mut prior_hunks = PriorHunks::new(base_line_count)?;
-    let mut labels = Vec::new();
-    labels.try_reserve_exact(base_line_count).map_err(|error| {
-        allocation_error(&format!("stable line labels ({base_line_count}): {error}"))
-    })?;
-    for line in 0..base_line_count {
-        labels.push(StableSpan {
-            start: line,
-            end: line.saturating_add(1),
-        });
-    }
+    audit_stable_scripts_with_budget(base_line_count, scripts, 0, MAX_REPEATED_TEXT_PROOF_BYTES)
+}
+
+fn audit_stable_scripts_with_budget(
+    base_line_count: usize,
+    scripts: &[Vec<TextEdit>],
+    retained_scripts: usize,
+    budget: usize,
+) -> Result<RepeatedAudit, VerifyError> {
+    let (mut prior_hunks, mut labels) =
+        initial_stable_state(base_line_count, retained_scripts, budget)?;
     let mut overlap_commit = None;
     for (commit_offset, edits) in scripts.iter().enumerate() {
         let mut next = Vec::new();
@@ -159,18 +254,20 @@ pub(super) fn audit_stable_scripts(
             .len()
             .saturating_sub(removed)
             .saturating_add(inserted);
-        ensure_stable_span_budget(
+        ensure_stable_span_budget_with_budget(
             base_line_count,
             labels.len(),
             replacement_capacity,
             edits.len(),
+            retained_scripts,
+            budget,
         )?;
-        next.try_reserve(replacement_capacity)
+        next.try_reserve_exact(replacement_capacity)
             .map_err(|error| allocation_error(&format!("stable line replacement: {error}")))?;
         let mut cursor = 0usize;
         let mut current_hunks = Vec::new();
         current_hunks
-            .try_reserve(edits.len())
+            .try_reserve_exact(edits.len())
             .map_err(|error| allocation_error(&format!("stable hunk spans: {error}")))?;
         for edit in edits {
             if edit.before_start < cursor
@@ -216,6 +313,33 @@ pub(super) fn audit_stable_scripts(
         overlap: overlap_commit.is_some(),
         commit: overlap_commit,
     })
+}
+
+fn initial_stable_state(
+    base_line_count: usize,
+    retained_scripts: usize,
+    budget: usize,
+) -> Result<(PriorHunks, Vec<StableSpan>), VerifyError> {
+    ensure_stable_span_budget_with_budget(
+        base_line_count,
+        base_line_count,
+        0,
+        0,
+        retained_scripts,
+        budget,
+    )?;
+    let prior_hunks = PriorHunks::new(base_line_count)?;
+    let mut labels = Vec::new();
+    labels.try_reserve_exact(base_line_count).map_err(|error| {
+        allocation_error(&format!("stable line labels ({base_line_count}): {error}"))
+    })?;
+    for line in 0..base_line_count {
+        labels.push(StableSpan {
+            start: line,
+            end: line.saturating_add(1),
+        });
+    }
+    Ok((prior_hunks, labels))
 }
 
 pub(super) fn stable_hunk_span(
@@ -446,7 +570,103 @@ pub(super) fn allocation_error(message: &str) -> VerifyError {
 
 #[cfg(test)]
 mod tests {
-    use super::{PriorHunks, StableSpan, TextEdit, audit_stable_scripts};
+    use super::{
+        AppendScript, PriorHunks, StableSpan, TextEdit, append_edit_script, audit_stable_scripts,
+        audit_stable_scripts_with_budget, empty_script_collection,
+    };
+
+    #[test]
+    fn transition_scripts_refuse_aggregate_capacity_before_growth() {
+        let collection_bytes = 2 * size_of::<Vec<TextEdit>>();
+        let one_edit_bytes = size_of::<TextEdit>();
+        let budget = collection_bytes + one_edit_bytes;
+        let mut scripts = empty_script_collection(2, budget).expect("bounded collection");
+        let mut retained_bytes = scripts.capacity() * size_of::<Vec<TextEdit>>();
+
+        assert_eq!(
+            append_edit_script(
+                &mut scripts,
+                &mut retained_bytes,
+                b"a\nb\nc\n",
+                b"A\nb\nc\n",
+                budget,
+            )
+            .expect("first transition"),
+            AppendScript::Added
+        );
+        let measured_bytes = scripts.capacity() * size_of::<Vec<TextEdit>>()
+            + scripts
+                .iter()
+                .map(|edits| edits.capacity() * size_of::<TextEdit>())
+                .sum::<usize>();
+        assert!(measured_bytes <= budget);
+        assert_eq!(retained_bytes, measured_bytes);
+
+        let error = append_edit_script(
+            &mut scripts,
+            &mut retained_bytes,
+            b"a\nb\nc\n",
+            b"A\nb\nc\n",
+            budget,
+        )
+        .expect_err("second transition must exceed aggregate budget");
+        assert!(matches!(error, super::VerifyError::Resources { .. }));
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(
+            scripts.capacity() * size_of::<Vec<TextEdit>>()
+                + scripts
+                    .iter()
+                    .map(|edits| edits.capacity() * size_of::<TextEdit>())
+                    .sum::<usize>(),
+            measured_bytes
+        );
+        assert_eq!(retained_bytes, measured_bytes);
+
+        let single_transition_budget = size_of::<Vec<TextEdit>>();
+        let mut single = empty_script_collection(1, single_transition_budget)
+            .expect("single-transition collection header fits");
+        let mut single_bytes = single.capacity() * size_of::<Vec<TextEdit>>();
+        assert!(
+            append_edit_script(
+                &mut single,
+                &mut single_bytes,
+                b"a\nb\nc\n",
+                b"A\nb\nc\n",
+                single_transition_budget,
+            )
+            .is_err()
+        );
+        assert_eq!(single, [] as [Vec<TextEdit>; 0]);
+    }
+
+    #[test]
+    fn stable_span_state_shares_budget_with_retained_scripts() {
+        let script_budget = size_of::<Vec<TextEdit>>() + size_of::<TextEdit>();
+        let mut scripts = empty_script_collection(1, script_budget).expect("script collection");
+        let mut script_bytes = scripts.capacity() * size_of::<Vec<TextEdit>>();
+        assert_eq!(
+            append_edit_script(
+                &mut scripts,
+                &mut script_bytes,
+                b"a\nb\nc\n",
+                b"A\nb\nc\n",
+                script_budget,
+            )
+            .expect("one edit fits"),
+            AppendScript::Added
+        );
+        assert!(script_bytes <= script_budget);
+        let measured_script_bytes = scripts.capacity() * size_of::<Vec<TextEdit>>()
+            + scripts
+                .iter()
+                .map(|edits| edits.capacity() * size_of::<TextEdit>())
+                .sum::<usize>();
+        assert_eq!(script_bytes, measured_script_bytes);
+
+        let error = audit_stable_scripts_with_budget(0, &scripts, script_bytes, script_bytes)
+            .expect_err("prior-hunk index must share the script budget");
+        assert!(matches!(error, super::VerifyError::Resources { .. }));
+    }
 
     /// Deterministic spans within `0..=len`, about a quarter of them empty.
     fn spans(len: usize, count: usize) -> Vec<StableSpan> {

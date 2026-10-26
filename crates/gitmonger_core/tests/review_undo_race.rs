@@ -7,10 +7,9 @@ use std::error::Error as StdError;
 use std::path::Path;
 use std::process::Command;
 
+use gitmonger_core::ApplyOptions;
 use gitmonger_core::model::{Meta, Plan, Policy, Timestamps, Unit};
-use gitmonger_core::{ApplyOptions, apply, undo};
 use gitmonger_fixtures::GitRepository;
-use tempfile::tempdir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn StdError>>;
 
@@ -77,7 +76,7 @@ fn undo_preserves_external_other_selection_after_prepare_race() -> Result {
 #[test]
 fn undo_without_external_move_restores_source() -> Result {
     let (repository, target, plan) = split_repository()?;
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -85,7 +84,7 @@ fn undo_without_external_move_restores_source() -> Result {
             ..ApplyOptions::default()
         },
     )?;
-    let undone = undo(repository.path(), true)?;
+    let undone = gitmonger_core::undo(repository.path(), /* write */ true)?;
     if !undone.applied || undone.to != target || repository.head_oid()? != target {
         return Err("healthy undo did not restore the source head".into());
     }
@@ -99,7 +98,7 @@ fn undo_without_external_move_restores_source() -> Result {
 }
 
 fn run_wrapped_child(test_name: &str, target: &str) -> Result {
-    let wrapper_root = tempdir()?;
+    let wrapper_root = tempfile::tempdir()?;
     let wrapper = wrapper_root.path().join("git");
     let marker = wrapper_root.path().join("moved");
     gitmonger_fixtures::write_executable(&wrapper, GIT_WRAPPER.as_bytes())?;
@@ -137,7 +136,7 @@ fn run_wrapped_child(test_name: &str, target: &str) -> Result {
 
 fn run_race_child(selection: &str) -> Result {
     let (repository, _target, plan) = split_repository()?;
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -151,11 +150,11 @@ fn run_race_child(selection: &str) -> Result {
         .trim()
         .to_owned();
     let external = if selection == "backup" {
-        backup.clone()
+        backup
     } else {
-        plan.meta.base.clone()
+        plan.meta.base
     };
-    let Err(error) = undo(repository.path(), true) else {
+    let Err(error) = gitmonger_core::undo(repository.path(), /* write */ true) else {
         return Err("raced undo unexpectedly succeeded".into());
     };
     if error.code() != "repo.ref_prepare" {

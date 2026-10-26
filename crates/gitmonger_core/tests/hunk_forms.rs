@@ -52,9 +52,20 @@ hunks = [
 ]
 "#;
     let plan = model::parse(text, PlanFormat::Toml).expect("both forms parse in TOML");
-    assert_eq!(plan.units[0].hunks.len(), 2);
-    assert_eq!(plan.units[0].hunks[0].index, 2);
-    assert_eq!(plan.units[0].hunks[1].lines.as_deref(), Some("12-14"));
+    assert_eq!(
+        plan.units[0].hunks.len(),
+        2,
+        "TOML parsing should preserve both v1 hunk forms"
+    );
+    assert_eq!(
+        plan.units[0].hunks[0].index, 2,
+        "the indexed TOML hunk should retain its index"
+    );
+    assert_eq!(
+        plan.units[0].hunks[1].lines.as_deref(),
+        Some("12-14"),
+        "the line-addressed TOML hunk should retain its range"
+    );
 }
 
 #[test]
@@ -137,6 +148,9 @@ fn generated_v1_schema_keeps_both_strict_untagged_forms() {
         r"^[1-9][0-9]*-[1-9][0-9]*(?![\s\S])"
     );
     for name in ["IndexedHunkSchema", "LinesHunkSchema"] {
-        assert_eq!(definitions[name]["additionalProperties"], false);
+        assert_eq!(
+            definitions[name]["additionalProperties"], false,
+            "{name} should reject unknown properties"
+        );
     }
 }

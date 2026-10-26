@@ -5,10 +5,9 @@ use super::{
     BTreeMap, BTreeSet, ChangedEntry, CommitPathChange, Finding, HashSet, MAX_DESCENDANT_COMMITS,
     MAX_OUTPUT_COMMITS, MAX_SPLIT_COMMITS, Plan, RangeSyntax, RetainedEvidenceBudget, Severity,
     Summary, TREE_EVIDENCE_OVERHEAD, TreeEntry, VcsBackend, VerifiedCommit, VerifyError,
-    VerifyOptions, VerifyReport, allocation_error, append_signature_finding,
-    append_unknown_output_findings, audit_coverage, audit_provenance, commit_changes, finding,
-    range_syntax, sort_findings,
+    VerifyOptions, VerifyReport,
 };
+use gitmonger_vcs::{CommitRecord, Snapshot};
 
 pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
     backend: &B,
@@ -20,7 +19,7 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
     let source_paths = source_changes.keys().cloned().collect::<BTreeSet<_>>();
     let mut findings = Vec::new();
     if let Some(error) = receipt_error {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.plan_drift",
             Severity::Warn,
             None,
@@ -42,16 +41,16 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
     let mut retained = RetainedEvidenceBudget {
         bytes: audited.evidence_bytes,
     };
-    append_unknown_output_findings(
+    super::tree::append_unknown_output_findings(
         &mut findings,
         &source_paths,
         &per_commit_changes,
         &mut retained,
     )?;
-    audit_coverage(backend, &source_changes, &output_changes, &mut findings)?;
+    super::tree::audit_coverage(backend, &source_changes, &output_changes, &mut findings)?;
 
     if inputs.head_tree != inputs.against_tree {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.tree_mismatch",
             Severity::Error,
             None,
@@ -63,7 +62,7 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
         ));
     }
 
-    audit_provenance(
+    super::provenance::audit_provenance(
         backend,
         &inputs.against_oid,
         &inputs.base,
@@ -73,7 +72,7 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
         inputs.retained_commit_bytes,
     )?;
 
-    sort_findings(&mut findings);
+    super::provenance::sort_findings(&mut findings);
     let assigned = source_paths
         .iter()
         .filter(|path| {
@@ -102,18 +101,18 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
 }
 
 pub(super) struct VerifyInputs {
-    pub(super) base: gitmonger_vcs::CommitRecord,
+    pub(super) base: CommitRecord,
     pub(super) head_oid: String,
     pub(super) head_tree: String,
     pub(super) against_oid: String,
     pub(super) against_tree: String,
-    pub(super) records: Vec<gitmonger_vcs::CommitRecord>,
+    pub(super) records: Vec<CommitRecord>,
     pub(super) retained_commit_bytes: usize,
-    pub(super) snapshot: gitmonger_vcs::Snapshot,
+    pub(super) snapshot: Snapshot,
 }
 
 pub(super) struct BoundedRecords {
-    pub(super) records: Vec<gitmonger_vcs::CommitRecord>,
+    pub(super) records: Vec<CommitRecord>,
     pub(super) retained_commit_bytes: usize,
 }
 
@@ -203,19 +202,19 @@ pub(super) fn path_entry_evidence_bytes(
     let mut bytes = path
         .len()
         .checked_add(TREE_EVIDENCE_OVERHEAD)
-        .ok_or_else(|| allocation_error("tree path accounting overflowed"))?;
+        .ok_or_else(|| super::repeated::allocation_error("tree path accounting overflowed"))?;
     for entry in [before, after].into_iter().flatten() {
         bytes = bytes
             .checked_add(entry.oid.len())
             .and_then(|bytes| bytes.checked_add(TREE_EVIDENCE_OVERHEAD))
-            .ok_or_else(|| allocation_error("tree entry accounting overflowed"))?;
+            .ok_or_else(|| super::repeated::allocation_error("tree entry accounting overflowed"))?;
     }
     Ok(bytes)
 }
 
 pub(super) fn audit_records<B: VcsBackend>(
     backend: &B,
-    records: &[gitmonger_vcs::CommitRecord],
+    records: &[CommitRecord],
     source_paths: &BTreeSet<String>,
     require_good_signature: bool,
     allow_unsigned: bool,
@@ -226,9 +225,9 @@ pub(super) fn audit_records<B: VcsBackend>(
     let mut per_commit_changes = Vec::new();
     let mut verified_commits = Vec::new();
     let mut evidence = RetainedEvidenceBudget::default();
-    findings
-        .try_reserve(records.len())
-        .map_err(|error| allocation_error(&format!("verification findings: {error}")))?;
+    findings.try_reserve(records.len()).map_err(|error| {
+        super::repeated::allocation_error(&format!("verification findings: {error}"))
+    })?;
     for (commit_index, record) in records.iter().enumerate() {
         let signature = backend
             .signature_state(&record.oid)
@@ -238,30 +237,32 @@ pub(super) fn audit_records<B: VcsBackend>(
                 .oid
                 .len()
                 .checked_add(TREE_EVIDENCE_OVERHEAD)
-                .ok_or_else(|| allocation_error("verified commit accounting overflowed"))?,
+                .ok_or_else(|| {
+                    super::repeated::allocation_error("verified commit accounting overflowed")
+                })?,
             "commit evidence",
         )?;
-        verified_commits
-            .try_reserve(1)
-            .map_err(|error| allocation_error(&format!("verified commits: {error}")))?;
+        verified_commits.try_reserve(1).map_err(|error| {
+            super::repeated::allocation_error(&format!("verified commits: {error}"))
+        })?;
         verified_commits.push(VerifiedCommit {
             oid: record.oid.clone(),
             signature,
         });
-        let position = commit_index
-            .checked_add(1)
-            .ok_or_else(|| allocation_error("verification commit index overflow"))?;
+        let position = commit_index.checked_add(1).ok_or_else(|| {
+            super::repeated::allocation_error("verification commit index overflow")
+        })?;
         let (unit, label) = if let Some(start) = descendant_start
             && let Some(descendant) = commit_index.checked_sub(start)
         {
-            let descendant = descendant
-                .checked_add(1)
-                .ok_or_else(|| allocation_error("verification descendant index overflow"))?;
+            let descendant = descendant.checked_add(1).ok_or_else(|| {
+                super::repeated::allocation_error("verification descendant index overflow")
+            })?;
             (None, format!("descendant {descendant}"))
         } else {
             (Some(position), "commit".to_owned())
         };
-        append_signature_finding(
+        super::provenance::append_signature_finding(
             findings,
             unit,
             &label,
@@ -270,25 +271,25 @@ pub(super) fn audit_records<B: VcsBackend>(
             require_good_signature,
             allow_unsigned,
         );
-        let changes = commit_changes(backend, record, evidence.bytes)?;
+        let changes = super::tree::commit_changes(backend, record, evidence.bytes)?;
         for change in &changes {
             evidence.retain(changed_entry_evidence_bytes(change)?, "path changes")?;
             if source_paths.contains(&change.path) {
                 evidence.retain(changed_entry_evidence_bytes(change)?, "path audit")?;
                 let retained = output_changes.entry(change.path.clone()).or_default();
-                retained
-                    .try_reserve(1)
-                    .map_err(|error| allocation_error(&format!("path audit changes: {error}")))?;
+                retained.try_reserve(1).map_err(|error| {
+                    super::repeated::allocation_error(&format!("path audit changes: {error}"))
+                })?;
                 retained.push(CommitPathChange {
-                    commit: commit_index + 1,
+                    commit: position,
                     before: change.before.clone(),
                     after: change.after.clone(),
                 });
             }
         }
-        per_commit_changes
-            .try_reserve(1)
-            .map_err(|error| allocation_error(&format!("per-commit changes: {error}")))?;
+        per_commit_changes.try_reserve(1).map_err(|error| {
+            super::repeated::allocation_error(&format!("per-commit changes: {error}"))
+        })?;
         per_commit_changes.push(changes);
     }
     Ok(AuditedRecords {
@@ -300,7 +301,7 @@ pub(super) fn audit_records<B: VcsBackend>(
 }
 
 pub(super) fn parse_range(range: &str) -> Result<(&str, &str), VerifyError> {
-    match range_syntax(range) {
+    match gitmonger_vcs::inspect::range_syntax(range) {
         RangeSyntax::TwoDot { base, head } => Ok((base, head)),
         RangeSyntax::Revision => Err(invalid_range(range, "expected exactly one separator")),
         RangeSyntax::Malformed => Err(invalid_range(
@@ -317,14 +318,12 @@ pub(super) fn invalid_range(range: &str, message: &str) -> VerifyError {
     }
 }
 
-pub(super) fn validate_commit_record(
-    record: &gitmonger_vcs::CommitRecord,
-) -> Result<usize, VerifyError> {
+pub(super) fn validate_commit_record(record: &CommitRecord) -> Result<usize, VerifyError> {
     crate::resource::record_bytes(record).map_err(|message| VerifyError::Resources { message })
 }
 
 pub(super) fn account_commit_record(
-    record: &gitmonger_vcs::CommitRecord,
+    record: &CommitRecord,
     retained_bytes: &mut usize,
 ) -> Result<(), VerifyError> {
     let bytes = validate_commit_record(record)?;
@@ -343,7 +342,7 @@ pub(super) fn linear_range<B: VcsBackend>(
     backend: &B,
     range: &str,
     base_oid: &str,
-    head_record: gitmonger_vcs::CommitRecord,
+    head_record: CommitRecord,
     mut retained_commit_bytes: usize,
 ) -> Result<BoundedRecords, VerifyError> {
     let mut records = Vec::new();
@@ -360,8 +359,9 @@ pub(super) fn linear_range<B: VcsBackend>(
                 ),
             });
         }
-        seen.try_reserve(1)
-            .map_err(|error| allocation_error(&format!("verification traversal set: {error}")))?;
+        seen.try_reserve(1).map_err(|error| {
+            super::repeated::allocation_error(&format!("verification traversal set: {error}"))
+        })?;
         if !seen.insert(current.oid.clone()) {
             return Err(VerifyError::NonLinearRange {
                 range: range.to_owned(),
@@ -388,9 +388,9 @@ pub(super) fn linear_range<B: VcsBackend>(
                     message: format!("commit {} has no parent", current.oid),
                 })?;
         account_commit_record(&current, &mut retained_commit_bytes)?;
-        records
-            .try_reserve(1)
-            .map_err(|error| allocation_error(&format!("verification commit records: {error}")))?;
+        records.try_reserve(1).map_err(|error| {
+            super::repeated::allocation_error(&format!("verification commit records: {error}"))
+        })?;
         records.push(current);
         current = backend.read_commit(&parent).map_err(VerifyError::Backend)?;
     }

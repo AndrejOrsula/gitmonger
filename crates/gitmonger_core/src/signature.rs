@@ -2,6 +2,7 @@
 
 /// The result of applying the repository's locked signature policy to a
 /// single `%G?` status character.
+#[must_use]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignatureDisposition {
     /// The commit has a good, verified signature.
@@ -12,21 +13,19 @@ pub enum SignatureDisposition {
     Error,
 }
 
-/// Classify one Git signature status according to the repository policy.
-///
-/// `N` is an error unless unsigned commits are explicitly allowed; then it is
-/// a warning outside strict mode. `B` and unknown statuses are errors. `E`,
-/// `U`, `X`, `Y`, and `R` are warnings by default and become errors in strict
-/// mode. `G` is the only good status.  Git can add status characters over time; an unknown value is
-/// therefore an error rather than an implicit pass.
-#[must_use]
+/// Classify one Git signature status using the locked policy without allowing
+/// unsigned commits.
 pub const fn classify_signature(status: char, strict: bool) -> SignatureDisposition {
     classify_verify_signature(status, strict, false)
 }
 
-/// Classify a verify status with its explicit unsigned-history policy, which
-/// relaxes only `N`.
-#[must_use]
+/// Classify a verify status with its explicit unsigned-history policy.
+///
+/// `N` is a warning only when unsigned commits are allowed and strict mode is
+/// off. `B` and unknown statuses are errors. `E`, `U`, `X`, `Y`, and `R` are
+/// warnings outside strict mode and errors in strict mode. `G` is the only
+/// good status. Unknown statuses fail closed because Git may add status
+/// characters over time.
 pub const fn classify_verify_signature(
     status: char,
     strict: bool,

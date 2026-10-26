@@ -52,11 +52,7 @@ pub(super) fn normalize_source(repository: &Path, source: &str) -> Option<String
     {
         return None;
     }
-    #[cfg(windows)]
-    let relative = relative.to_str()?.replace('\\', "/");
-    #[cfg(not(windows))]
-    let relative = relative.to_str()?.to_owned();
-    Some(relative)
+    path_string(relative)
 }
 
 pub(super) fn target_source_identity(repository: &Path, source: &Path) -> Option<String> {
@@ -65,11 +61,15 @@ pub(super) fn target_source_identity(repository: &Path, source: &Path) -> Option
         if relative.as_os_str().is_empty() {
             return None;
         }
-        #[cfg(windows)]
-        return Some(relative.to_str()?.replace('\\', "/"));
-        #[cfg(not(windows))]
-        return Some(relative.to_str()?.to_owned());
+        return path_string(relative);
     }
+    path.to_str().map(str::to_owned)
+}
+
+fn path_string(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    return Some(path.to_str()?.replace('\\', "/"));
+    #[cfg(not(windows))]
     path.to_str().map(str::to_owned)
 }
 

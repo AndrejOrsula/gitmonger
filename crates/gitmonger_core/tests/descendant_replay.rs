@@ -11,9 +11,9 @@ mod tests {
 
     use gitmonger_core::{
         ApplyOptions, CacheMode, GateOptions, GateStage, Plan, PlanFormat, Signer, Timestamps,
-        VerifyOptions, apply, backups, model, undo, verify,
+        VerifyOptions, model,
     };
-    use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
+    use gitmonger_fixtures::GitRepository;
     use gitmonger_vcs::GitBackend;
     use tempfile::TempDir;
 
@@ -299,12 +299,22 @@ if Path("new.txt").exists():
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum ReparentReportMode {
+        Preview,
+        PersistentUnsigned,
+        PersistentSigned,
+    }
+
     fn assert_reparent_report(
         fixture: &ReparentFixture,
         report: &gitmonger_core::ApplyReport,
-        inspect_objects: bool,
-        signed: bool,
+        mode: ReparentReportMode,
     ) {
+        let expected_signature = match mode {
+            ReparentReportMode::Preview | ReparentReportMode::PersistentUnsigned => None,
+            ReparentReportMode::PersistentSigned => Some('G'),
+        };
         let result = (|| -> Result<(), Box<dyn StdError>> {
             assert_eq!(report.original_head, fixture.original_head);
             assert_eq!(report.original_tree, fixture.original_tree);
@@ -320,17 +330,14 @@ if Path("new.txt").exists():
                 assert_eq!(descendant.source_oid, original.oid);
                 assert_eq!(descendant.tree, original.tree);
                 assert_eq!(descendant.message, original.message);
-                assert_eq!(descendant.signature, signed.then_some('G'));
-                if inspect_objects {
+                assert_eq!(descendant.signature, expected_signature);
+                if !matches!(mode, ReparentReportMode::Preview) {
                     let actual = commit_metadata(&fixture.repository, &descendant.oid)?;
                     assert_eq!(actual.tree, original.tree);
                     assert_eq!(actual.message, original.message);
                     assert_eq!(actual.author, original.author);
                     assert_eq!(actual.committer, original.committer);
-                    assert_eq!(
-                        actual.signature,
-                        signed.then_some('G').or(original.signature)
-                    );
+                    assert_eq!(actual.signature, expected_signature.or(original.signature));
                 }
             }
             Ok(())
@@ -362,16 +369,16 @@ if Path("new.txt").exists():
             let fixture = fixture(1)?;
             let authored_plan = plan(&fixture);
             let before = repository_state(&fixture.repository)?;
-            let preview = apply(
+            let preview = gitmonger_core::apply(
                 fixture.repository.path(),
                 &authored_plan,
                 &ApplyOptions::default(),
             )?;
             assert!(!preview.applied);
             assert_eq!(repository_state(&fixture.repository)?, before);
-            assert_reparent_report(&fixture, &preview, false, false);
+            assert_reparent_report(&fixture, &preview, ReparentReportMode::Preview);
 
-            let report = apply(
+            let report = gitmonger_core::apply(
                 fixture.repository.path(),
                 &authored_plan,
                 &ApplyOptions {
@@ -380,7 +387,7 @@ if Path("new.txt").exists():
                 },
             )?;
             assert!(report.applied);
-            assert_reparent_report(&fixture, &report, true, false);
+            assert_reparent_report(&fixture, &report, ReparentReportMode::PersistentUnsigned);
             assert_reparent_parents(&fixture, &report);
             assert_eq!(fixture.repository.tree_oid("HEAD")?, fixture.original_tree);
             assert_eq!(
@@ -414,7 +421,7 @@ if Path("new.txt").exists():
                 .map_or(report.split_head.as_str(), |descendant| {
                     descendant.oid.as_str()
                 });
-            let verification = verify(
+            let verification = gitmonger_core::verify(
                 fixture.repository.path(),
                 &format!("{}..{final_head}", fixture.base),
                 &fixture.original_head,
@@ -428,12 +435,17 @@ if Path("new.txt").exists():
                     .all(|finding| finding.code == "verify.signature")
             );
 
-            let undone = undo(fixture.repository.path(), true)?;
+            let undone = gitmonger_core::undo(fixture.repository.path(), true)?;
             assert!(undone.applied);
             assert_eq!(fixture.repository.head_oid()?, fixture.original_head);
             assert_eq!(files(fixture.repository.path())?, fixture.original_files);
 
-            let pruned = backups(fixture.repository.path(), true, 0, true)?;
+            let pruned = gitmonger_core::backups(
+                fixture.repository.path(),
+                /* prune */ true,
+                0,
+                /* write */ true,
+            )?;
             assert!(pruned.applied);
             for prefix in [
                 "refs/gitmonger/backup/",
@@ -455,7 +467,7 @@ if Path("new.txt").exists():
 
     #[test]
     fn signed_reparent_recreates_good_descendant_signatures() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "signed_reparent_recreates_good_descendant_signatures",
             &["ssh-keygen"],
         ) {
@@ -470,7 +482,7 @@ if Path("new.txt").exists():
                     .all(|descendant| descendant.signature == Some('N'))
             );
             let _signer_home = configure_ssh_signer(&fixture.repository)?;
-            let report = apply(
+            let report = gitmonger_core::apply(
                 fixture.repository.path(),
                 &signed_plan(&fixture),
                 &ApplyOptions {
@@ -480,7 +492,7 @@ if Path("new.txt").exists():
                 },
             )?;
             assert!(report.applied);
-            assert_reparent_report(&fixture, &report, true, true);
+            assert_reparent_report(&fixture, &report, ReparentReportMode::PersistentSigned);
             assert!(
                 report
                     .commits
@@ -500,7 +512,7 @@ if Path("new.txt").exists():
                 .map_or(report.split_head.as_str(), |descendant| {
                     descendant.oid.as_str()
                 });
-            let verification = verify(
+            let verification = gitmonger_core::verify(
                 fixture.repository.path(),
                 &format!("{}..{final_head}", fixture.base),
                 &fixture.original_head,
@@ -520,7 +532,7 @@ if Path("new.txt").exists():
     fn second_reparent_after_undo_verifies_its_own_receipt() {
         let result = (|| -> Result<(), Box<dyn StdError>> {
             let fixture = fixture(1)?;
-            let first = apply(
+            let first = gitmonger_core::apply(
                 fixture.repository.path(),
                 &plan(&fixture),
                 &ApplyOptions {
@@ -531,11 +543,11 @@ if Path("new.txt").exists():
             assert!(first.applied);
             assert_ne!(first.head, fixture.original_head);
 
-            let undone = undo(fixture.repository.path(), true)?;
+            let undone = gitmonger_core::undo(fixture.repository.path(), true)?;
             assert!(undone.applied);
             assert_eq!(fixture.repository.head_oid()?, fixture.original_head);
 
-            let second = apply(
+            let second = gitmonger_core::apply(
                 fixture.repository.path(),
                 &regrouped_plan(&fixture),
                 &ApplyOptions {
@@ -559,7 +571,7 @@ if Path("new.txt").exists():
             assert_eq!(stored_unit.message, "regrouped a and b");
             assert_eq!(stored_unit.paths, ["a.txt", "b.txt"]);
 
-            let verification = verify(
+            let verification = gitmonger_core::verify(
                 fixture.repository.path(),
                 &format!("{}..{}", fixture.base, second.head),
                 &fixture.original_head,
@@ -580,7 +592,7 @@ if Path("new.txt").exists():
 
     #[test]
     fn two_descendants_are_gated_as_a_preserved_suffix() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "two_descendants_are_gated_as_a_preserved_suffix",
             &["python3"],
         ) {
@@ -590,7 +602,7 @@ if Path("new.txt").exists():
             let fixture = fixture(2)?;
             let directory = tempfile::tempdir()?;
             let log = directory.path().join("pass.log");
-            let report = apply(
+            let report = gitmonger_core::apply(
                 fixture.repository.path(),
                 &plan(&fixture),
                 &ApplyOptions {
@@ -617,7 +629,7 @@ if Path("new.txt").exists():
 
     #[test]
     fn failing_descendant_gate_restores_the_original_checkout() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "failing_descendant_gate_restores_the_original_checkout",
             &["python3"],
         ) {
@@ -630,7 +642,7 @@ if Path("new.txt").exists():
             let log = directory.path().join("fail.log");
             let mut suffix_gate = gate(FAIL_SUFFIX_GATE, &log);
             suffix_gate.keep_going = true;
-            let error = apply(
+            let error = gitmonger_core::apply(
                 fixture.repository.path(),
                 &plan(&fixture),
                 &ApplyOptions {
@@ -680,7 +692,7 @@ if Path("new.txt").exists():
                     .is_none()
             );
             let merge_before = repository_state(&merge.repository)?;
-            let merge_error = apply(
+            let merge_error = gitmonger_core::apply(
                 merge.repository.path(),
                 &plan(&merge),
                 &ApplyOptions {
@@ -712,7 +724,7 @@ if Path("new.txt").exists():
             );
             let unrelated_before = repository_state(&unrelated)?;
             let unrelated_plan = plan_from_ids(&base, &target);
-            let unrelated_error = apply(
+            let unrelated_error = gitmonger_core::apply(
                 unrelated.path(),
                 &unrelated_plan,
                 &ApplyOptions {
@@ -755,7 +767,7 @@ if Path("new.txt").exists():
             let fixture = fixture(1)?;
             fixture.repository.write_file("dirty.txt", b"dirty\n")?;
             let before = repository_state(&fixture.repository)?;
-            let error = apply(
+            let error = gitmonger_core::apply(
                 fixture.repository.path(),
                 &plan(&fixture),
                 &ApplyOptions {
@@ -776,7 +788,7 @@ if Path("new.txt").exists():
         let result = (|| -> Result<(), Box<dyn StdError>> {
             for delete in [true, false] {
                 let fixture = fixture(1)?;
-                let report = apply(
+                let report = gitmonger_core::apply(
                     fixture.repository.path(),
                     &plan(&fixture),
                     &ApplyOptions {
@@ -791,7 +803,7 @@ if Path("new.txt").exists():
                     fixture
                         .repository
                         .git(&["update-ref", &receipt, &fixture.base])?;
-                    let verification = verify(
+                    let verification = gitmonger_core::verify(
                         fixture.repository.path(),
                         &format!("{}..{}", fixture.base, report.head),
                         &fixture.original_head,
@@ -802,7 +814,8 @@ if Path("new.txt").exists():
                     }));
                 }
                 let head = fixture.repository.head_oid()?;
-                let error = undo(fixture.repository.path(), true).expect_err("tampered receipt");
+                let error = gitmonger_core::undo(fixture.repository.path(), true)
+                    .expect_err("tampered receipt");
                 assert_eq!(error.exit_code(), 5);
                 assert_eq!(fixture.repository.head_oid()?, head);
             }

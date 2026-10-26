@@ -1,6 +1,11 @@
 //! Run-slot reservation, the current-branch check and failed-run cleanup.
 
-use super::*;
+use super::ApplyError;
+
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+use gitmonger_vcs::write::{BackendError, RefEdit, Signature, VcsBackend};
 
 pub(super) fn cleanup_failed_run<B: VcsBackend>(
     backend: &mut B,
@@ -92,13 +97,19 @@ pub(super) fn assert_current<B: VcsBackend>(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(super) struct ReservedSlotRefs {
+    pub(super) backup: String,
+    pub(super) run: String,
+}
+
 pub(super) fn reserve_slot<B: VcsBackend>(
     backend: &mut B,
     branch: &str,
     source: &str,
     runner: &Signature,
     now: i64,
-) -> Result<(String, String), ApplyError> {
+) -> Result<ReservedSlotRefs, ApplyError> {
     let branch = branch.strip_prefix("refs/heads/").ok_or_else(|| {
         ApplyError::new(
             "repo.detached",
@@ -121,9 +132,9 @@ pub(super) fn reserve_slot<B: VcsBackend>(
     let mut slot = u64::try_from(now)
         .map_err(|_| ApplyError::new("repo.clock", 5, "clock predates the Unix epoch"))?;
     for prefix in [&backup_prefix, &run_prefix, &receipt_prefix] {
-        for reference in
-            crate::resource::gitmonger_refs(backend, prefix).map_err(ApplyError::backend)?
-        {
+        let references =
+            crate::resource::gitmonger_refs(backend, prefix).map_err(ApplyError::backend)?;
+        for reference in references {
             if let Some(existing) = reference
                 .name
                 .strip_prefix(prefix)
@@ -156,7 +167,7 @@ pub(super) fn reserve_slot<B: VcsBackend>(
                 }],
                 runner,
             ) {
-                Ok(()) => return Ok((backup, run)),
+                Ok(()) => return Ok(ReservedSlotRefs { backup, run }),
                 Err(error) => handle_reservation_failure(backend, &backup, source, runner, error)?,
             }
         }

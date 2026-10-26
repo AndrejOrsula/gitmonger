@@ -26,6 +26,11 @@ struct Condensation {
     incoming: Vec<usize>,
 }
 
+struct DfsFrame {
+    node: usize,
+    next_neighbor: usize,
+}
+
 /// A stable ordering of graph nodes and the strongly connected components that
 /// make the ordering cyclic.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,16 +302,19 @@ fn finishing_order(adjacency: &[Vec<usize>], nodes: usize) -> Result<Vec<usize>,
             continue;
         }
         *seen = true;
-        stack.push((start, 0));
+        stack.push(DfsFrame {
+            node: start,
+            next_neighbor: 0,
+        });
         while !stack.is_empty() {
             let next = match stack.last_mut() {
-                Some((node, next_index)) => {
-                    let Some(neighbors) = adjacency.get(*node) else {
+                Some(frame) => {
+                    let Some(neighbors) = adjacency.get(frame.node) else {
                         return Err(internal_error("DFS node is missing"));
                     };
-                    let neighbor = neighbors.get(*next_index).copied();
+                    let neighbor = neighbors.get(frame.next_neighbor).copied();
                     if neighbor.is_some() {
-                        *next_index += 1;
+                        frame.next_neighbor += 1;
                     }
                     neighbor
                 }
@@ -318,10 +326,13 @@ fn finishing_order(adjacency: &[Vec<usize>], nodes: usize) -> Result<Vec<usize>,
                 };
                 if !*seen {
                     *seen = true;
-                    stack.push((neighbor, 0));
+                    stack.push(DfsFrame {
+                        node: neighbor,
+                        next_neighbor: 0,
+                    });
                 }
-            } else if let Some((node, _)) = stack.pop() {
-                finish.push(node);
+            } else if let Some(frame) = stack.pop() {
+                finish.push(frame.node);
             } else {
                 return Err(internal_error("DFS stack unexpectedly empty"));
             }
@@ -468,7 +479,7 @@ mod tests {
     #[test]
     fn reports_cycle_and_keeps_downstream_nodes_after_it() {
         let result = sort(5, &[(0, 1), (1, 0), (1, 2), (2, 3), (4, 3)]);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(result) = result else { return };
         assert_eq!(result.order, vec![0, 1, 2, 4, 3]);
         assert_eq!(result.cycles, vec![vec![0, 1]]);
@@ -478,8 +489,8 @@ mod tests {
     fn chooses_smallest_original_index_for_each_ready_component() {
         let first = sort(6, &[(2, 4), (1, 3), (0, 3)]);
         let second = sort(6, &[(0, 3), (2, 4), (1, 3)]);
-        assert!(first.is_ok());
-        assert!(second.is_ok());
+        assert!(first.is_ok(), "{first:?}");
+        assert!(second.is_ok(), "{second:?}");
         let (Ok(first), Ok(second)) = (first, second) else {
             return;
         };
@@ -491,7 +502,7 @@ mod tests {
     #[test]
     fn duplicate_edges_do_not_change_order_or_create_cycles() {
         let result = sort(3, &[(0, 1), (0, 1), (1, 2), (1, 2)]);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(result) = result else { return };
         assert_eq!(result.order, vec![0, 1, 2]);
         assert_eq!(result.cycles, [] as [Vec<usize>; 0]);
@@ -500,7 +511,7 @@ mod tests {
     #[test]
     fn reports_a_self_loop_as_a_single_node_cycle() {
         let result = sort(2, &[(0, 0)]);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(result) = result else { return };
         assert_eq!(result.order, vec![0, 1]);
         assert_eq!(result.cycles, vec![vec![0]]);
@@ -509,9 +520,9 @@ mod tests {
     #[test]
     fn reports_invalid_edge_indices() {
         let result = sort(2, &[(0, 2)]);
-        assert!(result.is_err());
+        assert!(result.is_err(), "{result:?}");
         let result = sort(2, &[(2, 0)]);
-        assert!(result.is_err());
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]
@@ -519,7 +530,7 @@ mod tests {
         let nodes = 20_000;
         let edges: Vec<_> = (0..nodes - 1).map(|node| (node, node + 1)).collect();
         let result = sort(nodes, &edges);
-        assert!(result.is_ok());
+        assert!(result.is_ok(), "{result:?}");
         let Ok(result) = result else { return };
         assert_eq!(result.order.len(), nodes);
         assert_eq!(result.order, (0..nodes).collect::<Vec<_>>());

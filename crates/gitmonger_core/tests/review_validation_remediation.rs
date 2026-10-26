@@ -2,9 +2,7 @@
 #![forbid(unsafe_code)]
 
 use gitmonger_core::model::{Meta, Plan, Policy, Timestamps, Unit};
-use gitmonger_core::{
-    ApplyOptions, ChangedEntry, Snapshot, TreeEntry, VerifyOptions, apply, check, verify,
-};
+use gitmonger_core::{ApplyOptions, ChangedEntry, CheckReport, Snapshot, TreeEntry, VerifyOptions};
 use gitmonger_fixtures::GitRepository;
 
 fn snapshot(paths: &[&str]) -> Snapshot {
@@ -56,7 +54,7 @@ fn plan(unit_count: usize) -> Plan {
     }
 }
 
-fn has_code(report: &gitmonger_core::CheckReport, code: &str) -> bool {
+fn has_code(report: &CheckReport, code: &str) -> bool {
     report.findings.iter().any(|finding| finding.code == code)
 }
 
@@ -66,24 +64,36 @@ fn pure_check_rejects_timestamp_metadata_contradictions_without_reading_schedule
 
     let mut missing_path = plan(1);
     missing_path.meta.timestamps = Timestamps::Schedule;
-    let report = check(&missing_path, &snapshot);
-    assert!(has_code(&report, "plan.schedule"));
+    let report = gitmonger_core::check(&missing_path, &snapshot);
+    assert!(
+        has_code(&report, "plan.schedule"),
+        "schedule timestamps without a schedule path should report plan.schedule; findings: {:?}",
+        report.findings
+    );
 
     let mut preserve_with_path = plan(1);
     preserve_with_path.meta.schedule = Some("schedule-does-not-exist.toml".to_owned());
-    let report = check(&preserve_with_path, &snapshot);
-    assert!(has_code(&report, "plan.schedule"));
+    let report = gitmonger_core::check(&preserve_with_path, &snapshot);
+    assert!(
+        has_code(&report, "plan.schedule"),
+        "preserve timestamps with a schedule path should report plan.schedule; findings: {:?}",
+        report.findings
+    );
 
     let mut schedule_with_path = plan(1);
     schedule_with_path.meta.timestamps = Timestamps::Schedule;
     schedule_with_path.meta.schedule = Some("schedule-does-not-exist.toml".to_owned());
-    let report = check(&schedule_with_path, &snapshot);
-    assert!(!has_code(&report, "plan.schedule"));
+    let report = gitmonger_core::check(&schedule_with_path, &snapshot);
+    assert!(
+        !has_code(&report, "plan.schedule"),
+        "schedule timestamps with a schedule path should not report plan.schedule; findings: {:?}",
+        report.findings
+    );
 }
 
 #[test]
 fn pure_check_enforces_split_unit_limit() {
-    let report = check(&plan(100_001), &snapshot(&["a"]));
+    let report = gitmonger_core::check(&plan(100_001), &snapshot(&["a"]));
     let finding = report
         .findings
         .iter()
@@ -116,7 +126,7 @@ fn verify_preserves_authored_trailing_body_newline() {
         .commit_at("fixture: target", 1_700_000_001)
         .expect("target");
 
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &Plan {
             meta: Meta {
@@ -143,7 +153,7 @@ fn verify_preserves_authored_trailing_body_newline() {
     )
     .expect("apply");
 
-    let report = verify(
+    let report = gitmonger_core::verify(
         repository.path(),
         &format!("{base}..{}", applied.head),
         &target,

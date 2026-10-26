@@ -1,10 +1,7 @@
 use std::collections::BTreeSet;
 
-use gitmonger_vcs::hunks::text_hunks;
-
 use super::{
     Candidate, CanonicalAudit, MAX_REPEATED_TEXT_CANDIDATES, MAX_REPEATED_TEXT_PROOF_BYTES, Piece,
-    candidate_limit,
 };
 
 #[test]
@@ -88,10 +85,10 @@ fn bounds_ambiguous_frontiers_and_layout_accounting() {
         .advance(b"x")
         .expect_err("candidate bound");
     assert_eq!(error.code(), "repo.resources");
-    assert!(candidate_limit(1, 1, 1).is_err());
-    assert!(candidate_limit(usize::MAX, usize::MAX, MAX_REPEATED_TEXT_PROOF_BYTES).is_err());
+    assert!(super::candidate_limit(1, 1, 1).is_err());
+    assert!(super::candidate_limit(usize::MAX, usize::MAX, MAX_REPEATED_TEXT_PROOF_BYTES).is_err());
     assert_eq!(
-        candidate_limit(5, 1, MAX_REPEATED_TEXT_PROOF_BYTES).expect("ordinary proof"),
+        super::candidate_limit(5, 1, MAX_REPEATED_TEXT_PROOF_BYTES).expect("ordinary proof"),
         MAX_REPEATED_TEXT_CANDIDATES
     );
 }
@@ -118,7 +115,8 @@ fn canonical_short_subsets_preserve_repeated_lines_and_missing_final_lf() {
     let mut sequences = 0;
     for before in &blobs {
         for after in &blobs {
-            let catalog = text_hunks(before.clone(), after.clone()).expect("catalog");
+            let catalog =
+                gitmonger_vcs::hunks::text_hunks(before.clone(), after.clone()).expect("catalog");
             if catalog.records.len() < 2 {
                 continue;
             }
@@ -184,7 +182,8 @@ fn canonical_long_subsets_preserve_shuffled_hunk_order() {
             .into_iter()
             .flat_map(|byte| [byte, b'\n'])
             .collect();
-        let catalog = text_hunks(before.clone(), after.clone()).expect("catalog");
+        let catalog =
+            gitmonger_vcs::hunks::text_hunks(before.clone(), after.clone()).expect("catalog");
         if catalog.records.len() < 2 {
             continue;
         }

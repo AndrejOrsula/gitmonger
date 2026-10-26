@@ -5,8 +5,7 @@ use crate::limits::{
     MAX_DESCENDANT_COMMITS, MAX_DESCENDANT_MESSAGE_BYTES, MAX_DESCENDANT_MESSAGE_TOTAL_BYTES,
     MAX_PROVENANCE_PLAN_BYTES, MAX_PROVENANCE_TREE_BYTES,
 };
-use crate::util::same_non_signature_headers;
-use crate::{PlanFormat, check_with_catalog, model};
+use crate::{PlanFormat, model};
 use gitmonger_vcs::write::{CommitRecord, HunkEdit, VcsBackend};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -69,7 +68,6 @@ pub(super) fn completed<B: VcsBackend>(
             plan.meta.target, backup.oid
         ));
     }
-    let base = snapshot.base.clone();
     // The source target is intentionally no longer the current branch head:
     // a completed run points HEAD at its final commit.  The branch/dirty
     // guards happen in `undo_backend`; here the snapshot is used only for
@@ -78,14 +76,14 @@ pub(super) fn completed<B: VcsBackend>(
     coverage_snapshot.head = Some(coverage_snapshot.target.clone());
     let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, &plan)
         .map_err(|error| error.to_string())?;
-    let checked = check_with_catalog(&plan, &coverage_snapshot, &catalog);
+    let checked = crate::check_with_catalog(&plan, &coverage_snapshot, &catalog);
     if !checked.ok() {
         return Err("published plan no longer passes coverage checks".to_owned());
     }
     if snapshot.target_tree != source_tree {
         return Err("published plan target tree differs from backup".to_owned());
     }
-    verify_run_chain(backend, &run.oid, &plan, &base, &catalog)?;
+    verify_run_chain(backend, &run.oid, &plan, &snapshot.base, &catalog)?;
     Ok(Completed {
         backup: backup.clone(),
         run: run.clone(),
@@ -131,7 +129,7 @@ pub(super) fn completed_reparent<B: VcsBackend>(
     coverage_snapshot.descendants = None;
     let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, &plan)
         .map_err(|error| error.to_string())?;
-    let checked = check_with_catalog(&plan, &coverage_snapshot, &catalog);
+    let checked = crate::check_with_catalog(&plan, &coverage_snapshot, &catalog);
     if !checked.ok() {
         return Err("captured reparent plan no longer passes split-prefix checks".to_owned());
     }
@@ -342,7 +340,10 @@ pub(super) fn verify_rewritten_suffix<B: VcsBackend>(
             || rewritten.message != source.message
             || rewritten.author != source.author
             || rewritten.committer != source.committer
-            || !same_non_signature_headers(&rewritten.extra_headers, &source.extra_headers)
+            || !crate::commit_headers::same_non_signature_headers(
+                &rewritten.extra_headers,
+                &source.extra_headers,
+            )
         {
             return Err(format!(
                 "rewritten descendant {} does not preserve source metadata {}",

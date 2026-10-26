@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use gitmonger_vcs::Snapshot;
 use gitmonger_vcs::write::Signature;
 
-use crate::check::final_trailer_block;
+use crate::check;
 use crate::limits::{MAX_RANGE_MESSAGE_BYTES, MAX_RANGE_TRAILER_BYTES, MAX_RANGE_TRAILERS};
 use crate::model::{Plan, Policy};
 use crate::order::{BinarySize, Grouped};
@@ -60,10 +60,10 @@ impl AuthorError {
 /// `None` means the caller should preserve the source commit's author, which
 /// is the single-commit behavior.  For a range, the returned identity has no
 /// timestamp significance; replay applies the range head's dates separately.
-pub(crate) fn resolve_author(
-    snapshot: &Snapshot,
+pub(crate) fn resolve_author<'snapshot>(
+    snapshot: &'snapshot Snapshot,
     policy: &Policy,
-) -> Result<Option<Signature>, AuthorError> {
+) -> Result<Option<Cow<'snapshot, Signature>>, AuthorError> {
     let Some(input) = snapshot.range.as_ref() else {
         return if policy.author.is_some() {
             Err(AuthorError::UnsupportedSingleCommit)
@@ -94,13 +94,13 @@ pub(crate) fn resolve_author(
             if !same {
                 return Err(AuthorError::MultipleAuthors);
             }
-            first.clone()
+            Cow::Borrowed(first)
         }
-        Some(value) if value.eq_ignore_ascii_case("head") => head.author.clone(),
-        Some(value) if value.eq_ignore_ascii_case("base") => input.base_author.clone(),
-        Some(value) => {
-            parse_literal(value).ok_or_else(|| AuthorError::Malformed(value.to_owned()))?
-        }
+        Some(value) if value.eq_ignore_ascii_case("head") => Cow::Borrowed(&head.author),
+        Some(value) if value.eq_ignore_ascii_case("base") => Cow::Borrowed(&input.base_author),
+        Some(value) => Cow::Owned(
+            parse_literal(value).ok_or_else(|| AuthorError::Malformed(value.to_owned()))?,
+        ),
     };
     Ok(Some(value))
 }
@@ -146,7 +146,7 @@ pub(crate) fn effective_plan(plan: &Plan, snapshot: &Snapshot) -> Result<Plan, C
 /// Existing authored trailers are excluded, matching materialization and
 /// keeping their message diagnostics in the ordinary authored-line form.
 pub(crate) fn missing_inherited_trailers(body: &str, inherited: &[String]) -> Vec<String> {
-    let existing = final_trailer_block(body);
+    let existing = check::final_trailer_block(body);
     inherited
         .iter()
         .filter(|trailer| !existing.iter().any(|line| same_trailer(line, trailer)))
@@ -172,7 +172,7 @@ pub(crate) fn inherited_trailers_for_plan(
         let Some((_, body)) = source.message.split_once('\n') else {
             continue;
         };
-        for line in final_trailer_block(body) {
+        for line in check::final_trailer_block(body) {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
             };
@@ -246,19 +246,13 @@ fn parse_literal(value: &str) -> Option<Signature> {
 }
 
 fn denied(policy: &Policy, name: &str) -> bool {
-    policy
-        .deny_trailers
-        .iter()
-        .map(|trailer| trailer_name(trailer))
-        .any(|trailer| trailer == name)
-}
-
-fn trailer_name(value: &str) -> String {
-    value
-        .split_once(':')
-        .map_or(value, |(name, _)| name)
-        .trim()
-        .to_ascii_lowercase()
+    policy.deny_trailers.iter().any(|trailer| {
+        trailer
+            .split_once(':')
+            .map_or(trailer.as_str(), |(name, _)| name)
+            .trim()
+            .eq_ignore_ascii_case(name)
+    })
 }
 
 fn append_trailer(body: &mut Option<String>, trailer: &str) {
@@ -267,7 +261,8 @@ fn append_trailer(body: &mut Option<String>, trailer: &str) {
         return;
     };
     let value = value.trim();
-    let already_present = final_trailer_block(body).iter().any(|line| {
+    let existing = check::final_trailer_block(body);
+    let already_present = existing.iter().any(|line| {
         line.split_once(':').is_some_and(|(key, current)| {
             key.trim().eq_ignore_ascii_case(name.trim())
                 && current.trim().eq_ignore_ascii_case(value)
@@ -276,7 +271,7 @@ fn append_trailer(body: &mut Option<String>, trailer: &str) {
     if already_present {
         return;
     }
-    let had_trailers = !final_trailer_block(body).is_empty();
+    let had_trailers = !existing.is_empty();
     if !body.is_empty() {
         let end = body.trim_end_matches(['\r', '\n']).len();
         body.truncate(end);

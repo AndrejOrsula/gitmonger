@@ -2,13 +2,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 
 use gitmonger_core::model::{self, Plan, Timestamps, Unit};
-use gitmonger_core::verify::verify_with_backend;
-use gitmonger_core::{ApplyOptions, Hunk, VerifyOptions, apply, check_repository, hunks, verify};
+use gitmonger_core::{ApplyOptions, Hunk, VerifyOptions};
 use gitmonger_fixtures::GitRepository;
-use gitmonger_fixtures::ranges::range_fixture;
 use gitmonger_vcs::{
     BackendError, CommitRecord, CommitSpec, Published, RefEdit, RefValue, RepoState, Signature,
     Snapshot, Storage, TreeEntry, VcsBackend, Writer,
@@ -130,7 +127,7 @@ fn reparent_with_large_headers_fits_foreign_verifier_budget() {
             hunks: Vec::new(),
         }],
     };
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -140,7 +137,7 @@ fn reparent_with_large_headers_fits_foreign_verifier_budget() {
     )
     .expect("reparent apply");
     assert_eq!(applied.original_head, original_head);
-    let result = verify(
+    let result = gitmonger_core::verify(
         repository.path(),
         &format!("{base}..{}", applied.head),
         &original_head,
@@ -204,7 +201,7 @@ fn apply_rejects_output_metadata_over_verifier_budget_before_branch_move() {
             })
             .collect(),
     };
-    let error = apply(
+    let error = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -277,7 +274,7 @@ fn apply_rejects_reparent_transient_metadata_before_branch_move() {
             })
             .collect(),
     };
-    let error = apply(
+    let error = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -300,6 +297,8 @@ fn apply_rejects_reparent_transient_metadata_before_branch_move() {
 
 #[test]
 fn foreign_hunk_audit_uses_bounded_blob_reads() {
+    use std::fmt::Write as _;
+
     let repository = GitRepository::new().expect("repository");
     let mut base_text = String::new();
     let mut target_text = String::new();
@@ -323,7 +322,7 @@ fn foreign_hunk_audit_uses_bounded_blob_reads() {
     let target = repository
         .commit_at("target", 1_700_000_001)
         .expect("target");
-    let report = hunks(repository.path(), &target).expect("hunks");
+    let report = gitmonger_core::hunks(repository.path(), &target).expect("hunks");
     let path = report
         .paths
         .iter()
@@ -359,7 +358,7 @@ fn foreign_hunk_audit_uses_bounded_blob_reads() {
         },
         units,
     };
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -373,7 +372,7 @@ fn foreign_hunk_audit_uses_bounded_blob_reads() {
         records: BTreeMap::new(),
         reject_unbounded: true,
     };
-    let result = verify_with_backend(
+    let result = gitmonger_core::verify::verify_with_backend(
         &backend,
         &format!("{}..{}", applied.base, applied.head),
         &applied.source,
@@ -424,7 +423,7 @@ fn range_without_inherited_trailers_still_enforces_message_budget() {
         }],
     };
 
-    let report = check_repository(repository.path(), &plan).expect("check");
+    let report = gitmonger_core::check_repository(repository.path(), &plan).expect("check");
     let resource = report
         .findings
         .iter()
@@ -435,7 +434,8 @@ fn range_without_inherited_trailers_still_enforces_message_budget() {
 
 #[test]
 fn denied_inherited_trailers_still_enforce_message_budget() {
-    let fixture = range_fixture(false).expect("range fixture");
+    let fixture = gitmonger_fixtures::ranges::range_fixture(/* multiple_authors: */ false)
+        .expect("range fixture");
     let plan = Plan {
         meta: model::Meta {
             target: format!("{}..{}", fixture.base, fixture.head),
@@ -457,7 +457,7 @@ fn denied_inherited_trailers_still_enforce_message_budget() {
         }],
     };
 
-    let report = check_repository(fixture.repository.path(), &plan).expect("check");
+    let report = gitmonger_core::check_repository(fixture.repository.path(), &plan).expect("check");
     let resource = report
         .findings
         .iter()
@@ -522,7 +522,7 @@ fn reparent_suffix_counts_against_output_retained_text_budget() {
             hunks: Vec::new(),
         }],
     };
-    let applied = apply(
+    let applied = gitmonger_core::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -543,7 +543,7 @@ fn reparent_suffix_counts_against_output_retained_text_budget() {
         records: overrides,
         reject_unbounded: false,
     };
-    let error = verify_with_backend(
+    let error = gitmonger_core::verify::verify_with_backend(
         &backend,
         &format!("{base}..{}", applied.head),
         &original_head,

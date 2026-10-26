@@ -1,7 +1,15 @@
 //! Regressions for writer/verifier agreement and provenance publication.
 
-use super::*;
-use gitmonger_fixtures::{BlobFixture, GitRepository, blob_fixture, skip_without_host_tool};
+use super::prepare::{self, Prepared};
+use super::publish;
+use super::replay;
+use super::series::{self, Series};
+use super::{ApplyError, ApplyOptions};
+use crate::metadata::Timestamp;
+use crate::{Plan, model};
+use gitmonger_fixtures::{BlobFixture, GitRepository};
+use gitmonger_vcs::write::{CommitSpec, RefEdit, SignMode, Signature, Storage, VcsBackend, Writer};
+use std::collections::BTreeMap;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -15,13 +23,14 @@ fn fixture_plan(fixture: &BlobFixture) -> Plan {
 }
 
 fn prepared_series() -> (BlobFixture, Writer, Prepared, Series) {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let plan = fixture_plan(&fixture);
     let mut backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
     let options = ApplyOptions::default();
-    let mut prepared = prepare(&backend, repository.path(), &plan, &options).expect("prepare");
-    let series = build_series(
+    let mut prepared =
+        prepare::prepare(&backend, repository.path(), &plan, &options).expect("prepare");
+    let series = series::build_series(
         &mut backend,
         &mut prepared,
         &options,
@@ -40,14 +49,15 @@ fn prepared_series() -> (BlobFixture, Writer, Prepared, Series) {
 
 #[test]
 fn unit_count_limit_precedes_repository_inspection_and_replay() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let mut plan = fixture_plan(&fixture);
     let unit = plan.units.first().expect("fixture unit").clone();
     plan.units = vec![unit; crate::limits::MAX_SPLIT_COMMITS + 1];
     plan.meta.target = "missing-target".to_owned();
     let backend = Writer::open(repository.path(), Storage::Memory).expect("backend");
-    let Err(error) = prepare(&backend, repository.path(), &plan, &ApplyOptions::default()) else {
+    let Err(error) = prepare::prepare(&backend, repository.path(), &plan, &ApplyOptions::default())
+    else {
         panic!("oversized plan accepted");
     };
     assert_eq!(error.code(), "plan.resources");
@@ -56,11 +66,11 @@ fn unit_count_limit_precedes_repository_inspection_and_replay() {
 
 #[test]
 fn unsigned_preview_does_not_require_an_actual_good_signature() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let plan = fixture_plan(&fixture);
     let head = repository.head_oid().expect("head");
-    let report = apply(
+    let report = replay::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -100,7 +110,7 @@ fn provenance_budget_requires_single_parent_ancestry_to_the_source() {
                 sign: SignMode::Off,
             })
             .expect("malformed provenance record");
-        let error = ensure_plan_budget(
+        let error = publish::ensure_plan_budget(
             &backend,
             &prepared,
             &series,
@@ -121,7 +131,7 @@ fn provenance_depth_accepts_the_boundary_and_rejects_exhaustion() {
             .store_plan(&current, "plan", &prepared.runner)
             .expect("bounded provenance chain");
     }
-    ensure_plan_budget(
+    publish::ensure_plan_budget(
         &backend,
         &prepared,
         &series,
@@ -132,7 +142,7 @@ fn provenance_depth_accepts_the_boundary_and_rejects_exhaustion() {
     current = backend
         .store_plan(&current, "plan", &prepared.runner)
         .expect("extra node");
-    let error = ensure_plan_budget(
+    let error = publish::ensure_plan_budget(
         &backend,
         &prepared,
         &series,
@@ -145,7 +155,7 @@ fn provenance_depth_accepts_the_boundary_and_rejects_exhaustion() {
 
 #[test]
 fn malformed_existing_provenance_prevents_branch_publication() {
-    let fixture = blob_fixture().expect("fixture");
+    let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let plan = fixture_plan(&fixture);
     let mut backend = Writer::open(repository.path(), Storage::Persistent).expect("backend");
@@ -181,7 +191,7 @@ fn malformed_existing_provenance_prevents_branch_publication() {
         )
         .expect("install malformed fixture ref");
     drop(backend);
-    let error = apply(
+    let error = replay::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -320,7 +330,7 @@ fn library_plan_message_over_commit_limit_writes_no_commit_or_run_ref() {
     plan.units[0].body = Some("x".repeat(20 * 1024 * 1024));
     let head = repository.head_oid().expect("head");
     let commits = commit_sizes(&repository).expect("commits");
-    let error = apply(
+    let error = replay::apply(
         repository.path(),
         &plan,
         &ApplyOptions {
@@ -360,7 +370,7 @@ fn apply_with_second_commit_resized(
     unsigned_bytes: usize,
 ) -> TestResult<ApplyError> {
     let mut backend = Writer::open(repository.path(), Storage::Persistent)?;
-    let result = apply_backend(
+    let result = replay::apply_backend(
         &mut backend,
         repository.path(),
         plan,
@@ -419,7 +429,7 @@ fn commit_over_limit_in_any_signing_mode_leaves_branch_and_run_ref_bounded() {
         // Only the signed cases need `ssh-keygen`; the unsigned case runs
         // everywhere.
         if sign
-            && skip_without_host_tool(
+            && gitmonger_fixtures::skip_without_host_tool(
                 &format!(
                     "commit_over_limit_in_any_signing_mode_leaves_branch_and_run_ref_bounded ({label})"
                 ),

@@ -1,9 +1,18 @@
 //! Conservative path resolution against immutable endpoint trees.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::path::Path;
 
-use gitmonger_lang::{Diagnostic, Language, ModuleRef, PythonModuleExports, ReferenceKind};
-use gitmonger_vcs::{Snapshot, TreeEntry, VcsBackend};
+use gitmonger_lang::Diagnostic;
+use gitmonger_lang::Language;
+use gitmonger_lang::ModuleRef;
+use gitmonger_lang::PythonModuleExports;
+use gitmonger_lang::ReferenceKind;
+use gitmonger_vcs::Snapshot;
+use gitmonger_vcs::TreeEntry;
+use gitmonger_vcs::VcsBackend;
 
 use super::{BinarySize, OrderError, PathDependency};
 use crate::limits::{
@@ -42,9 +51,9 @@ pub(super) fn read<B: VcsBackend>(
         dependency_bytes: 0,
         python_exports: BTreeMap::new(),
     };
-    reader.endpoint(&snapshot.target_tree, false)?;
+    reader.endpoint(&snapshot.target_tree, EndpointMode::Target)?;
     if !reader.deleted.is_empty() {
-        reader.endpoint(&snapshot.base_tree, true)?;
+        reader.endpoint(&snapshot.base_tree, EndpointMode::Deletion)?;
     }
     let mut dependencies = Vec::new();
     dependencies
@@ -54,10 +63,10 @@ pub(super) fn read<B: VcsBackend>(
     Ok((dependencies, reader.findings))
 }
 
-struct Reader<'a, B> {
-    backend: &'a B,
-    changed: BTreeSet<&'a str>,
-    deleted: BTreeSet<&'a str>,
+struct Reader<'changed_paths, B> {
+    backend: &'changed_paths B,
+    changed: BTreeSet<&'changed_paths str>,
+    deleted: BTreeSet<&'changed_paths str>,
     dependencies: BTreeSet<PathDependency>,
     findings: Vec<Finding>,
     total_bytes: usize,
@@ -65,34 +74,63 @@ struct Reader<'a, B> {
     python_exports: BTreeMap<String, Option<PythonModuleExports>>,
 }
 
-struct ResolutionIndex<'a> {
-    paths: BTreeSet<&'a str>,
+struct ResolutionIndex<'endpoint_paths> {
+    paths: BTreeSet<&'endpoint_paths str>,
     modules: BTreeMap<String, String>,
-    go_by_directory: BTreeMap<&'a str, Vec<&'a str>>,
+    go_by_directory: BTreeMap<&'endpoint_paths str, Vec<&'endpoint_paths str>>,
+    rust_roots: BTreeMap<String, RustTargetRoot>,
+    rust_manifests: BTreeSet<String>,
+}
+
+struct RustTargetRoot {
+    package_dir: String,
+    module_dir: String,
+}
+
+#[derive(Clone, Copy)]
+enum EndpointMode {
+    Target,
+    Deletion,
+}
+
+impl EndpointMode {
+    const fn is_deletion(self) -> bool {
+        matches!(self, Self::Deletion)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PythonMatchMode {
+    ModuleOrPackage,
+    PackageOnly,
 }
 
 impl<B: VcsBackend> Reader<'_, B> {
-    fn endpoint(&mut self, tree: &str, deletion: bool) -> Result<(), OrderError> {
+    fn endpoint(&mut self, tree: &str, mode: EndpointMode) -> Result<(), OrderError> {
         self.python_exports.clear();
         let entries = endpoint_entries(self.backend, tree)?;
         let paths: BTreeSet<_> = entries.keys().map(String::as_str).collect();
         let mut go_by_directory = BTreeMap::<&str, Vec<&str>>::new();
         for path in &paths {
-            if std::path::Path::new(path).extension() == Some(std::ffi::OsStr::new("go")) {
+            if Path::new(path).extension() == Some(OsStr::new("go")) {
                 let files = go_by_directory.entry(parent(path)).or_default();
                 files.try_reserve(1).map_err(super::resources)?;
                 files.push(path);
             }
         }
         let modules = go_modules(self.backend, &entries, &mut self.total_bytes)?;
+        let (rust_roots, rust_manifests) =
+            rust_roots(self.backend, &entries, &mut self.total_bytes)?;
         let index = ResolutionIndex {
             paths,
             modules,
             go_by_directory,
+            rust_roots,
+            rust_manifests,
         };
         for (path, entry) in &entries {
             if self.changed.contains(path.as_str()) && matches!(entry.mode, 0o100_644 | 0o100_755) {
-                self.source(path, entry, &index, &entries, deletion)?;
+                self.source(path, entry, &index, &entries, mode)?;
             }
         }
         Ok(())
@@ -123,7 +161,8 @@ impl<B: VcsBackend> Reader<'_, B> {
             if module_file {
                 continue;
             }
-            let init = python_module_matches(base, importer_stub, true, paths);
+            let init =
+                python_module_matches(base, importer_stub, PythonMatchMode::PackageOnly, paths);
             let prefix = format!("{base}/");
             let has_children = paths
                 .range(prefix.as_str()..)
@@ -146,9 +185,7 @@ impl<B: VcsBackend> Reader<'_, B> {
             return Ok((BTreeSet::new(), None));
         };
         for initializer in &initializers {
-            let evidence = if let Some(evidence) = self.python_exports.get(initializer) {
-                evidence.clone()
-            } else {
+            if !self.python_exports.contains_key(initializer) {
                 let entry = entries.get(initializer).ok_or_else(|| {
                     OrderError::new("order.internal", "Python initializer entry disappeared")
                 })?;
@@ -160,17 +197,24 @@ impl<B: VcsBackend> Reader<'_, B> {
                     gitmonger_lang::python_module_scope_exports(&bytes).map_err(|error| {
                         OrderError::new("order.extraction", format!("{initializer}: {error}"))
                     })?;
-                self.python_exports
-                    .insert(initializer.clone(), parsed.clone());
-                parsed
-            };
-            let Some(exports) = evidence else {
-                return Ok((
-                    BTreeSet::new(),
-                    Some(format!(
-                        "member reference {module:?} is ambiguous due to dynamic package exports"
-                    )),
-                ));
+                self.python_exports.insert(initializer.clone(), parsed);
+            }
+            let exports = match self.python_exports.get(initializer) {
+                Some(Some(exports)) => exports,
+                Some(None) => {
+                    return Ok((
+                        BTreeSet::new(),
+                        Some(format!(
+                            "member reference {module:?} is ambiguous due to dynamic package exports"
+                        )),
+                    ));
+                }
+                None => {
+                    return Err(OrderError::new(
+                        "order.internal",
+                        "Python initializer exports disappeared from cache",
+                    ));
+                }
             };
             if exports
                 .attributes
@@ -188,7 +232,12 @@ impl<B: VcsBackend> Reader<'_, B> {
             .find(|submodule| submodule.binding == member)
             .map_or(member, |submodule| submodule.module.as_str());
         let candidate_base = format!("{base}/{submodule}");
-        let found = python_module_matches(&candidate_base, importer_stub, false, paths);
+        let found = python_module_matches(
+            &candidate_base,
+            importer_stub,
+            PythonMatchMode::ModuleOrPackage,
+            paths,
+        );
         Ok((found, None))
     }
 
@@ -198,7 +247,7 @@ impl<B: VcsBackend> Reader<'_, B> {
         entry: &TreeEntry,
         index: &ResolutionIndex<'_>,
         entries: &BTreeMap<String, TreeEntry>,
-        deletion: bool,
+        mode: EndpointMode,
     ) -> Result<(), OrderError> {
         let Some(language) = Language::detect(path) else {
             return Ok(());
@@ -269,7 +318,7 @@ impl<B: VcsBackend> Reader<'_, B> {
             for prerequisite in resolved {
                 if prerequisite == path
                     || !self.changed.contains(prerequisite.as_str())
-                    || (deletion && !self.deleted.contains(prerequisite.as_str()))
+                    || (mode.is_deletion() && !self.deleted.contains(prerequisite.as_str()))
                 {
                     continue;
                 }
@@ -295,7 +344,7 @@ impl<B: VcsBackend> Reader<'_, B> {
                     start_line: reference.start_line,
                     end_line: reference.end_line,
                     declaration: reference.kind == ReferenceKind::Declaration,
-                    deletion,
+                    deletion: mode.is_deletion(),
                 });
             }
         }
@@ -337,7 +386,7 @@ fn endpoint_entries<B: VcsBackend>(
     let mut pending = vec![(String::new(), tree.to_owned(), 0_usize)];
     let mut visited = 0_usize;
     while let Some((prefix, oid, depth)) = pending.pop() {
-        let children = backend.read_tree(&oid)?;
+        let children = backend.read_tree_bounded(&oid, gitmonger_vcs::limits::MAX_SOURCE_BYTES)?;
         visited = visited
             .checked_add(children.len())
             .ok_or_else(|| super::resources("tree entry count overflow"))?;
@@ -452,6 +501,125 @@ fn go_modules<B: VcsBackend>(
     Ok(result)
 }
 
+fn rust_roots<B: VcsBackend>(
+    backend: &B,
+    entries: &BTreeMap<String, TreeEntry>,
+    total_bytes: &mut usize,
+) -> Result<(BTreeMap<String, RustTargetRoot>, BTreeSet<String>), OrderError> {
+    let mut roots = BTreeMap::new();
+    let mut manifests_found = BTreeSet::new();
+    let mut manifests = 0_usize;
+    for (path, entry) in entries {
+        if path.rsplit('/').next() != Some("Cargo.toml")
+            || !matches!(entry.mode, 0o100_644 | 0o100_755)
+        {
+            continue;
+        }
+        manifests += 1;
+        if manifests > super::resource::MAX_CARGO_MANIFESTS {
+            return Err(super::resources("too many Cargo manifests"));
+        }
+        let package_dir = parent(path);
+        manifests_found.insert(package_dir.to_owned());
+        let bytes = backend.read_blob_bounded(
+            &entry.oid,
+            source_limit(*total_bytes)?.min(super::resource::MAX_CARGO_MANIFEST_BYTES),
+        )?;
+        account_source_bytes(total_bytes, bytes.len())?;
+        if bytes.len() > super::resource::MAX_CARGO_MANIFEST_BYTES {
+            return Err(super::resources(format!(
+                "Cargo manifest exceeds {}",
+                BinarySize(super::resource::MAX_CARGO_MANIFEST_BYTES)
+            )));
+        }
+        let Ok(manifest) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let Ok(manifest) = toml::from_str::<toml::Value>(manifest) else {
+            continue;
+        };
+        add_rust_package_roots(package_dir, &manifest, entries, &mut roots);
+    }
+    Ok((roots, manifests_found))
+}
+
+fn add_rust_package_roots(
+    package_dir: &str,
+    manifest: &toml::Value,
+    entries: &BTreeMap<String, TreeEntry>,
+    roots: &mut BTreeMap<String, RustTargetRoot>,
+) {
+    let Some(package) = manifest.get("package") else {
+        return;
+    };
+    if let Some(path) = manifest
+        .get("lib")
+        .and_then(|target| target.get("path"))
+        .and_then(toml::Value::as_str)
+        .and_then(|target| join(package_dir, target))
+    {
+        roots.insert(
+            path.clone(),
+            RustTargetRoot {
+                package_dir: package_dir.into(),
+                module_dir: parent(&path).into(),
+            },
+        );
+    } else if package.get("autolib").and_then(toml::Value::as_bool) != Some(false)
+        && let Some(path) = join(package_dir, "src/lib.rs")
+        && entries.contains_key(&path)
+    {
+        roots.insert(
+            path.clone(),
+            RustTargetRoot {
+                package_dir: package_dir.into(),
+                module_dir: parent(&path).into(),
+            },
+        );
+    }
+    if let Some(targets) = manifest.get("bin").and_then(toml::Value::as_array) {
+        for target in targets {
+            if let Some(path) = target
+                .get("path")
+                .and_then(toml::Value::as_str)
+                .and_then(|target| join(package_dir, target))
+            {
+                roots.insert(
+                    path.clone(),
+                    RustTargetRoot {
+                        package_dir: package_dir.into(),
+                        module_dir: parent(&path).into(),
+                    },
+                );
+            }
+        }
+    }
+    let autobins = package.get("autobins").and_then(toml::Value::as_bool) != Some(false);
+    if autobins {
+        let main_path = join(package_dir, "src/main.rs");
+        let bin_directory = join(package_dir, "src/bin").unwrap_or_default();
+        for candidate in entries.keys().filter(|candidate| {
+            Some(candidate.as_str()) == main_path.as_deref()
+                || candidate.starts_with(&format!("{bin_directory}/"))
+        }) {
+            let is_bin = Path::new(candidate).extension() == Some(OsStr::new("rs"))
+                && (Some(candidate.as_str()) == main_path.as_deref()
+                    || candidate.rsplit('/').next() == Some("main.rs")
+                        && parent(parent(candidate)) == bin_directory
+                    || parent(candidate) == bin_directory);
+            if is_bin {
+                roots.insert(
+                    candidate.clone(),
+                    RustTargetRoot {
+                        package_dir: package_dir.into(),
+                        module_dir: parent(candidate).into(),
+                    },
+                );
+            }
+        }
+    }
+}
+
 fn candidates(
     language: Language,
     path: &str,
@@ -459,7 +627,13 @@ fn candidates(
     index: &ResolutionIndex<'_>,
 ) -> (BTreeSet<String>, bool) {
     match language {
-        Language::Rust => rust(path, reference, &index.paths),
+        Language::Rust => rust(
+            path,
+            reference,
+            &index.paths,
+            &index.rust_roots,
+            &index.rust_manifests,
+        ),
         Language::Python => {
             let (resolved, local) =
                 python_for_importer(path, &reference.module, python_is_stub(path), &index.paths);
@@ -528,33 +702,71 @@ fn first_matches(bases: &[String], suffixes: &[&str], paths: &BTreeSet<&str>) ->
     BTreeSet::new()
 }
 
-fn rust(path: &str, reference: &ModuleRef, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
+fn rust(
+    path: &str,
+    reference: &ModuleRef,
+    paths: &BTreeSet<&str>,
+    rust_roots: &BTreeMap<String, RustTargetRoot>,
+    rust_manifests: &BTreeSet<String>,
+) -> (BTreeSet<String>, bool) {
     if reference.module.starts_with("::") {
         return (BTreeSet::new(), false);
     }
     let module = reference.module.as_str();
-    let directory = parent(path);
-    let basename = path.rsplit('/').next().unwrap_or(path);
-    let current = if matches!(basename, "lib.rs" | "main.rs" | "mod.rs") {
-        directory.to_owned()
-    } else {
-        path.strip_suffix(".rs").unwrap_or(path).to_owned()
-    };
-    let root = path.rsplit_once("/src/").map_or_else(
-        || {
-            if path.starts_with("src/") {
-                "src".into()
-            } else {
-                directory.into()
-            }
-        },
-        |(prefix, _)| format!("{prefix}/src"),
-    );
     let declaration = reference.kind == ReferenceKind::Declaration;
     let local = declaration
         || module.starts_with("crate::")
         || module.starts_with("super::")
         || module.starts_with("self::");
+    let directory = parent(path);
+    let basename = path.rsplit('/').next().unwrap_or(path);
+    let manifest_dir = rust_manifests
+        .iter()
+        .filter(|root| {
+            root.is_empty()
+                || path
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+        .max_by_key(|root| root.len());
+    let cargo_root = rust_roots
+        .iter()
+        .filter(|(root_path, target)| {
+            Some(target.package_dir.as_str()) == manifest_dir.map(String::as_str)
+                && (root_path.as_str() == path
+                    || path
+                        .strip_prefix(target.module_dir.as_str())
+                        .is_some_and(|suffix| suffix.starts_with('/')))
+        })
+        .max_by_key(|(_, target)| target.module_dir.len());
+    if cargo_root.is_none() && manifest_dir.is_some() {
+        return (BTreeSet::new(), local);
+    }
+    let is_target_root = cargo_root.is_some_and(|(root, _)| root == path);
+    let current = if is_target_root || matches!(basename, "lib.rs" | "main.rs" | "mod.rs") {
+        directory.to_owned()
+    } else {
+        path.strip_suffix(".rs").unwrap_or(path).to_owned()
+    };
+    let root = cargo_root.map_or_else(
+        || {
+            if path.starts_with("src/bin/") || path.contains("/src/bin/") {
+                directory.into()
+            } else {
+                path.rsplit_once("/src/").map_or_else(
+                    || {
+                        if path.starts_with("src/") {
+                            "src".into()
+                        } else {
+                            directory.into()
+                        }
+                    },
+                    |(prefix, _)| format!("{prefix}/src"),
+                )
+            }
+        },
+        |(_, target)| target.module_dir.clone(),
+    );
     let (base, mut rest) = if let Some(rest) = module.strip_prefix("crate::") {
         (root.clone(), rest)
     } else if let Some(rest) = module.strip_prefix("self::") {
@@ -589,7 +801,7 @@ fn rust(path: &str, reference: &ModuleRef, paths: &BTreeSet<&str>) -> (BTreeSet<
 }
 
 fn python_is_stub(path: &str) -> bool {
-    std::path::Path::new(path)
+    Path::new(path)
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("pyi"))
 }
@@ -617,16 +829,25 @@ fn python_for_importer(
     paths: &BTreeSet<&str>,
 ) -> (BTreeSet<String>, bool) {
     let dots = module.bytes().take_while(|byte| *byte == b'.').count();
-    let bases = python_bases(path, module, paths);
+    let mut bases = python_bases(path, module, paths);
     let module = module.trim_start_matches('.');
-    let selected_bases = if dots > 0 {
-        bases.into_iter().take(1).collect::<Vec<_>>()
-    } else {
-        bases
-    };
-    let found = selected_bases
+    if dots > 0 {
+        bases.truncate(1);
+    }
+    let found = bases
         .iter()
-        .flat_map(|base| python_module_matches(base, stub, module.is_empty(), paths))
+        .flat_map(|base| {
+            python_module_matches(
+                base,
+                stub,
+                if module.is_empty() {
+                    PythonMatchMode::PackageOnly
+                } else {
+                    PythonMatchMode::ModuleOrPackage
+                },
+                paths,
+            )
+        })
         .collect();
     (found, dots > 0 && !module.is_empty())
 }
@@ -665,13 +886,19 @@ fn python_bases(path: &str, module: &str, paths: &BTreeSet<&str>) -> Vec<String>
 fn python_module_matches(
     base: &str,
     stub: bool,
-    package_only: bool,
+    mode: PythonMatchMode,
     paths: &BTreeSet<&str>,
 ) -> BTreeSet<String> {
-    let runtime_modules = if package_only { &[][..] } else { &[".py"][..] };
+    let runtime_modules = match mode {
+        PythonMatchMode::ModuleOrPackage => &[".py"][..],
+        PythonMatchMode::PackageOnly => &[][..],
+    };
     let runtime_packages = &["/__init__.py"][..];
     if stub {
-        let stub_modules = if package_only { &[][..] } else { &[".pyi"][..] };
+        let stub_modules = match mode {
+            PythonMatchMode::ModuleOrPackage => &[".pyi"][..],
+            PythonMatchMode::PackageOnly => &[][..],
+        };
         let stub_packages = &["/__init__.pyi"][..];
         let stub_matches = matching_python_suffixes(base, stub_modules, stub_packages, paths);
         if !stub_matches.is_empty() {
@@ -751,23 +978,14 @@ fn go(
     modules: &BTreeMap<String, String>,
     go_by_directory: &BTreeMap<&str, Vec<&str>>,
 ) -> (BTreeSet<String>, bool) {
-    let owner = modules
-        .iter()
-        .filter(|(root, _)| {
-            root.is_empty()
-                || path
-                    .strip_prefix(root.as_str())
-                    .is_some_and(|suffix| suffix.starts_with('/'))
-        })
-        .max_by_key(|(root, _)| root.len());
-    let Some((root, prefix)) = owner else {
+    let Some((root, prefix)) = go_owner(path, modules) else {
         return (BTreeSet::new(), false);
     };
     let suffix = if module == prefix {
         ""
     } else {
         let Some(suffix) = module
-            .strip_prefix(prefix.as_str())
+            .strip_prefix(prefix)
             .and_then(|tail| tail.strip_prefix('/'))
         else {
             return (BTreeSet::new(), false);
@@ -781,10 +999,27 @@ fn go(
         .get(directory.as_str())
         .into_iter()
         .flatten()
-        .filter(|candidate| !candidate.ends_with("_test.go"))
+        .filter(|candidate| {
+            !candidate.ends_with("_test.go")
+                && go_owner(candidate, modules)
+                    .is_some_and(|(candidate_root, _)| candidate_root == root)
+        })
         .map(|path| (*path).to_owned())
         .collect();
     (found, true)
+}
+
+fn go_owner<'a>(path: &str, modules: &'a BTreeMap<String, String>) -> Option<(&'a str, &'a str)> {
+    modules
+        .iter()
+        .filter(|(root, _)| {
+            root.is_empty()
+                || path
+                    .strip_prefix(root.as_str())
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
+        .max_by_key(|(root, _)| root.len())
+        .map(|(root, prefix)| (root.as_str(), prefix.as_str()))
 }
 
 fn include(path: &str, module: &str, paths: &BTreeSet<&str>) -> (BTreeSet<String>, bool) {
@@ -826,22 +1061,62 @@ mod tests {
     fn rust_resolves_module_prefixes_and_rejects_super_above_crate_root() {
         let paths = BTreeSet::from(["src/alpha.rs", "src/nested/child.rs", "alpha.rs"]);
         assert_eq!(
-            rust("src/beta.rs", &reference("super::alpha::value"), &paths).0,
+            rust(
+                "src/beta.rs",
+                &reference("super::alpha::value"),
+                &paths,
+                &BTreeMap::new(),
+                &BTreeSet::new()
+            )
+            .0,
             BTreeSet::from(["src/alpha.rs".into()])
         );
         assert_eq!(
             rust(
                 "src/nested/mod.rs",
                 &reference("self::child::Value"),
-                &paths
+                &paths,
+                &BTreeMap::new(),
+                &BTreeSet::new(),
             )
             .0,
             BTreeSet::from(["src/nested/child.rs".into()])
         );
         assert!(
-            rust("src/lib.rs", &reference("super::alpha::value"), &paths)
-                .0
-                .is_empty()
+            rust(
+                "src/lib.rs",
+                &reference("super::alpha::value"),
+                &paths,
+                &BTreeMap::new(),
+                &BTreeSet::new()
+            )
+            .0
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn rust_declared_binary_root_uses_sibling_module_directory() {
+        let paths = BTreeSet::from(["src/bin/helper.rs", "src/helper.rs"]);
+        let roots = BTreeMap::from([(
+            "src/bin/tool.rs".into(),
+            RustTargetRoot {
+                package_dir: String::new(),
+                module_dir: "src/bin".into(),
+            },
+        )]);
+        let mut reference = reference("helper");
+        reference.kind = ReferenceKind::Declaration;
+        assert_eq!(
+            rust(
+                "src/bin/tool.rs",
+                &reference,
+                &paths,
+                &roots,
+                &BTreeSet::from([String::new()])
+            )
+            .0,
+            BTreeSet::from(["src/bin/helper.rs".into()])
         );
     }
 

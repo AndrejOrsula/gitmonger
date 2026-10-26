@@ -1,8 +1,6 @@
 //! Core checker regressions for structural path replacements.
 
-use gitmonger_core::{
-    ChangedEntry, Meta, Plan, Policy, Snapshot, Timestamps, TreeEntry, Unit, check,
-};
+use gitmonger_core::{ChangedEntry, Meta, Plan, Policy, Snapshot, Timestamps, TreeEntry, Unit};
 
 fn snapshot(paths: &[(&str, bool)]) -> Snapshot {
     Snapshot {
@@ -70,7 +68,7 @@ fn split_leaf_to_directory_replacement_is_rejected_before_replay() {
         .renames
         .push(("old/gui/icon.png".into(), "assets/gui/icon.png".into()));
     // Keep the rename pair in one unit; only the structural replacement is split.
-    let report = check(
+    let report = gitmonger_core::check::check(
         &plan(&[
             &["assets"],
             &[
@@ -82,15 +80,22 @@ fn split_leaf_to_directory_replacement_is_rejected_before_replay() {
         ]),
         &state,
     );
-    assert!(!report.ok());
-    assert!(report.findings.iter().any(|finding| {
-        finding.code == "coverage.split_structure" && finding.path.as_deref() == Some("assets")
-    }));
+    assert!(
+        !report.ok(),
+        "splitting a leaf-to-directory replacement should be rejected"
+    );
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.code == "coverage.split_structure" && finding.path.as_deref() == Some("assets")
+        }),
+        "the split replacement should be reported at `assets`"
+    );
     assert!(
         !report
             .findings
             .iter()
-            .any(|finding| finding.code == "coverage.split_rename")
+            .any(|finding| finding.code == "coverage.split_rename"),
+        "the rename pair stays together, so it should not be reported as split"
     );
 }
 
@@ -102,7 +107,7 @@ fn split_directory_to_leaf_replacement_is_rejected() {
         ("assets/sub/other.png", false),
         ("assets-old/icon.png", false),
     ]);
-    let report = check(
+    let report = gitmonger_core::check::check(
         &plan(&[
             &["assets"],
             &["assets/gui/icon.png"],
@@ -111,10 +116,16 @@ fn split_directory_to_leaf_replacement_is_rejected() {
         ]),
         &state,
     );
-    assert!(!report.ok());
-    assert!(report.findings.iter().any(|finding| {
-        finding.code == "coverage.split_structure" && finding.path.as_deref() == Some("assets")
-    }));
+    assert!(
+        !report.ok(),
+        "splitting a directory-to-leaf replacement should be rejected"
+    );
+    assert!(
+        report.findings.iter().any(|finding| {
+            finding.code == "coverage.split_structure" && finding.path.as_deref() == Some("assets")
+        }),
+        "the split replacement should be reported at `assets`"
+    );
 }
 
 #[test]
@@ -137,13 +148,14 @@ fn complete_replacements_pass_and_prefix_lookalikes_stay_independent() {
             plan(&[&["icons", "icons/a.png"], &["icons-old/a.png"]]),
         ),
     ] {
-        let report = check(&plan, &state);
+        let report = gitmonger_core::check::check(&plan, &state);
         assert!(report.ok(), "{:?}", report.findings);
         assert!(
             !report
                 .findings
                 .iter()
-                .any(|finding| finding.code == "coverage.split_structure")
+                .any(|finding| finding.code == "coverage.split_structure"),
+            "a complete replacement must not be reported as split"
         );
     }
 }

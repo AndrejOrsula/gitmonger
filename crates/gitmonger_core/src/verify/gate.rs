@@ -1,9 +1,7 @@
 //! Gate reruns over the verified commits.
 
-use super::{
-    BackendError, ChangedEntry, VcsBackend, VerifyError, VerifyReport, allocation_error,
-    commit_changes, discover_reparent_receipt, is_regular_mode,
-};
+use super::{BackendError, ChangedEntry, VcsBackend, VerifyError, VerifyReport};
+use crate::gate::session::GateCommit;
 
 pub(super) fn run_gate<B: VcsBackend>(
     backend: &mut B,
@@ -33,7 +31,7 @@ pub(super) fn run_gate<B: VcsBackend>(
 pub(super) fn gate_commits<B: VcsBackend>(
     backend: &B,
     report: &VerifyReport,
-) -> Result<Vec<crate::gate::session::GateCommit>, VerifyError> {
+) -> Result<Vec<GateCommit>, VerifyError> {
     let base = backend
         .read_commit(&report.base)
         .map_err(VerifyError::Backend)?;
@@ -44,24 +42,29 @@ pub(super) fn gate_commits<B: VcsBackend>(
         .commits
         .len()
         .checked_add(2)
-        .ok_or_else(|| allocation_error("gate commit count overflow"))?;
+        .ok_or_else(|| super::repeated::allocation_error("gate commit count overflow"))?;
     let mut commits = Vec::new();
-    commits
-        .try_reserve_exact(capacity)
-        .map_err(|error| allocation_error(&format!("gate commit sequence: {error}")))?;
-    let descendant_start =
-        discover_reparent_receipt(backend, &target.oid, &report.head, &report.base, 0)
-            .ok()
-            .flatten()
-            .and_then(|receipt| receipt.plan)
-            .map(|plan| plan.units.len());
-    commits.push(crate::gate::session::GateCommit {
+    commits.try_reserve_exact(capacity).map_err(|error| {
+        super::repeated::allocation_error(&format!("gate commit sequence: {error}"))
+    })?;
+    let descendant_start = super::reparent::discover_reparent_receipt(
+        backend,
+        &target.oid,
+        &report.head,
+        &report.base,
+        0,
+    )
+    .ok()
+    .flatten()
+    .and_then(|receipt| receipt.plan)
+    .map(|plan| plan.units.len());
+    commits.push(GateCommit {
         stage: crate::GateStage::Base,
         oid: base.oid,
         tree: base.tree,
         paths: Vec::new(),
     });
-    commits.push(crate::gate::session::GateCommit {
+    commits.push(GateCommit {
         stage: crate::GateStage::Target,
         oid: target.oid,
         tree: target.tree,
@@ -70,12 +73,12 @@ pub(super) fn gate_commits<B: VcsBackend>(
     for (index, verified) in report.commits.iter().enumerate() {
         let unit = index
             .checked_add(1)
-            .ok_or_else(|| allocation_error("gate unit index overflow"))?;
+            .ok_or_else(|| super::repeated::allocation_error("gate unit index overflow"))?;
         let record = backend
             .read_commit(&verified.oid)
             .map_err(VerifyError::Backend)?;
-        let changes = commit_changes(backend, &record, 0)?;
-        commits.push(crate::gate::session::GateCommit {
+        let changes = super::tree::commit_changes(backend, &record, 0)?;
+        commits.push(GateCommit {
             stage: descendant_start.filter(|start| index >= *start).map_or(
                 crate::GateStage::Unit { unit },
                 |start| crate::GateStage::Descendant {
@@ -84,21 +87,18 @@ pub(super) fn gate_commits<B: VcsBackend>(
             ),
             oid: record.oid,
             tree: record.tree,
-            paths: gate_paths(&changes),
+            paths: gate_paths(changes),
         });
     }
     Ok(commits)
 }
 
-pub(super) fn gate_paths(changes: &[ChangedEntry]) -> Vec<String> {
+pub(super) fn gate_paths(changes: Vec<ChangedEntry>) -> Vec<String> {
     changes
-        .iter()
-        .filter_map(|change| {
-            change
-                .after
-                .as_ref()
-                .filter(|entry| is_regular_mode(entry.mode))
-                .map(|_| change.path.clone())
+        .into_iter()
+        .filter_map(|change| match change.after {
+            Some(entry) if super::is_regular_mode(entry.mode) => Some(change.path),
+            _ => None,
         })
         .collect()
 }

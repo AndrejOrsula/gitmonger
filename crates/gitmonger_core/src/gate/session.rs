@@ -49,6 +49,7 @@ pub struct GateRun {
 }
 
 /// Complete gate findings and restoration evidence.
+#[must_use]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct GateReport {
     /// Stable findings produced by the gate, probes, cache, and restoration.
@@ -84,7 +85,6 @@ impl GateReport {
 /// gate; notes are read and written only under that fingerprint, and a failed
 /// fingerprint disables the cache for the session with a `gate.cache_read`
 /// warning.
-#[must_use]
 pub fn execute<B: VcsBackend>(
     backend: &mut B,
     commits: &[GateCommit],
@@ -124,11 +124,7 @@ pub fn execute<B: VcsBackend>(
         return report;
     }
 
-    let host = if options.cache == CacheMode::Use {
-        session_host(&work_dir, &mut report)
-    } else {
-        None
-    };
+    let host = session_cache_host(options, &work_dir, &mut report);
 
     let (target_dir, target_dir_error) = if super::rust::can_isolate_target_dir(&options.argv) {
         match IsolatedTargetDir::create() {
@@ -213,15 +209,7 @@ impl<B: VcsBackend> Coordinator<'_, B> {
         }
         // An interrupt after the last gate passed still keeps the caller from
         // publishing the series.
-        if crate::process::interrupt::requested().is_some()
-            && !self
-                .report
-                .findings
-                .iter()
-                .any(|finding| finding.code == "gate.interrupted")
-        {
-            push_interrupted_finding(&mut self.report, None, "interrupted after the gates ran");
-        }
+        record_pending_interrupt(&mut self.report, "interrupted after the gates ran");
         if self.unsafe_restore {
             self.report.restored = false;
         } else {
@@ -233,6 +221,13 @@ impl<B: VcsBackend> Coordinator<'_, B> {
         {
             write_pending_cache(self.backend, actor, self.pending_cache, &mut self.report);
         }
+        // Restoration and cache publication must finish even after a signal.
+        // Poll again after cleanup so a request arriving during restoration
+        // cannot leave a successful report paired with an interrupted CLI exit.
+        record_pending_interrupt(
+            &mut self.report,
+            "interrupted while restoring the original checkout",
+        );
         self.report
     }
 
@@ -436,6 +431,7 @@ fn run_process(
         &options.argv,
         target_dir,
         target_dir_error,
+        options.timeout.unwrap_or(process::DEFAULT_PROBE_TIMEOUT),
     );
     match process::run_with_target_dir(work_dir, &options.argv, target_dir, options.timeout) {
         Ok(supervised) => {
@@ -449,7 +445,13 @@ fn run_process(
             let mut evidence = Vec::new();
             let mut probe_results = Vec::new();
             if success {
-                let outcome = probe::finish(before, work_dir, &options.argv, &commit.paths);
+                let outcome = probe::finish_with_timeout(
+                    before,
+                    work_dir,
+                    &options.argv,
+                    &commit.paths,
+                    options.timeout.unwrap_or(process::DEFAULT_PROBE_TIMEOUT),
+                );
                 evidence = outcome.evidence;
                 probe_results = outcome.results;
                 let mut findings = outcome.findings;
@@ -640,6 +642,17 @@ fn restore_original<B: VcsBackend>(
     }
 }
 
+fn record_pending_interrupt(report: &mut GateReport, message: &str) {
+    if crate::process::interrupt::requested().is_some()
+        && !report
+            .findings
+            .iter()
+            .any(|finding| finding.code == "gate.interrupted")
+    {
+        push_interrupted_finding(report, None, message);
+    }
+}
+
 fn check_gate_head<B: VcsBackend>(backend: &B, expected: &str) -> Result<(), BackendError> {
     let state = backend.checkout_state()?;
     if state.head != expected || state.branch.is_some() {
@@ -676,6 +689,30 @@ fn check_branch<B: VcsBackend>(backend: &B, original: &CheckoutState) -> Result<
 /// disabled. The gates run either way.
 fn session_host(work_dir: &Path, report: &mut GateReport) -> Option<cache::HostFingerprint> {
     usable_host(cache::host_fingerprint(work_dir), report)
+}
+
+fn session_cache_host(
+    options: &GateOptions,
+    work_dir: &Path,
+    report: &mut GateReport,
+) -> Option<cache::HostFingerprint> {
+    if options.cache != CacheMode::Use {
+        return None;
+    }
+    if cache::has_cargo_config_override(&options.argv) {
+        push_finding(
+            report,
+            Finding {
+                code: "gate.cache_read".into(),
+                severity: Severity::Warn,
+                path: None,
+                unit: None,
+                message: "gate cache disabled for this session: command-line Cargo configuration or working-directory override cannot be fingerprinted".into(),
+            },
+        );
+        return None;
+    }
+    session_host(work_dir, report)
 }
 
 /// Keep a host fingerprint for the session's cache, or report why it failed
@@ -1032,11 +1069,7 @@ fn push_run(report: &mut GateReport, run: GateRun) {
     }
 }
 
-trait StageName {
-    fn stage_name(&self) -> &'static str;
-}
-
-impl StageName for GateCommit {
+impl GateCommit {
     fn stage_name(&self) -> &'static str {
         match self.stage {
             GateStage::Base => "base",
@@ -1050,14 +1083,202 @@ impl StageName for GateCommit {
 #[cfg(test)]
 mod tests {
     use super::IsolatedTargetDir;
+    use std::cell::RefCell;
     use std::collections::BTreeSet;
+    use std::env;
     use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::{Arc, Barrier};
 
-    use super::{GateReport, cache_covers_paths, usable_host};
+    use super::{
+        GateCommit, GateReport, cache_covers_paths, execute, session_cache_host, usable_host,
+    };
     use crate::Severity;
     use crate::gate::cache::{self, SourceEvidence};
+    use crate::gate::{CacheMode, GateOptions, GateStage};
     use crate::limits::MAX_BUILD_ENV_BYTES;
+    use gitmonger_vcs::{
+        BackendError, CheckoutState, CommitRecord, CommitSpec, Dirty, Published, RefEdit, RefValue,
+        RepoState, Signature, Snapshot, TreeEntry, VcsBackend,
+    };
+
+    const RESTORE_INTERRUPT_CHILD: &str = "GITMONGER_CORE_RESTORE_INTERRUPT_CHILD";
+
+    struct ClearInterruptOnDrop;
+
+    impl Drop for ClearInterruptOnDrop {
+        fn drop(&mut self) {
+            crate::process::interrupt::clear();
+        }
+    }
+
+    struct InterruptDuringRestore {
+        work_dir: PathBuf,
+        state: RefCell<CheckoutState>,
+    }
+
+    impl InterruptDuringRestore {
+        fn unsupported<T>(operation: &str) -> Result<T, BackendError> {
+            Err(BackendError::new(
+                "test.unsupported",
+                format!("unexpected backend call: {operation}"),
+            ))
+        }
+    }
+
+    impl VcsBackend for InterruptDuringRestore {
+        fn inspect(&self, _: &str, _: &str) -> Result<Snapshot, BackendError> {
+            Self::unsupported("inspect")
+        }
+        fn state(&self) -> Result<RepoState, BackendError> {
+            Self::unsupported("state")
+        }
+        fn read_commit(&self, _: &str) -> Result<CommitRecord, BackendError> {
+            Self::unsupported("read_commit")
+        }
+        fn tree_of(&self, _: &str) -> Result<String, BackendError> {
+            Self::unsupported("tree_of")
+        }
+        fn build_tree(&mut self, _: &str, _: &str, _: &[String]) -> Result<String, BackendError> {
+            Self::unsupported("build_tree")
+        }
+        fn commit(&mut self, _: &CommitSpec) -> Result<String, BackendError> {
+            Self::unsupported("commit")
+        }
+        fn store_plan(&mut self, _: &str, _: &str, _: &Signature) -> Result<String, BackendError> {
+            Self::unsupported("store_plan")
+        }
+        fn runner(&self) -> Result<Signature, BackendError> {
+            Self::unsupported("runner")
+        }
+        fn signing_default(&self) -> Result<bool, BackendError> {
+            Self::unsupported("signing_default")
+        }
+        fn signature_state(&self, _: &str) -> Result<char, BackendError> {
+            Self::unsupported("signature_state")
+        }
+        fn ref_value(&self, _: &str) -> Result<Option<String>, BackendError> {
+            Ok(None)
+        }
+        fn refs(&self, _: &str) -> Result<Vec<RefValue>, BackendError> {
+            Self::unsupported("refs")
+        }
+        fn edit_refs(&mut self, _: &[RefEdit], _: &Signature) -> Result<(), BackendError> {
+            Self::unsupported("edit_refs")
+        }
+        fn published(&self, _: &str, _: &str) -> Result<Published, BackendError> {
+            Self::unsupported("published")
+        }
+        fn read_blob(&self, _: &str) -> Result<Vec<u8>, BackendError> {
+            Self::unsupported("read_blob")
+        }
+        fn read_tree(&self, _: &str) -> Result<Vec<(String, TreeEntry)>, BackendError> {
+            Self::unsupported("read_tree")
+        }
+        fn work_dir(&self) -> Result<PathBuf, BackendError> {
+            Ok(self.work_dir.clone())
+        }
+        fn checkout_state(&self) -> Result<CheckoutState, BackendError> {
+            Ok(self.state.borrow().clone())
+        }
+        fn checkout(&mut self, commit: &str) -> Result<(), BackendError> {
+            *self.state.get_mut() = CheckoutState {
+                head: commit.to_owned(),
+                branch: None,
+            };
+            Ok(())
+        }
+        fn dirtied_against(&self, _: &str) -> Result<Dirty, BackendError> {
+            Ok(Dirty::default())
+        }
+        fn restore_checkout(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
+            *self.state.get_mut() = state.clone();
+            crate::process::interrupt::request().store(2, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn interrupt_arriving_during_restore_marks_the_completed_report() {
+        if env::var_os(RESTORE_INTERRUPT_CHILD).is_none() {
+            let directory = tempfile::tempdir().expect("child marker directory");
+            let marker = directory.path().join("restore-interrupt-child-ran");
+            let output = Command::new(env::current_exe().expect("test executable"))
+                .args([
+                    "--exact",
+                    "gate::session::tests::interrupt_arriving_during_restore_marks_the_completed_report",
+                    "--nocapture",
+                ])
+                .env(RESTORE_INTERRUPT_CHILD, &marker)
+                .output()
+                .expect("restore interrupt child process");
+            assert!(
+                output.status.success(),
+                "restore interrupt child failed with {}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(
+                marker.is_file(),
+                "restore interrupt child exited successfully without running the test body\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        let child_marker = PathBuf::from(
+            env::var_os(RESTORE_INTERRUPT_CHILD).expect("child marker environment variable"),
+        );
+
+        crate::process::interrupt::clear();
+        let _clear_interrupt = ClearInterruptOnDrop;
+        let directory = tempfile::tempdir().expect("temporary working directory");
+        fs::write(directory.path().join("fixture"), b"worktree").expect("fixture file");
+        let original = CheckoutState {
+            head: "original-head".into(),
+            branch: None,
+        };
+        let mut backend = InterruptDuringRestore {
+            work_dir: directory.path().to_path_buf(),
+            state: RefCell::new(original.clone()),
+        };
+        let commits = [GateCommit {
+            stage: GateStage::Base,
+            oid: "gate-head".into(),
+            tree: "gate-tree".into(),
+            paths: Vec::new(),
+        }];
+        let options = GateOptions {
+            argv: vec!["true".into()],
+            cache: CacheMode::Bypass,
+            ..GateOptions::default()
+        };
+
+        let report = execute(&mut backend, &commits, &options, None);
+
+        assert_eq!(*backend.state.borrow(), original);
+        assert!(report.restored, "{report:?}");
+        assert_eq!(report.runs.len(), 1);
+        assert!(
+            report.runs[0]
+                .result
+                .as_ref()
+                .is_some_and(|result| result.status.success)
+        );
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "gate.interrupted")
+                .count(),
+            1
+        );
+        assert_eq!(report.exit_code(), 3);
+        fs::write(child_marker, b"restore interrupt test body completed")
+            .expect("write child test completion marker");
+    }
 
     #[test]
     fn rust_cache_coverage_is_specific_to_requested_paths() {
@@ -1110,6 +1331,51 @@ mod tests {
             "{}",
             finding.message
         );
+    }
+
+    #[test]
+    fn cargo_working_directory_overrides_bypass_cache_admission() {
+        let directory = tempfile::tempdir().expect("temporary working directory");
+        for argv in [
+            vec![
+                "cargo".into(),
+                "+nightly".into(),
+                "--quiet".into(),
+                "-C".into(),
+                "nested".into(),
+                "check".into(),
+            ],
+            vec![
+                "cargo".into(),
+                "+nightly".into(),
+                "--locked".into(),
+                "-Cnested".into(),
+                "check".into(),
+            ],
+        ] {
+            let options = GateOptions {
+                argv,
+                cache: CacheMode::Use,
+                ..GateOptions::default()
+            };
+            let mut report = GateReport::default();
+            assert_eq!(
+                session_cache_host(&options, directory.path(), &mut report),
+                None
+            );
+            let [finding] = report.findings.as_slice() else {
+                panic!("one cache bypass warning expected: {:?}", report.findings);
+            };
+            assert_eq!(finding.code, "gate.cache_read");
+            assert_eq!(finding.severity, Severity::Warn);
+            assert!(
+                finding
+                    .message
+                    .contains("command-line Cargo configuration or working-directory override"),
+                "{}",
+                finding.message
+            );
+        }
     }
 
     #[test]

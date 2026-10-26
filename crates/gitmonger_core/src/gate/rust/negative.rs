@@ -6,21 +6,22 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use super::evidence::FreshnessRecord;
 use super::metadata::PackageScope;
-use super::paths::{normalize_source, reject_symlink_components};
+use super::paths;
 use crate::limits::{MAX_CARGO_MANIFEST_DEPTH, MAX_RUST_NEGATIVE_PATHS, MAX_RUST_SOURCE_PATHS};
 
 pub(super) fn negative_coverage(
     repository: &Path,
     paths: &[String],
     packages: &[PackageScope],
-    records: &[(bool, Option<BTreeSet<String>>)],
+    records: &[FreshnessRecord],
     fresh_sources: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>, &'static str> {
     if paths.len() > MAX_RUST_NEGATIVE_PATHS {
         return Err("Rust negative-coverage path count exceeded its bound");
     }
-    if records.iter().any(|(_, roots)| roots.is_none()) {
+    if records.iter().any(|record| record.target_roots.is_none()) {
         return Ok(BTreeSet::new());
     }
     let mut scopes: BTreeMap<&str, Vec<&PackageScope>> = BTreeMap::new();
@@ -57,24 +58,38 @@ pub(super) fn negative_coverage(
     Ok(covered)
 }
 
+struct TargetRootFreshness {
+    seen: bool,
+    proven: bool,
+}
+
 fn target_root_freshness(
     packages: &[PackageScope],
-    records: &[(bool, Option<BTreeSet<String>>)],
-) -> BTreeMap<String, (bool, bool)> {
-    let mut roots: BTreeMap<String, (bool, bool)> = BTreeMap::new();
+    records: &[FreshnessRecord],
+) -> BTreeMap<String, TargetRootFreshness> {
+    let mut roots: BTreeMap<String, TargetRootFreshness> = BTreeMap::new();
     for package in packages {
         for target_root in &package.target_roots {
-            roots.entry(target_root.clone()).or_insert((false, true));
+            roots
+                .entry(target_root.clone())
+                .or_insert(TargetRootFreshness {
+                    seen: false,
+                    proven: true,
+                });
         }
     }
-    for (fresh, record_roots) in records {
+    for record in records {
+        let FreshnessRecord {
+            fresh,
+            target_roots: record_roots,
+        } = record;
         let Some(record_roots) = record_roots else {
             continue;
         };
         for target_root in record_roots {
-            if let Some((seen, proven)) = roots.get_mut(target_root) {
-                *seen = true;
-                *proven &= *fresh && record_roots.len() == 1;
+            if let Some(root_freshness) = roots.get_mut(target_root) {
+                root_freshness.seen = true;
+                root_freshness.proven &= *fresh && record_roots.len() == 1;
             }
         }
     }
@@ -84,7 +99,7 @@ fn target_root_freshness(
 fn package_freshness(
     packages: &[PackageScope],
     root_owners: &BTreeMap<&str, usize>,
-    root_freshness: &BTreeMap<String, (bool, bool)>,
+    root_freshness: &BTreeMap<String, TargetRootFreshness>,
 ) -> BTreeMap<String, bool> {
     let mut freshness = BTreeMap::new();
     for package in packages {
@@ -96,7 +111,7 @@ fn package_freshness(
                 }
                 root_freshness
                     .get(target_root)
-                    .is_some_and(|(seen, proven)| *seen && *proven)
+                    .is_some_and(|freshness| freshness.seen && freshness.proven)
             });
         freshness
             .entry(package.root.clone())
@@ -112,7 +127,7 @@ fn owning_scope<'a>(
     scopes: &BTreeMap<&str, Vec<&'a PackageScope>>,
 ) -> Option<&'a PackageScope> {
     let source_path = repository.join(source);
-    reject_symlink_components(&source_path).ok()?;
+    paths::reject_symlink_components(&source_path).ok()?;
     let source_metadata = fs::symlink_metadata(&source_path).ok()?;
     if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
         return None;
@@ -135,7 +150,7 @@ fn owning_scope<'a>(
                 let root = if directory == repository {
                     String::new()
                 } else {
-                    normalize_source(repository, &directory.to_string_lossy())?
+                    paths::normalize_source(repository, &directory.to_string_lossy())?
                 };
                 let packages = scopes.get(root.as_str())?;
                 return match packages.as_slice() {

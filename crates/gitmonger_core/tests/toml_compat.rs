@@ -1,7 +1,8 @@
 //! Compatibility pins for TOML 1.1 plan input and plan error classes.
 #![forbid(unsafe_code)]
 
-use gitmonger_core::model::{self, PlanFormat};
+use gitmonger_core::model;
+use gitmonger_core::model::PlanFormat;
 
 const EQUIVALENT_JSON: &str = r#"{
   "meta": {"target": "HEAD", "base": "auto"},

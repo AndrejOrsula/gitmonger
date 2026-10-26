@@ -11,6 +11,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use super::process;
 
@@ -69,6 +70,7 @@ spec.loader.exec_module(module)
 "#;
 
 /// Reachability evidence from a language probe.
+#[must_use]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LanguageEvidence {
     /// Repository-relative paths accepted by the probe as reachable.
@@ -111,8 +113,15 @@ pub struct ProbeFailure {
 /// never the paths imported as dependencies.  The child's import path starts
 /// with the repository root, then the repository's `src` directory when it
 /// exists as a directory, then the requested file's directory.
-#[must_use]
 pub fn probe_python(repository: &Path, paths: &[String]) -> LanguageEvidence {
+    probe_python_with_timeout(repository, paths, process::DEFAULT_PROBE_TIMEOUT)
+}
+
+pub(super) fn probe_python_with_timeout(
+    repository: &Path,
+    paths: &[String],
+    timeout: Duration,
+) -> LanguageEvidence {
     if paths.is_empty() {
         return LanguageEvidence::unprobed("no Python source paths were supplied");
     }
@@ -134,12 +143,16 @@ pub fn probe_python(repository: &Path, paths: &[String]) -> LanguageEvidence {
     let mut unavailable = true;
 
     for requested in paths {
-        let Some(executable) = interpreter.clone() else {
-            match run_python_with_candidates(repository, requested, &candidates) {
+        let Some(executable) = interpreter.as_deref() else {
+            match run_python_with_candidates(repository, requested, &candidates, timeout) {
                 PythonRun::Started { executable, result } => {
                     unavailable = false;
                     interpreter = Some(executable);
-                    record_python_result(repository, requested, result, &mut evidence);
+                    let timed_out =
+                        record_python_result(repository, requested, result, timeout, &mut evidence);
+                    if timed_out {
+                        break;
+                    }
                 }
                 PythonRun::Unavailable => continue,
                 PythonRun::Error { message } => {
@@ -156,8 +169,12 @@ pub fn probe_python(repository: &Path, paths: &[String]) -> LanguageEvidence {
         };
 
         unavailable = false;
-        match run_python(repository, requested, &executable) {
-            Ok(result) => record_python_result(repository, requested, result, &mut evidence),
+        match run_python(repository, requested, executable, timeout) {
+            Ok(result) => {
+                if record_python_result(repository, requested, result, timeout, &mut evidence) {
+                    break;
+                }
+            }
             Err(error) => {
                 evidence.complete = false;
                 evidence.failures.push(ProbeFailure {
@@ -182,34 +199,58 @@ pub fn probe_python(repository: &Path, paths: &[String]) -> LanguageEvidence {
 /// Opaque wrappers such as `npm run build` are intentionally left unprobed.
 /// The caller's gate argument vector is cloned, so the exact gate invocation is
 /// never changed by the probe.
-#[must_use]
 pub fn probe_typescript(repository: &Path, gate_argv: &[String]) -> LanguageEvidence {
+    probe_typescript_with_timeout(repository, gate_argv, process::DEFAULT_PROBE_TIMEOUT)
+}
+
+pub(super) fn probe_typescript_with_timeout(
+    repository: &Path,
+    gate_argv: &[String],
+    timeout: Duration,
+) -> LanguageEvidence {
     let Some(probe_argv) = typescript_probe_argv(gate_argv) else {
         return LanguageEvidence::unprobed(typescript_unprobed_reason(gate_argv));
     };
 
-    let result = match process::run(repository, &probe_argv) {
-        Ok(result) => result,
-        Err(error) if process_error_is_not_found(&error) => {
-            return LanguageEvidence::unprobed(
-                "TypeScript compiler unavailable for direct tsc probe",
-            );
-        }
-        Err(error) => {
-            return LanguageEvidence {
-                sources: BTreeSet::new(),
-                complete: false,
-                reason: None,
-                failures: vec![ProbeFailure {
-                    path: None,
-                    message: format!("could not run TypeScript list-files probe: {error}"),
-                    result: None,
-                }],
-            };
-        }
-    };
+    let supervised =
+        match process::run_with_target_dir(repository, &probe_argv, None, Some(timeout)) {
+            Ok(supervised) => supervised,
+            Err(error) if process_error_is_not_found(&error) => {
+                return LanguageEvidence::unprobed(
+                    "TypeScript compiler unavailable for direct tsc probe",
+                );
+            }
+            Err(error) => {
+                return LanguageEvidence {
+                    sources: BTreeSet::new(),
+                    complete: false,
+                    reason: None,
+                    failures: vec![ProbeFailure {
+                        path: None,
+                        message: format!("could not run TypeScript list-files probe: {error}"),
+                        result: None,
+                    }],
+                };
+            }
+        };
 
-    typescript_evidence(repository, result)
+    if supervised.timed_out {
+        let message = format!(
+            "TypeScript list-files probe timed out after {} ms",
+            timeout.as_millis()
+        );
+        return LanguageEvidence {
+            sources: BTreeSet::new(),
+            complete: false,
+            reason: Some(message.clone()),
+            failures: vec![ProbeFailure {
+                path: None,
+                message,
+                result: Some(supervised.result),
+            }],
+        };
+    }
+    typescript_evidence(repository, supervised.result)
 }
 
 fn typescript_evidence(repository: &Path, result: process::ProcessResult) -> LanguageEvidence {
@@ -315,7 +356,7 @@ fn python_candidates() -> Vec<String> {
 enum PythonRun {
     Started {
         executable: String,
-        result: process::ProcessResult,
+        result: process::Supervised,
     },
     Unavailable,
     Error {
@@ -327,9 +368,10 @@ fn run_python_with_candidates(
     repository: &Path,
     requested: &str,
     candidates: &[String],
+    timeout: Duration,
 ) -> PythonRun {
     for executable in candidates {
-        match run_python(repository, requested, executable) {
+        match run_python(repository, requested, executable, timeout) {
             Ok(result) => {
                 return PythonRun::Started {
                     executable: executable.clone(),
@@ -351,8 +393,9 @@ fn run_python(
     repository: &Path,
     requested: &str,
     executable: &str,
-) -> Result<process::ProcessResult, process::ProcessError> {
-    process::run(
+    timeout: Duration,
+) -> Result<process::Supervised, process::ProcessError> {
+    process::run_with_target_dir(
         repository,
         &[
             executable.to_owned(),
@@ -360,16 +403,21 @@ fn run_python(
             PYTHON_PROBE.to_owned(),
             requested.to_owned(),
         ],
+        None,
+        Some(timeout),
     )
 }
 
 fn record_python_result(
     repository: &Path,
     requested: &str,
-    result: process::ProcessResult,
+    supervised: process::Supervised,
+    timeout: Duration,
     evidence: &mut LanguageEvidence,
-) {
-    if result.status.success {
+) -> bool {
+    let timed_out = supervised.timed_out;
+    let result = supervised.result;
+    if result.status.success && !timed_out {
         if let Some(path) = normalize_requested_path(repository, requested) {
             evidence.sources.insert(path);
         } else {
@@ -383,16 +431,28 @@ fn record_python_result(
         }
     } else {
         evidence.complete = false;
-        evidence.failures.push(ProbeFailure {
-            path: Some(requested.to_owned()),
-            message: format!(
+        let message = if timed_out {
+            format!(
+                "Python import probe timed out after {} ms",
+                timeout.as_millis()
+            )
+        } else {
+            format!(
                 "Python import probe exited with {}{}",
                 display_status(&result.status),
                 output_suffix(&result.stderr)
-            ),
+            )
+        };
+        if timed_out {
+            evidence.reason = Some(message.clone());
+        }
+        evidence.failures.push(ProbeFailure {
+            path: Some(requested.to_owned()),
+            message,
             result: Some(result),
         });
     }
+    timed_out
 }
 
 fn process_error_is_not_found(error: &process::ProcessError) -> bool {
@@ -534,17 +594,20 @@ pub(crate) fn language_of(path: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::time::Duration;
 
-    use gitmonger_fixtures::skip_without_host_tool;
-    use tempfile::tempdir;
+    use gitmonger_fixtures;
+    use tempfile;
 
     use super::{language_of, probe_python, probe_typescript};
 
     /// Skip a Python probe test on a host without an interpreter the probe
     /// falls back to.
     fn python_missing(test: &str) -> bool {
-        skip_without_host_tool(test, &["python3", "python"])
+        gitmonger_fixtures::skip_without_host_tool(test, &["python3", "python"])
     }
 
     fn write(path: &Path, contents: &str) {
@@ -579,7 +642,7 @@ mod tests {
         if python_missing("python_package_relative_imports_are_reachable") {
             return;
         }
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         write(
             &repository.path().join("package/__init__.py"),
             "from .helper import VALUE\n",
@@ -609,7 +672,7 @@ mod tests {
         if python_missing("python_src_layout_absolute_imports_are_reachable") {
             return;
         }
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         write(&repository.path().join("src/pkg/__init__.py"), "");
         write(&repository.path().join("src/pkg/helper.py"), "VALUE = 7\n");
         write(
@@ -636,7 +699,7 @@ mod tests {
         if python_missing("python_src_layout_missing_import_is_reported") {
             return;
         }
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         write(&repository.path().join("src/pkg/__init__.py"), "");
         write(
             &repository.path().join("src/pkg/module.py"),
@@ -664,7 +727,7 @@ mod tests {
         if python_missing("python_import_failure_is_reported_for_the_requested_path") {
             return;
         }
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         write(
             &repository.path().join("package/module.py"),
             "from .missing import VALUE\n",
@@ -686,7 +749,7 @@ mod tests {
         if python_missing("python_syntax_failure_is_reported_for_the_requested_path") {
             return;
         }
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         write(&repository.path().join("syntax.py"), "def broken(:\n");
 
         let evidence = probe_python(repository.path(), &["syntax.py".to_owned()]);
@@ -702,8 +765,104 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_python_probe_is_incomplete() {
+        if python_missing("timed_out_python_probe_is_incomplete") {
+            return;
+        }
+        let repository = tempfile::tempdir().expect("temporary repository");
+        write(
+            &repository.path().join("hang.py"),
+            "import time\nwhile True: time.sleep(1)\n",
+        );
+
+        let started = std::time::Instant::now();
+        let evidence = super::probe_python_with_timeout(
+            repository.path(),
+            &["hang.py".to_owned()],
+            Duration::from_millis(100),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!evidence.complete, "{evidence:?}");
+        assert!(evidence.sources.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.failures[0].message.contains("timed out"),
+            "{evidence:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_python_probe_is_incomplete_and_kills_descendants() {
+        if python_missing("timed_out_python_probe_is_incomplete_and_kills_descendants") {
+            return;
+        }
+        let repository = tempfile::tempdir().expect("temporary repository");
+        write(
+            &repository.path().join("hang.py"),
+            "import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', \"import pathlib, time; time.sleep(0.4); pathlib.Path('child-finished').write_text('alive')\"])\nwhile True: time.sleep(1)\n",
+        );
+
+        let started = std::time::Instant::now();
+        let evidence = super::probe_python_with_timeout(
+            repository.path(),
+            &["hang.py".to_owned()],
+            Duration::from_millis(100),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!evidence.complete, "{evidence:?}");
+        assert!(evidence.sources.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.failures[0].message.contains("timed out"),
+            "{evidence:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !repository.path().join("child-finished").exists(),
+            "timed-out Python probe left a descendant running"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_typescript_probe_is_incomplete_and_kills_descendants() {
+        if gitmonger_fixtures::skip_without_host_tool(
+            "timed_out_typescript_probe_is_incomplete_and_kills_descendants",
+            &["python3"],
+        ) {
+            return;
+        }
+        let repository = tempfile::tempdir().expect("temporary repository");
+        let compiler = repository.path().join("tsc");
+        write(
+            &compiler,
+            "#!/bin/sh\npython3 -c 'import subprocess,sys,time; subprocess.Popen([sys.executable, \"-c\", \"import pathlib,time; time.sleep(0.4); pathlib.Path(\\\"child-finished\\\").write_text(\\\"alive\\\")\"]); time.sleep(30)'\n",
+        );
+        fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755))
+            .expect("make fake compiler executable");
+
+        let started = std::time::Instant::now();
+        let evidence = super::probe_typescript_with_timeout(
+            repository.path(),
+            &[compiler.to_string_lossy().into_owned()],
+            Duration::from_millis(100),
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(!evidence.complete, "{evidence:?}");
+        assert!(evidence.sources.is_empty(), "{evidence:?}");
+        assert!(
+            evidence.failures[0].message.contains("timed out"),
+            "{evidence:?}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            !repository.path().join("child-finished").exists(),
+            "timed-out TypeScript probe left a descendant running"
+        );
+    }
+
+    #[test]
     fn opaque_typescript_gate_is_unprobed() {
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         let evidence = probe_typescript(
             repository.path(),
             &["npm".to_owned(), "run".to_owned(), "build".to_owned()],
@@ -725,13 +884,13 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::process::Command;
 
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "direct_typescript_list_files_are_normalized_to_repository_paths",
             &["python3"],
         ) {
             return;
         }
-        let repository = tempdir().expect("temporary repository");
+        let repository = tempfile::tempdir().expect("temporary repository");
         write(&repository.path().join("src/main.ts"), "export {}\n");
         let compiler = repository.path().join("tsc");
         let python = Command::new("python3")

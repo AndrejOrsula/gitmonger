@@ -108,6 +108,8 @@ fn makefile_colon(line: &str) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::super::paths::normalize_source;
     use super::parse_makefile_dependencies;
 
@@ -117,9 +119,8 @@ mod tests {
  src/three.rs
 second: ./src/four.rs
 ";
-        let dependencies = parse_makefile_dependencies(bytes);
-        assert!(dependencies.is_some());
-        let dependencies = dependencies.unwrap_or_default();
+        let dependencies = parse_makefile_dependencies(bytes)
+            .expect("valid Makefile-shaped dep-info should parse");
         assert_eq!(
             dependencies,
             vec![
@@ -134,7 +135,7 @@ second: ./src/four.rs
     #[test]
     fn rejects_encoded_dep_info_and_normalizes_repo_paths() {
         assert!(parse_makefile_dependencies(b"target:\0encoded").is_none());
-        let root = std::path::Path::new("/tmp/repository");
+        let root = Path::new("/tmp/repository");
         assert_eq!(
             normalize_source(root, "/tmp/repository/src/./lib.rs"),
             Some("src/lib.rs".to_owned())

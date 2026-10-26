@@ -7,11 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gitmonger_core::verify::verify_with_backend;
-use gitmonger_core::{CacheMode, GateOptions, VerifyOptions, verify};
+use gitmonger_core::{CacheMode, GateOptions, VerifyOptions};
 use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
 use gitmonger_vcs::{Storage, Writer};
-use tempfile::{TempDir, tempdir};
+use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
 
@@ -83,7 +82,7 @@ fn signed_history() -> Result<SignedHistory> {
     repository.add_all()?;
     let base = repository.commit_at("fixture: base", 1_700_000_000)?;
 
-    let signer_home = tempdir()?;
+    let signer_home = tempfile::tempdir()?;
     let private_key = signer_home.path().join("signing-key");
     let private_key_text = private_key
         .to_str()
@@ -110,9 +109,6 @@ fn signed_history() -> Result<SignedHistory> {
         &allowed_signers,
         format!("fixture@gitmonger.invalid namespaces=\"git\" {public_key}"),
     )?;
-    let private_key_text = private_key
-        .to_str()
-        .ok_or("signing key path is not UTF-8")?;
     let allowed_signers_text = allowed_signers
         .to_str()
         .ok_or("allowed signers path is not UTF-8")?;
@@ -164,7 +160,7 @@ fn gated_verify_restores_detached_head_and_writes_no_gate_notes() -> Result {
     let before_refs = repository_refs(repository)?;
     let before_objects = object_state(repository)?;
 
-    let report = verify(
+    let report = gitmonger_core::verify(
         repository.path(),
         &format!("{}..{}", history.base, history.head),
         &history.against,
@@ -232,7 +228,7 @@ fn gated_verify_refuses_dirty_working_copy_before_checkout() -> Result {
     let before_refs = repository_refs(repository)?;
     let before_objects = object_state(repository)?;
 
-    let Err(error) = verify(
+    let Err(error) = gitmonger_core::verify(
         repository.path(),
         &format!("{}..{}", history.base, history.head),
         &history.against,
@@ -242,9 +238,12 @@ fn gated_verify_refuses_dirty_working_copy_before_checkout() -> Result {
     };
     ensure(
         error.code() == "repo.dirty",
-        "wrong dirty-working-copy error",
+        format!("wrong dirty-working-copy error code: {}", error.code()),
     )?;
-    ensure(error.exit_code() == 5, "wrong dirty-working-copy exit code")?;
+    ensure(
+        error.exit_code() == 5,
+        format!("wrong dirty-working-copy exit code: {}", error.exit_code()),
+    )?;
     ensure(
         repository.head_oid()? == before_head,
         "dirty verify changed HEAD",
@@ -278,7 +277,7 @@ fn backend_verify_rejects_explicit_gate_options() -> Result {
     }
     let history = signed_history()?;
     let backend = Writer::open(history.repository.path(), Storage::Memory)?;
-    let Err(error) = verify_with_backend(
+    let Err(error) = gitmonger_core::verify::verify_with_backend(
         &backend,
         &format!("{}..{}", history.base, history.head),
         &history.against,
@@ -288,11 +287,17 @@ fn backend_verify_rejects_explicit_gate_options() -> Result {
     };
     ensure(
         error.code() == "usage",
-        "backend verify returned the wrong gate-options error",
+        format!(
+            "backend verify returned the wrong gate-options error code: {}",
+            error.code()
+        ),
     )?;
     ensure(
         error.exit_code() == 1,
-        "backend verify returned the wrong exit code",
+        format!(
+            "backend verify returned the wrong exit code: {}",
+            error.exit_code()
+        ),
     )?;
     Ok(())
 }

@@ -1,11 +1,12 @@
 //! Building and gating the split series and the rewritten descendants.
 
-use super::{
-    AppliedCommit, AppliedDescendant, ApplyError, ApplyOptions, BTreeMap, BTreeSet, CommitSpec,
-    CommitTimes, Finding, HashSet, HunkEdit, Prepared, RefEdit, Severity, SignMode, Signature,
-    Timestamp, VcsBackend, finding, is_signature_header, message, model,
-    same_non_signature_headers,
-};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use super::prepare::Prepared;
+use super::{AppliedCommit, AppliedDescendant, ApplyError, ApplyOptions};
+use crate::metadata::{CommitTimes, Timestamp};
+use crate::{Finding, Severity, model};
+use gitmonger_vcs::write::{CommitSpec, HunkEdit, RefEdit, SignMode, Signature, VcsBackend};
 
 pub(super) struct Series {
     pub(super) commits: Vec<AppliedCommit>,
@@ -244,8 +245,11 @@ fn build_split_prefix<B: VcsBackend>(
             parents: vec![parent.clone()],
             author: with_time(&prepared.author, times.author)?,
             committer: with_time(&prepared.source.committer, times.committer)?,
-            message: message(&unit.message, unit.body.as_deref())?,
-            extra_headers: copy_headers(&prepared.source.extra_headers, true)?,
+            message: super::prepare::message(&unit.message, unit.body.as_deref())?,
+            extra_headers: copy_headers(
+                &prepared.source.extra_headers,
+                true, // include signatures
+            )?,
             sign: prepared.sign,
         };
         before_commit(number, &mut spec);
@@ -369,7 +373,10 @@ fn build_descendants<B: VcsBackend>(
                 .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
             message: crate::resource::copy_text(&source.message)
                 .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
-            extra_headers: copy_headers(&source.extra_headers, false)?,
+            extra_headers: copy_headers(
+                &source.extra_headers,
+                false, // exclude signatures
+            )?,
             sign: prepared.sign,
         };
         let callback_number = prepared
@@ -422,7 +429,10 @@ fn verify_descendant_record<B: VcsBackend>(
     oid: &str,
 ) -> Result<(), ApplyError> {
     let actual = backend.read_commit(oid).map_err(ApplyError::backend)?;
-    let headers_match = same_non_signature_headers(&actual.extra_headers, &source.extra_headers);
+    let headers_match = crate::commit_headers::same_non_signature_headers(
+        &actual.extra_headers,
+        &source.extra_headers,
+    );
     if actual.tree != source.tree
         || actual.parents != spec.parents
         || actual.author != source.author
@@ -451,7 +461,7 @@ fn copy_headers(
         .try_reserve_exact(headers.len())
         .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
     for (name, value) in headers {
-        if !include_signatures && is_signature_header(name) {
+        if !include_signatures && crate::commit_headers::is_signature_header(name) {
             continue;
         }
         let name = crate::resource::copy_text(name)
@@ -543,7 +553,7 @@ fn verify_created_signature<B: VcsBackend>(
     let status = backend.signature_state(oid).map_err(ApplyError::backend)?;
     match crate::signature::classify_signature(status, strict) {
         crate::signature::SignatureDisposition::Good => {}
-        crate::signature::SignatureDisposition::Warning => findings.push(finding(
+        crate::signature::SignatureDisposition::Warning => findings.push(super::prepare::finding(
             "repo.signature_untrusted",
             Severity::Warn,
             unit,

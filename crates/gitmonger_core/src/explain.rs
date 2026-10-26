@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use gitmonger_vcs::diff::{DiffError, TextEdit, line_edits};
+use gitmonger_vcs::diff::{self, DiffError, TextEdit};
 use gitmonger_vcs::write::{BackendError, Storage, VcsBackend, Writer};
 use gitmonger_vcs::{ChangedEntry, TreeEntry};
 use serde::{Deserialize, Serialize};
@@ -33,11 +33,7 @@ impl ExplainReport {
     /// Return the checker's process exit classification.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
-        crate::CheckReport {
-            findings: self.findings.clone(),
-            summary: self.summary.clone(),
-        }
-        .exit_code()
+        check::report_exit_code(&self.findings)
     }
 }
 
@@ -207,7 +203,11 @@ fn hunk_stats(
         if !selected.insert(index) {
             continue;
         }
-        let Some(hunk) = file.info.hunks.iter().find(|hunk| hunk.index == index) else {
+        let Some(hunk) = index
+            .checked_sub(1)
+            .and_then(|offset| file.info.hunks.get(offset))
+            .filter(|hunk| hunk.index == index)
+        else {
             return Ok(None);
         };
         additions = hunk
@@ -265,7 +265,7 @@ fn path_stats<B: VcsBackend>(
 
     let before = read_entry(backend, change.before.as_ref())?;
     let after = read_entry(backend, change.after.as_ref())?;
-    match line_edits(
+    match diff::line_edits(
         before.as_deref().unwrap_or_default(),
         after.as_deref().unwrap_or_default(),
     ) {
@@ -320,8 +320,9 @@ mod tests {
     use std::path::Path;
 
     use gitmonger_fixtures::GitRepository;
+    use gitmonger_vcs::VcsBackend;
 
-    use super::{ExplainPath, explain, unit_paths};
+    use super::{ExplainPath, explain, hunk_stats, unit_paths};
     use crate::limits::MAX_CATALOG_PATHS;
     use crate::model::{Hunk, Meta, Plan, Policy, Timestamps, Unit};
 
@@ -385,6 +386,38 @@ mod tests {
         assert_eq!(paths.first().map(String::as_str), Some("path-0"));
         let last_path = format!("path-{}", MAX_CATALOG_PATHS - 1);
         assert_eq!(paths.last().map(String::as_str), Some(last_path.as_str()));
+    }
+
+    #[test]
+    fn duplicate_indexed_hunks_contribute_to_explanation_once() {
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("fixture");
+        let backend =
+            super::Writer::open(fixture.fixture().path(), super::Storage::Memory).expect("backend");
+        let snapshot = backend
+            .inspect(fixture.fixture().target_oid(), fixture.fixture().base_oid())
+            .expect("snapshot");
+        let catalog = crate::hunks::Catalog::read(&backend, &snapshot).expect("catalog");
+        let file = catalog.paths.get("src/lib.rs").expect("lib path");
+        let hunk = file.info.hunks.first().expect("first hunk");
+        let reference = Hunk {
+            path: String::from("src/lib.rs"),
+            index: hunk.index,
+            fingerprint: hunk.fingerprint.clone(),
+            lines: None,
+        };
+        let unit = Unit {
+            message: String::from("hunk stats"),
+            body: None,
+            paths: Vec::new(),
+            hunks: vec![reference.clone(), reference],
+        };
+        let expected = (
+            hunk.after_end - hunk.after_start,
+            hunk.before_end - hunk.before_start,
+        );
+
+        let stats = hunk_stats(&catalog, &unit, "src/lib.rs").expect("stats");
+        assert_eq!(stats, Some(expected));
     }
 
     #[test]

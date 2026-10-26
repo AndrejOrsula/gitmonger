@@ -622,7 +622,8 @@ fn default_base() -> String {
     String::from("auto")
 }
 
-fn validate_plan(plan: &Plan) -> Result<(), String> {
+/// Validate a typed plan before canonical serialization.
+pub(crate) fn validate_plan(plan: &Plan) -> Result<(), String> {
     if plan.meta.target.is_empty() {
         return Err(String::from("meta.target must not be empty"));
     }

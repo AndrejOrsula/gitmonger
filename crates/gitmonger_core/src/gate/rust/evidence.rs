@@ -4,16 +4,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::RustEvidence;
-use super::dep_info::{DepFingerprint, Scan, is_fresh, read_dep_info};
-use super::makefile::parse_makefile_dependencies;
+use super::dep_info;
+use super::dep_info::{DepFingerprint, Scan};
+use super::makefile;
 use super::metadata::PackageScope;
-use super::negative::negative_coverage;
-use super::paths::normalize_source;
+use super::negative;
+use super::paths;
 use crate::limits::MAX_RUST_SOURCE_PATHS;
+
+pub(super) struct FreshnessRecord {
+    pub(super) fresh: bool,
+    pub(super) target_roots: Option<BTreeSet<String>>,
+}
 
 pub(super) struct FreshEvidence {
     sources: BTreeSet<String>,
-    records: Vec<(bool, Option<BTreeSet<String>>)>,
+    records: Vec<FreshnessRecord>,
     fresh_files: usize,
     parseable_files: usize,
     unusable_files: usize,
@@ -39,7 +45,7 @@ pub(super) fn collect_fresh_evidence(
         return fresh;
     }
     for (path, current) in scan.files {
-        let changed = is_fresh(before.get(&path), &current);
+        let changed = dep_info::is_fresh(before.get(&path), &current);
         let DepFingerprint {
             length,
             digest,
@@ -47,7 +53,10 @@ pub(super) fn collect_fresh_evidence(
             ..
         } = current;
         let has_target_attribution = target_roots.is_some();
-        fresh.records.push((changed, target_roots));
+        fresh.records.push(FreshnessRecord {
+            fresh: changed,
+            target_roots,
+        });
         if !changed {
             continue;
         }
@@ -56,7 +65,7 @@ pub(super) fn collect_fresh_evidence(
             fresh.unusable_files = fresh.unusable_files.saturating_add(1);
             continue;
         }
-        let Ok(bytes) = read_dep_info(&path) else {
+        let Ok(bytes) = dep_info::read_dep_info(&path) else {
             fresh.unusable_files = fresh.unusable_files.saturating_add(1);
             continue;
         };
@@ -64,15 +73,15 @@ pub(super) fn collect_fresh_evidence(
             fresh.unusable_files = fresh.unusable_files.saturating_add(1);
             continue;
         }
-        let Some(dependencies) =
-            parse_makefile_dependencies(&bytes).filter(|dependencies| !dependencies.is_empty())
+        let Some(dependencies) = makefile::parse_makefile_dependencies(&bytes)
+            .filter(|dependencies| !dependencies.is_empty())
         else {
             fresh.unusable_files = fresh.unusable_files.saturating_add(1);
             continue;
         };
         fresh.parseable_files = fresh.parseable_files.saturating_add(1);
         for dependency in dependencies {
-            if let Some(source) = normalize_source(repository, &dependency) {
+            if let Some(source) = paths::normalize_source(repository, &dependency) {
                 if fresh.sources.len() >= MAX_RUST_SOURCE_PATHS {
                     fresh.reason = Some(format!(
                         "fresh dep-info source evidence exceeded {MAX_RUST_SOURCE_PATHS} paths"
@@ -123,18 +132,23 @@ pub(super) fn finish_fresh_evidence(
             reason: Some("one or more fresh Cargo dep-info files were unusable".to_owned()),
         };
     }
-    let negative_paths =
-        match negative_coverage(repository, paths, packages, &fresh.records, &fresh.sources) {
-            Ok(paths) => paths,
-            Err(reason) => {
-                return RustEvidence {
-                    sources: fresh.sources,
-                    negative_paths: BTreeSet::new(),
-                    complete: false,
-                    reason: Some(reason.to_owned()),
-                };
-            }
-        };
+    let negative_paths = match negative::negative_coverage(
+        repository,
+        paths,
+        packages,
+        &fresh.records,
+        &fresh.sources,
+    ) {
+        Ok(paths) => paths,
+        Err(reason) => {
+            return RustEvidence {
+                sources: fresh.sources,
+                negative_paths: BTreeSet::new(),
+                complete: false,
+                reason: Some(reason.to_owned()),
+            };
+        }
+    };
     RustEvidence {
         sources: fresh.sources,
         negative_paths,
@@ -145,7 +159,8 @@ pub(super) fn finish_fresh_evidence(
 
 #[cfg(test)]
 mod tests {
-    use super::super::dep_info::{Scan, record_dep_info};
+    use super::super::dep_info as dep_info_module;
+    use super::super::dep_info::Scan;
     use super::{collect_fresh_evidence, finish_fresh_evidence};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
@@ -166,7 +181,7 @@ mod tests {
             let roots = BTreeSet::from(["src/lib.rs".to_owned(), "src/alt.rs".to_owned()]);
             let mut files = BTreeMap::new();
             let mut bytes_seen = 0_usize;
-            record_dep_info(
+            dep_info_module::record_dep_info(
                 &dep_info,
                 metadata.modified().ok(),
                 &mut files,

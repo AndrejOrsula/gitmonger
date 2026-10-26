@@ -18,7 +18,7 @@ pub(super) struct SlotRef {
 }
 
 impl SlotRef {
-    pub(super) fn report(&self) -> BackupRef {
+    pub(super) fn to_report(&self) -> BackupRef {
         BackupRef {
             name: self.name.clone(),
             oid: self.oid.clone(),
@@ -49,11 +49,12 @@ pub(super) fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminEr
         refs.extend(crate::resource::gitmonger_refs(backend, prefix).map_err(AdminError::from)?);
     }
     refs.sort_by(|left, right| left.name.cmp(&right.name));
+    let all_refs = refs.len();
 
     let mut entries = Vec::new();
     let mut findings = Vec::new();
     let mut malformed = 0usize;
-    for reference in &refs {
+    for reference in refs {
         let (prefix, kind) = if reference.name.starts_with(BACKUP_PREFIX) {
             (BACKUP_PREFIX, BackupKind::Backup)
         } else if reference.name.starts_with(RUN_PREFIX) {
@@ -63,7 +64,7 @@ pub(super) fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminEr
         } else {
             continue;
         };
-        match parse_slot_ref(&reference.name, reference.oid.clone(), prefix, kind) {
+        match parse_slot_ref(&reference.name, reference.oid, prefix, kind) {
             Ok(entry) => entries.push(entry),
             Err(detail) => {
                 malformed = malformed.saturating_add(1);
@@ -79,7 +80,7 @@ pub(super) fn inventory<B: VcsBackend>(backend: &B) -> Result<Inventory, AdminEr
     }
     entries.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(Inventory {
-        all_refs: refs.len(),
+        all_refs,
         malformed,
         entries,
         findings,
@@ -142,13 +143,20 @@ pub(super) fn valid_targets<B: VcsBackend>(
     valid
 }
 
-pub(super) type SlotKey = (String, u64);
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct SlotKey {
+    pub(super) branch: String,
+    pub(super) slot: u64,
+}
 
 pub(super) fn group_slots(entries: &[SlotRef]) -> BTreeMap<SlotKey, Vec<&SlotRef>> {
     let mut groups: BTreeMap<SlotKey, Vec<&SlotRef>> = BTreeMap::new();
     for entry in entries {
         groups
-            .entry((entry.branch.clone(), entry.slot))
+            .entry(SlotKey {
+                branch: entry.branch.clone(),
+                slot: entry.slot,
+            })
             .or_default()
             .push(entry);
     }
@@ -161,7 +169,7 @@ pub(super) fn groups_for_branch<'a>(
 ) -> Vec<&'a Vec<&'a SlotRef>> {
     let mut result = groups
         .iter()
-        .filter(|((name, _), _)| name == branch)
+        .filter(|(key, _)| key.branch == branch)
         .map(|(_, members)| members)
         .collect::<Vec<_>>();
     result.sort_by(|left, right| {
@@ -196,7 +204,10 @@ pub(super) fn append_orphan_findings(
         if !is_pair(members) {
             findings.push(finding(
                 "admin.orphan_ref",
-                format!("slot {}/{} has no matching backup/run ref", key.0, key.1),
+                format!(
+                    "slot {}/{} has no matching backup/run ref",
+                    key.branch, key.slot
+                ),
             ));
         }
     }

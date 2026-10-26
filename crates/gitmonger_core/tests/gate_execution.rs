@@ -6,12 +6,15 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
 
+    use gitmonger_core::gate::session::GateReport;
+    use gitmonger_core::model::{Meta, Policy, Timestamps, Unit};
     use gitmonger_core::{
-        ApplyError, ApplyOptions, CacheMode, GateOptions, GateStage, Plan, Severity, apply, model,
+        ApplyError, ApplyOptions, CacheMode, GateOptions, GateStage, Plan, Severity,
     };
-    use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
-    use tempfile::{TempDir, tempdir};
+    use gitmonger_fixtures::GitRepository;
+    use tempfile::TempDir;
 
     const GATE: &str = r"
 from pathlib import Path
@@ -75,7 +78,7 @@ if stage in fail:
 
     impl GateLog {
         fn new() -> Self {
-            let directory = tempdir().expect("gate log directory");
+            let directory = tempfile::tempdir().expect("gate log directory");
             let path = directory.path().join("invocations.log");
             Self {
                 _directory: directory,
@@ -139,20 +142,20 @@ if stage in fail:
 
     fn plan(fixture: &ThreeUnitFixture) -> Plan {
         Plan {
-            meta: model::Meta {
+            meta: Meta {
                 target: fixture.target.clone(),
                 base: fixture.base.clone(),
-                timestamps: model::Timestamps::Preserve,
+                timestamps: Timestamps::Preserve,
                 schedule: None,
             },
-            policy: model::Policy {
+            policy: Policy {
                 sign: Some(false),
-                ..model::Policy::default()
+                ..Policy::default()
             },
             units: ["a.txt", "b.txt", "c.txt"]
                 .into_iter()
                 .enumerate()
-                .map(|(index, path)| model::Unit {
+                .map(|(index, path)| Unit {
                     message: format!("fixture: unit {}", index + 1),
                     body: None,
                     paths: vec![path.to_owned()],
@@ -267,7 +270,7 @@ if stage in fail:
         );
     }
 
-    fn assert_stages(gate: &gitmonger_core::gate::session::GateReport, expected: &[GateStage]) {
+    fn assert_stages(gate: &GateReport, expected: &[GateStage]) {
         assert_eq!(gate.runs.len(), expected.len());
         for (run, expected_stage) in gate.runs.iter().zip(expected) {
             assert_eq!(&run.stage, expected_stage);
@@ -286,7 +289,7 @@ if stage in fail:
 
     #[test]
     fn base_failure_reports_raw_status_and_restores_branch_and_files() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "base_failure_reports_raw_status_and_restores_branch_and_files",
             &["python3"],
         ) {
@@ -295,7 +298,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -327,7 +330,7 @@ if stage in fail:
 
     #[test]
     fn target_baseline_failure_is_exit_five_and_restores_original_checkout() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "target_baseline_failure_is_exit_five_and_restores_original_checkout",
             &["python3"],
         ) {
@@ -336,7 +339,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -368,7 +371,7 @@ if stage in fail:
 
     #[test]
     fn keep_going_reports_all_failing_units_and_counts_raw_invocations() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "keep_going_reports_all_failing_units_and_counts_raw_invocations",
             &["python3"],
         ) {
@@ -377,7 +380,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -417,7 +420,7 @@ if stage in fail:
 
     #[test]
     fn failing_unit_stops_without_keep_going_and_restores_branch_and_files() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "failing_unit_stops_without_keep_going_and_restores_branch_and_files",
             &["python3"],
         ) {
@@ -426,7 +429,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -464,7 +467,7 @@ if stage in fail:
 
     #[test]
     fn tracked_gate_mutation_is_exit_three_and_tracked_bytes_are_restored() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "tracked_gate_mutation_is_exit_three_and_tracked_bytes_are_restored",
             &["python3"],
         ) {
@@ -473,7 +476,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -508,7 +511,7 @@ if stage in fail:
 
     #[test]
     fn staged_gate_addition_is_refused_as_tracked_mutation_but_bytes_remain_untracked() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "staged_gate_addition_is_refused_as_tracked_mutation_but_bytes_remain_untracked",
             &["python3"],
         ) {
@@ -517,7 +520,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -573,7 +576,7 @@ if stage in fail:
 
     #[test]
     fn unrelated_untracked_gate_output_is_reported_and_publication_is_allowed() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "unrelated_untracked_gate_output_is_reported_and_publication_is_allowed",
             &["python3"],
         ) {
@@ -581,7 +584,7 @@ if stage in fail:
         }
         let fixture = three_unit_fixture();
         let log = GateLog::new();
-        let report = apply(
+        let report = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -628,8 +631,8 @@ if stage in fail:
     #[test]
     fn a_gate_that_leaves_a_process_holding_its_output_cannot_hang_apply() {
         let fixture = three_unit_fixture();
-        let started = std::time::Instant::now();
-        let report = apply(
+        let started = Instant::now();
+        let report = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -651,7 +654,7 @@ if stage in fail:
 
         // Five gate runs (base, target, three units), each bounded by the
         // drain grace rather than by the sleeping grandchild.
-        assert!(started.elapsed() < std::time::Duration::from_secs(45));
+        assert!(started.elapsed() < Duration::from_secs(45));
         assert!(report.applied);
         let gate = report.gate.expect("gate report");
         assert!(gate.restored);
@@ -670,7 +673,7 @@ if stage in fail:
         );
     }
 
-    fn timed_gate(script: &str, timeout: std::time::Duration) -> GateOptions {
+    fn timed_gate(script: &str, timeout: Duration) -> GateOptions {
         GateOptions {
             argv: vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()],
             keep_going: false,
@@ -683,23 +686,23 @@ if stage in fail:
     fn a_unit_gate_past_its_timeout_fails_the_unit_and_restores_the_branch() {
         let fixture = three_unit_fixture();
         let before_head = fixture.repository.head_oid().expect("head before apply");
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         // Only unit 1 has the target `a.txt` beside the base `b.txt`.
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
                 write: true,
                 gate: Some(timed_gate(
                     "if grep -q target-a a.txt && grep -q base-b b.txt; then sleep 60; fi",
-                    std::time::Duration::from_secs(2),
+                    Duration::from_secs(2),
                 )),
                 ..ApplyOptions::default()
             },
         )
         .expect_err("a timed-out unit must fail apply");
 
-        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+        assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(error.code(), "gate.failed");
         assert_eq!(error.exit_code(), 3);
         let timeout = error
@@ -745,15 +748,12 @@ if stage in fail:
     #[test]
     fn a_baseline_gate_past_its_timeout_exits_as_a_baseline_failure() {
         let fixture = three_unit_fixture();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
                 write: true,
-                gate: Some(timed_gate(
-                    "sleep 60",
-                    std::time::Duration::from_millis(500),
-                )),
+                gate: Some(timed_gate("sleep 60", Duration::from_millis(500))),
                 ..ApplyOptions::default()
             },
         )
@@ -784,7 +784,7 @@ if stage in fail:
             .expect("dirty tracked file");
         let before_files = files(fixture.repository.path()).expect("dirty files");
 
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -821,7 +821,7 @@ if stage in fail:
         let before_objects = objects(&fixture.repository);
         let before_files = files(fixture.repository.path()).expect("before files");
 
-        let report = apply(
+        let report = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -849,7 +849,7 @@ if stage in fail:
         let before_objects = objects(&fixture.repository);
         let before_files = files(fixture.repository.path()).expect("before files");
 
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -878,7 +878,7 @@ if stage in fail:
 
     #[test]
     fn gate_branch_move_refuses_to_overwrite_the_moved_branch() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "gate_branch_move_refuses_to_overwrite_the_moved_branch",
             &["python3"],
         ) {
@@ -886,7 +886,7 @@ if stage in fail:
         }
         let fixture = three_unit_fixture();
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {
@@ -925,7 +925,7 @@ if stage in fail:
 
     #[test]
     fn unexpected_gate_checkout_stops_without_restoring_foreign_head_or_bytes() {
-        if skip_without_host_tool(
+        if gitmonger_fixtures::skip_without_host_tool(
             "unexpected_gate_checkout_stops_without_restoring_foreign_head_or_bytes",
             &["python3"],
         ) {
@@ -934,7 +934,7 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = apply(
+        let error = gitmonger_core::apply(
             fixture.repository.path(),
             &plan(&fixture),
             &ApplyOptions {

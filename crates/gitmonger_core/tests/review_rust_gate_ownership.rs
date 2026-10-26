@@ -3,13 +3,11 @@
 
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gitmonger_core::{
-    ApplyOptions, CacheMode, GateOptions, Hunk, Plan, PlanFormat, apply, hunks, model,
-};
-use gitmonger_fixtures::{RustCrateFixture, rust_crate_fixture};
-use tempfile::tempdir;
+use gitmonger_core::{ApplyOptions, CacheMode, GateOptions, Hunk, Plan, PlanFormat, model};
+use gitmonger_fixtures::RustCrateFixture;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -30,7 +28,7 @@ fn plan(fixture: &RustCrateFixture) -> TestResult<Plan> {
 fn independently_compiling_plan(fixture: &RustCrateFixture) -> TestResult<Plan> {
     let repository = fixture.fixture().repository();
     let mut plan = plan(fixture)?;
-    let report = hunks(repository.path(), &plan.meta.target)?;
+    let report = gitmonger_core::hunks(repository.path(), &plan.meta.target)?;
     let spine = report
         .paths
         .iter()
@@ -48,10 +46,7 @@ fn independently_compiling_plan(fixture: &RustCrateFixture) -> TestResult<Plan> 
     Ok(plan)
 }
 
-fn use_external_build_dir(
-    repository: &std::path::Path,
-    build_dir: &std::path::Path,
-) -> io::Result<()> {
+fn use_external_build_dir(repository: &Path, build_dir: &Path) -> io::Result<()> {
     use std::io::Write;
 
     let exclude_path = repository.join(".git/info/exclude");
@@ -79,8 +74,11 @@ fn use_external_build_dir(
 
 #[test]
 fn explicit_shared_target_keeps_rust_evidence_incomplete() -> TestResult {
-    let fixtures = [rust_crate_fixture()?, rust_crate_fixture()?];
-    let shared_target = tempdir()?;
+    let fixtures = [
+        gitmonger_fixtures::rust_crate_fixture()?,
+        gitmonger_fixtures::rust_crate_fixture()?,
+    ];
+    let shared_target = tempfile::tempdir()?;
     let artifact_dir = shared_target.path().join("debug/deps");
     fs::create_dir_all(&artifact_dir)?;
     for (index, fixture) in fixtures.iter().enumerate() {
@@ -124,7 +122,7 @@ fn explicit_shared_target_keeps_rust_evidence_incomplete() -> TestResult {
 
     for (fixture, argv) in fixtures.iter().zip(commands) {
         let repository = fixture.fixture().repository();
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &plan(fixture)?,
             &ApplyOptions {
@@ -157,7 +155,7 @@ fn explicit_shared_target_keeps_rust_evidence_incomplete() -> TestResult {
             gate.findings.iter().any(|finding| {
                 finding.code == "gate.unprobed"
                     && finding.path.as_deref().is_some_and(|path| {
-                        std::path::Path::new(path)
+                        Path::new(path)
                             .extension()
                             .is_some_and(|extension| extension.eq_ignore_ascii_case("rs"))
                     })
@@ -177,11 +175,11 @@ fn explicit_shared_target_keeps_rust_evidence_incomplete() -> TestResult {
 
 #[test]
 fn config_selected_external_build_dir_is_overridden_for_valid_and_vacuous_evidence() -> TestResult {
-    let external_build = tempdir()?;
-    let valid_fixture = rust_crate_fixture()?;
+    let external_build = tempfile::tempdir()?;
+    let valid_fixture = gitmonger_fixtures::rust_crate_fixture()?;
     let valid_repository = valid_fixture.fixture().repository();
     use_external_build_dir(valid_repository.path(), external_build.path())?;
-    let valid = apply(
+    let valid = gitmonger_core::apply(
         valid_repository.path(),
         &independently_compiling_plan(&valid_fixture)?,
         &ApplyOptions {
@@ -217,10 +215,10 @@ fn config_selected_external_build_dir_is_overridden_for_valid_and_vacuous_eviden
         "valid config build-dir produced unprobed or vacuous finding",
     )?;
 
-    let vacuous_fixture = rust_crate_fixture()?;
+    let vacuous_fixture = gitmonger_fixtures::rust_crate_fixture()?;
     let vacuous_repository = vacuous_fixture.fixture().repository();
     use_external_build_dir(vacuous_repository.path(), external_build.path())?;
-    let result = apply(
+    let result = gitmonger_core::apply(
         vacuous_repository.path(),
         &plan(&vacuous_fixture)?,
         &ApplyOptions {
@@ -258,10 +256,10 @@ fn config_selected_external_build_dir_is_overridden_for_valid_and_vacuous_eviden
 fn inherited_external_build_dir_is_overridden_for_reachability() -> TestResult {
     const EXTERNAL_BUILD_ENV: &str = "GITMONGER_TEST_EXTERNAL_BUILD_DIR";
     if let Some(path) = std::env::var_os(EXTERNAL_BUILD_ENV) {
-        let external_build = std::path::PathBuf::from(path);
-        let fixture = rust_crate_fixture()?;
+        let external_build = PathBuf::from(path);
+        let fixture = gitmonger_fixtures::rust_crate_fixture()?;
         let repository = fixture.fixture().repository();
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &independently_compiling_plan(&fixture)?,
             &ApplyOptions {
@@ -301,7 +299,7 @@ fn inherited_external_build_dir_is_overridden_for_reachability() -> TestResult {
             "Cargo wrote to the inherited external build dir",
         )?;
     } else {
-        let external_build = tempdir()?;
+        let external_build = tempfile::tempdir()?;
         let output = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",

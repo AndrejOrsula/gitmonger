@@ -6,11 +6,9 @@ use std::fs;
 use std::process::Command;
 
 use gitmonger_core::model::{Meta, Policy, Signer, Unit};
-use gitmonger_core::{
-    ApplyOptions, Plan, Severity, Timestamps, VerifyOptions, apply, undo, verify,
-};
-use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
-use gitmonger_vcs::{CommitSpec, SignMode, Storage, VcsBackend, Writer};
+use gitmonger_core::{ApplyOptions, Plan, Severity, Timestamps, VerifyOptions};
+use gitmonger_fixtures::GitRepository;
+use gitmonger_vcs::{CommitSpec, SignMode, Storage, Writer};
 use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -106,7 +104,7 @@ fn oracle_status(repository: &GitRepository, oid: &str) -> Result<String> {
 
 #[test]
 fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures",
         &["ssh-keygen"],
     ) {
@@ -122,7 +120,7 @@ fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures
             require_good_signature: true,
             ..ApplyOptions::default()
         };
-        let Err(error) = apply(repository.path(), &plan, &options) else {
+        let Err(error) = gitmonger_core::apply(repository.path(), &plan, &options) else {
             return Err("strict apply published an untrusted SSH signature".into());
         };
         ensure(error.code() == "repo.signature_invalid", &error.to_string())?;
@@ -137,7 +135,7 @@ fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures
         )?;
 
         trust_key(&keys)?;
-        let applied = apply(repository.path(), &plan, &options)?;
+        let applied = gitmonger_core::apply(repository.path(), &plan, &options)?;
         ensure(
             applied.applied && applied.commits.len() == 2,
             "split not published",
@@ -153,7 +151,7 @@ fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures
                 "Git rejected signature",
             )?;
         }
-        let report = verify(
+        let report = gitmonger_core::verify(
             repository.path(),
             &format!("{}..{}", plan.meta.base, applied.head),
             &plan.meta.target,
@@ -166,7 +164,10 @@ fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures
             report.matches && report.findings.is_empty(),
             &format!("{report:?}"),
         )?;
-        ensure(undo(repository.path(), true)?.applied, "undo failed")?;
+        ensure(
+            gitmonger_core::undo(repository.path(), true)?.applied,
+            "undo failed",
+        )?;
         ensure(
             repository.head_oid()? == plan.meta.target,
             "undo did not restore target",
@@ -180,6 +181,8 @@ fn strict_apply_rejects_untrusted_display_output_then_accepts_trusted_signatures
 }
 
 fn signed_alternative(repository: &GitRepository, target: &str) -> Result<String> {
+    use gitmonger_vcs::VcsBackend;
+
     let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
     let source = writer.read_commit(target)?;
     Ok(writer.commit(&CommitSpec {
@@ -195,7 +198,7 @@ fn signed_alternative(repository: &GitRepository, target: &str) -> Result<String
 
 #[test]
 fn foreign_verify_preserves_untrusted_status_under_signature_display() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "foreign_verify_preserves_untrusted_status_under_signature_display",
         &["ssh-keygen"],
     ) {
@@ -210,7 +213,7 @@ fn foreign_verify_preserves_untrusted_status_under_signature_display() -> Result
         "fixture is not untrusted",
     )?;
     for strict in [true, false] {
-        let report = verify(
+        let report = gitmonger_core::verify(
             repository.path(),
             &format!("{}..{signed}", plan.meta.base),
             &plan.meta.target,
@@ -245,7 +248,7 @@ fn foreign_verify_preserves_untrusted_status_under_signature_display() -> Result
 
 #[test]
 fn foreign_verify_rejects_unsigned_object_despite_good_signed_replacement() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "foreign_verify_rejects_unsigned_object_despite_good_signed_replacement",
         &["ssh-keygen"],
     ) {
@@ -277,7 +280,7 @@ fn foreign_verify_rejects_unsigned_object_despite_good_signed_replacement() -> R
         "Git replacement fixture is not active",
     )?;
     for strict in [false, true] {
-        let report = verify(
+        let report = gitmonger_core::verify(
             repository.path(),
             &format!("{}..{}", plan.meta.base, plan.meta.target),
             &plan.meta.target,

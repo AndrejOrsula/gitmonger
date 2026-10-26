@@ -2,12 +2,14 @@
 //! directory resolution.
 
 use std::env;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
-use super::paths::resolve_path;
+use super::paths;
 
 /// Return whether this Cargo invocation can safely receive an owned target
 /// directory without changing its authored command-line behavior.
+#[must_use]
 pub(in crate::gate) fn can_isolate_target_dir(argv: &[String]) -> bool {
     let Some(invocation) = CargoInvocation::parse(argv) else {
         return false;
@@ -19,10 +21,12 @@ pub(in crate::gate) fn can_isolate_target_dir(argv: &[String]) -> bool {
     !has_config_override(argv, &invocation)
 }
 
+#[must_use]
 pub(in crate::gate) fn is_cargo_gate(argv: &[String]) -> bool {
     CargoInvocation::parse(argv).is_some()
 }
 
+#[must_use]
 fn has_config_override(argv: &[String], invocation: &CargoInvocation) -> bool {
     let mut index = 1_usize;
     while let Some(argument) = argv.get(index) {
@@ -83,6 +87,7 @@ impl CargoInvocation {
     }
 }
 
+#[must_use]
 fn option_takes_value(argument: &str) -> bool {
     matches!(
         argument,
@@ -113,6 +118,7 @@ fn option_takes_value(argument: &str) -> bool {
     )
 }
 
+#[must_use]
 pub(super) fn resolve_target_dir(
     repository: &Path,
     argv: &[String],
@@ -121,15 +127,18 @@ pub(super) fn resolve_target_dir(
     target_dir_override: Option<&Path>,
 ) -> (Option<PathBuf>, Option<String>) {
     if let Some(target_dir) = target_dir_override {
-        return (Some(resolve_path(repository, target_dir)), None);
+        return (Some(paths::resolve_path(repository, target_dir)), None);
     }
     match explicit_target_dir(argv) {
-        Ok(Some(value)) => return (Some(resolve_path(repository, value)), None),
+        Ok(Some(value)) => return (Some(paths::resolve_path(repository, value)), None),
         Ok(None) => {}
         Err(reason) => return (None, Some(reason.to_owned())),
     }
     if let Some(value) = env::var_os("CARGO_TARGET_DIR").filter(|value| !value.is_empty()) {
-        return (Some(resolve_path(repository, Path::new(&value))), None);
+        return (
+            Some(paths::resolve_path(repository, Path::new(&value))),
+            None,
+        );
     }
 
     let Some(target_dir) = metadata_target_dir else {
@@ -148,7 +157,7 @@ pub(super) fn resolve_target_dir(
             Some("Cargo metadata did not report a target directory".to_owned()),
         );
     }
-    (Some(resolve_path(repository, target_dir)), None)
+    (Some(paths::resolve_path(repository, target_dir)), None)
 }
 
 pub(super) fn metadata_argv(

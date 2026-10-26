@@ -1,6 +1,11 @@
 //! Publication of a built series: the plan budget, ref edits and rollback.
 
-use super::*;
+use super::ApplyError;
+use super::prepare::Prepared;
+use super::series::Series;
+use super::{prepare, series, slot};
+use gitmonger_vcs::write::{RefEdit, Signature, VcsBackend};
+use std::path::PathBuf;
 
 pub(super) struct PublishedSeries {
     pub(super) plan_ref: String,
@@ -14,7 +19,7 @@ pub(super) fn ensure_plan_budget<B: VcsBackend>(
     plan_oid: &str,
     target: &str,
 ) -> Result<(), ApplyError> {
-    let retained = retained_output_bytes(prepared, series)?;
+    let retained = series::retained_output_bytes(prepared, series)?;
     let mut current_oid = plan_oid.to_owned();
     for _ in 0..crate::limits::MAX_PROVENANCE_COMMITS {
         let current = backend
@@ -57,10 +62,10 @@ pub(super) fn publish_series<B: VcsBackend>(
     allowed_untracked: &[PathBuf],
 ) -> Result<PublishedSeries, ApplyError> {
     let _publish = tracing::info_span!("publish").entered();
-    assert_current(backend, branch, &prepared.original.oid, allowed_untracked)?;
+    slot::assert_current(backend, branch, &prepared.original.oid, allowed_untracked)?;
     let plan_name = format!("refs/gitmonger/plans/{}", prepared.snapshot.target);
     let previous = backend.ref_value(&plan_name).map_err(ApplyError::backend)?;
-    let text = canonical_plan_text(&prepared.plan)?;
+    let text = prepare::canonical_plan_text(&prepared.plan)?;
     let provenance = backend
         .store_plan(
             previous.as_deref().unwrap_or(&prepared.snapshot.target),
@@ -150,7 +155,7 @@ pub(super) fn publish<B: VcsBackend>(
 ) -> Result<(), ApplyError> {
     let edits = publication_edits(backend, publication)?;
     let result = match backend.edit_refs(&edits, runner) {
-        Ok(()) => assert_current(
+        Ok(()) => slot::assert_current(
             backend,
             publication.branch,
             publication.head,
@@ -235,6 +240,8 @@ fn rollback_publication<B: VcsBackend>(
     runner: &Signature,
     error: &mut ApplyError,
 ) {
+    use std::fmt::Write as _;
+
     let mut written_refs = Vec::new();
     if written_refs
         .try_reserve(if publication.reparent_ref.is_some() {

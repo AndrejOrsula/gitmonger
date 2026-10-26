@@ -1,13 +1,12 @@
 //! Provenance, signature and plan-drift findings, and their ordering.
 
-use super::ordinary::validate_commit_record;
 use super::{
     BTreeMap, BTreeSet, ChangedEntry, Finding, HunkEdit, MAX_PROVENANCE_PLAN_BYTES,
     MAX_TREE_OBJECT_BYTES, Plan, PlanFormat, Severity, SignatureDisposition, VcsBackend,
-    VerifyError, classify_verify_signature, finding,
+    VerifyError,
 };
 use crate::model;
-use std::fmt::Write as _;
+use gitmonger_vcs::CommitRecord;
 
 pub(super) fn append_signature_finding(
     findings: &mut Vec<Finding>,
@@ -18,7 +17,7 @@ pub(super) fn append_signature_finding(
     strict: bool,
     allow_unsigned: bool,
 ) {
-    let disposition = classify_verify_signature(status, strict, allow_unsigned);
+    let disposition = super::classify_verify_signature(status, strict, allow_unsigned);
     let (severity, detail) = match disposition {
         SignatureDisposition::Good => return,
         SignatureDisposition::Warning => (
@@ -42,7 +41,7 @@ pub(super) fn append_signature_finding(
             },
         ),
     };
-    findings.push(finding(
+    findings.push(super::finding(
         "verify.signature",
         severity,
         None,
@@ -54,8 +53,8 @@ pub(super) fn append_signature_finding(
 pub(super) fn audit_provenance<B: VcsBackend>(
     backend: &B,
     against_oid: &str,
-    base: &gitmonger_vcs::CommitRecord,
-    records: &[gitmonger_vcs::CommitRecord],
+    base: &CommitRecord,
+    records: &[CommitRecord],
     per_commit_changes: &[Vec<ChangedEntry>],
     findings: &mut Vec<Finding>,
     retained_commit_bytes: usize,
@@ -162,7 +161,7 @@ pub(super) fn audit_provenance<B: VcsBackend>(
 pub(super) fn ensure_provenance_target<B: VcsBackend>(
     backend: &B,
     against_oid: &str,
-    records: &[gitmonger_vcs::CommitRecord],
+    records: &[CommitRecord],
     retained_commit_bytes: usize,
 ) -> Result<(), VerifyError> {
     if records.iter().any(|record| record.oid == against_oid) {
@@ -171,20 +170,20 @@ pub(super) fn ensure_provenance_target<B: VcsBackend>(
     let target = backend
         .read_commit(against_oid)
         .map_err(VerifyError::Backend)?;
-    let bytes = validate_commit_record(&target)?;
+    let bytes = super::ordinary::validate_commit_record(&target)?;
     crate::resource::ensure_retained(retained_commit_bytes, bytes)
         .map_err(|message| VerifyError::Resources { message })
 }
 
 pub(super) fn audit_provenance_chain<B: VcsBackend>(
     backend: &B,
-    mut current: gitmonger_vcs::CommitRecord,
+    mut current: CommitRecord,
     target: &str,
     retained_commit_bytes: usize,
     drift: &mut Vec<String>,
 ) -> Result<(), VerifyError> {
     for _ in 0..4096 {
-        let bytes = validate_commit_record(&current)?;
+        let bytes = super::ordinary::validate_commit_record(&current)?;
         crate::resource::ensure_retained(retained_commit_bytes, bytes)
             .map_err(|message| VerifyError::Resources { message })?;
         if current.parents.len() != 1 {
@@ -232,8 +231,8 @@ pub(super) fn audit_provenance_chain<B: VcsBackend>(
 pub(super) fn compare_plan<B: VcsBackend>(
     backend: &B,
     plan: &Plan,
-    range: (&str, &gitmonger_vcs::CommitRecord),
-    records: &[gitmonger_vcs::CommitRecord],
+    range: (&str, &CommitRecord),
+    records: &[CommitRecord],
     per_commit_changes: &[Vec<ChangedEntry>],
     catalog: Option<&crate::hunks::Catalog>,
     drift: &mut Vec<String>,
@@ -273,15 +272,12 @@ pub(super) fn compare_plan<B: VcsBackend>(
                 record.oid
             ));
         }
-        let expected = unit
-            .assigned_paths()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
+        let expected = unit.assigned_paths().collect::<BTreeSet<_>>();
         let actual = per_commit_changes
             .get(index)
             .into_iter()
             .flatten()
-            .map(|change| change.path.clone())
+            .map(|change| change.path.as_str())
             .collect::<BTreeSet<_>>();
         if expected != actual {
             drift.push(format!(
@@ -314,7 +310,7 @@ pub(super) fn compare_plan<B: VcsBackend>(
 pub(super) fn compare_hunk_edit<B: VcsBackend>(
     backend: &B,
     unit: usize,
-    record: &gitmonger_vcs::CommitRecord,
+    record: &CommitRecord,
     edit: &HunkEdit,
     actual_changes: &[ChangedEntry],
     drift: &mut Vec<String>,
@@ -387,11 +383,13 @@ pub(super) fn canonical_commit_message_matches(unit: &model::Unit, actual: &str)
 }
 
 pub(super) fn append_plan_drift(findings: &mut Vec<Finding>, details: Vec<String>) {
+    use std::fmt::Write as _;
+
     let mut message = String::from("recorded plan differs from audited history");
     for detail in details {
         let _ = write!(message, "; {detail}");
     }
-    findings.push(finding(
+    findings.push(super::finding(
         "verify.plan_drift",
         Severity::Warn,
         None,

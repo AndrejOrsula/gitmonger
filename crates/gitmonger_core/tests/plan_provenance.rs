@@ -4,9 +4,12 @@
 #[cfg(test)]
 mod tests {
 
-    use gitmonger_core::{ApplyOptions, Plan, Timestamps, VerifyOptions, apply, model, verify};
-    use gitmonger_fixtures::ranges::range_fixture;
-    use gitmonger_vcs::{CommitSpec, RefEdit, SignMode, Storage, VcsBackend, Writer};
+    use std::error::Error;
+
+    use gitmonger_core::model;
+    use gitmonger_core::{ApplyOptions, Plan, Timestamps, VerifyOptions, VerifyReport};
+    use gitmonger_fixtures::{GitRepository, ranges};
+    use gitmonger_vcs::{CommitSpec, RefEdit, SignMode, Storage, Writer};
 
     fn plan(base: &str, head: &str) -> Plan {
         Plan {
@@ -38,10 +41,12 @@ mod tests {
     }
 
     fn replace_provenance(
-        repository: &gitmonger_fixtures::GitRepository,
+        repository: &GitRepository,
         target: &str,
         parents: Vec<String>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), Box<dyn Error>> {
+        use gitmonger_vcs::VcsBackend;
+
         let mut backend = Writer::open(repository.path(), Storage::Persistent)?;
         let name = format!("refs/gitmonger/plans/{target}");
         let previous = backend
@@ -69,7 +74,7 @@ mod tests {
         Ok(())
     }
 
-    fn has_plan_drift(report: &gitmonger_core::VerifyReport) -> bool {
+    fn has_plan_drift(report: &VerifyReport) -> bool {
         report
             .findings
             .iter()
@@ -87,10 +92,10 @@ mod tests {
                 true,
             ),
         ] {
-            let fixture = range_fixture(false).expect("range fixture");
+            let fixture = ranges::range_fixture(false).expect("range fixture");
             let repository = &fixture.repository;
             let plan = plan(&fixture.base, &fixture.head);
-            let applied = apply(
+            let applied = gitmonger_core::apply(
                 repository.path(),
                 &plan,
                 &ApplyOptions {
@@ -109,7 +114,7 @@ mod tests {
                 .collect();
             replace_provenance(repository, &fixture.head, parents).expect("replace provenance");
 
-            let report = verify(
+            let report = gitmonger_core::verify(
                 repository.path(),
                 &format!("{}..{}", fixture.base, applied.head),
                 &fixture.head,
@@ -127,10 +132,12 @@ mod tests {
 
     #[test]
     fn chained_provenance_descending_to_target_passes() {
-        let fixture = range_fixture(false).expect("range fixture");
+        use gitmonger_vcs::VcsBackend;
+
+        let fixture = ranges::range_fixture(false).expect("range fixture");
         let repository = &fixture.repository;
         let plan = plan(&fixture.base, &fixture.head);
-        let applied = apply(
+        let applied = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -149,13 +156,17 @@ mod tests {
         };
         replace_provenance(repository, &fixture.head, vec![first]).expect("chain provenance");
 
-        let report = verify(
+        let report = gitmonger_core::verify(
             repository.path(),
             &format!("{}..{}", fixture.base, applied.head),
             &fixture.head,
             &VerifyOptions::default(),
         )
         .expect("verify output range");
-        assert!(!has_plan_drift(&report), "{:?}", report.findings);
+        assert!(
+            !has_plan_drift(&report),
+            "chained provenance should reach the target without plan drift: {:?}",
+            report.findings
+        );
     }
 }

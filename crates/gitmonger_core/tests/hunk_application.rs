@@ -7,11 +7,8 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use gitmonger_core::{
-        ApplyOptions, CacheMode, GateOptions, Hunk, Plan, PlanFormat, apply, check_repository,
-        hunks, model,
-    };
-    use gitmonger_fixtures::{RustCrateFixture, rust_crate_fixture};
+    use gitmonger_core::{ApplyOptions, CacheMode, GateOptions, Hunk, Plan, PlanFormat, model};
+    use gitmonger_fixtures::RustCrateFixture;
 
     fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
         let mut result = BTreeMap::new();
@@ -21,7 +18,8 @@ mod tests {
             if entry.file_type()?.is_dir() {
                 result.extend(files(&path)?);
             } else {
-                result.insert(path.clone(), fs::read(path)?);
+                let contents = fs::read(&path)?;
+                result.insert(path, contents);
             }
         }
         Ok(result)
@@ -31,7 +29,8 @@ mod tests {
         let mut plan = model::parse(fixture.reference_plan(), PlanFormat::Toml).expect("plan");
         plan.policy.sign = Some(false);
         let report =
-            hunks(fixture.fixture().repository().path(), &plan.meta.target).expect("hunk report");
+            gitmonger_core::hunks(fixture.fixture().repository().path(), &plan.meta.target)
+                .expect("hunk report");
         let spine = report
             .paths
             .iter()
@@ -53,15 +52,12 @@ mod tests {
 
     #[test]
     fn spine_preview_preserves_repository_and_explains_only_assigned_lines() {
-        let fixture = rust_crate_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let plan = plan(&fixture);
         let before = files(repository.path()).expect("original files");
-        assert!(
-            check_repository(repository.path(), &plan)
-                .expect("check")
-                .ok()
-        );
+        let check = gitmonger_core::check_repository(repository.path(), &plan).expect("check");
+        assert!(check.ok(), "{check:?}");
         let explained = gitmonger_core::explain(repository.path(), &plan).expect("explain");
         for (index, unit) in explained.units.iter().enumerate() {
             let root = unit
@@ -72,7 +68,8 @@ mod tests {
             assert_eq!(root.additions, Some(1));
             assert_eq!(root.deletions, Some(usize::from(index == 3)));
         }
-        let report = apply(repository.path(), &plan, &ApplyOptions::default()).expect("preview");
+        let report = gitmonger_core::apply(repository.path(), &plan, &ApplyOptions::default())
+            .expect("preview");
         assert_eq!(report.commits.len(), 4);
         assert_eq!(
             report.tree,
@@ -85,10 +82,11 @@ mod tests {
 
     #[test]
     fn replayed_spine_series_has_four_independently_compiling_commits() {
-        let fixture = rust_crate_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let plan = plan(&fixture);
-        let report = apply(repository.path(), &plan, &gated_options()).expect("persistent replay");
+        let report = gitmonger_core::apply(repository.path(), &plan, &gated_options())
+            .expect("persistent replay");
         assert_eq!(report.commits.len(), 4);
         assert_eq!(repository.head_oid().expect("published head"), report.head);
         assert_eq!(
@@ -136,13 +134,14 @@ mod tests {
 
     #[test]
     fn root_last_file_plan_is_rejected_as_vacuous_and_restored() {
-        let fixture = rust_crate_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let mut plan = model::parse(fixture.reference_plan(), PlanFormat::Toml).expect("plan");
         plan.policy.sign = Some(false);
         let head = repository.head_oid().expect("source");
         let root = fs::read(repository.path().join("src/lib.rs")).expect("root");
-        let error = apply(repository.path(), &plan, &gated_options()).expect_err("vacuous gate");
+        let error = gitmonger_core::apply(repository.path(), &plan, &gated_options())
+            .expect_err("vacuous gate");
         assert_eq!(error.exit_code(), 3, "{error:?}");
         assert!(
             error
@@ -163,7 +162,7 @@ mod tests {
 
     #[test]
     fn stale_spine_fingerprint_fails_before_any_repository_write() {
-        let fixture = rust_crate_fixture().expect("fixture");
+        let fixture = gitmonger_fixtures::rust_crate_fixture().expect("fixture");
         let repository = fixture.fixture().repository();
         let mut plan = plan(&fixture);
         plan.units
@@ -174,7 +173,7 @@ mod tests {
             .expect("hunk")
             .fingerprint = "00000000".into();
         let before = files(repository.path()).expect("original files");
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {

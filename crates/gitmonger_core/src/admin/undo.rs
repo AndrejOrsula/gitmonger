@@ -1,14 +1,41 @@
 //! Undo of a completed run, with publication rollback and working-tree
 //! restore.
 
-use super::{
-    AdminError, BackupKind, Completed, Finding, SlotKey, SlotRef, UndoReport,
-    append_orphan_findings, completed, finding, group_slots, groups_for_branch, inventory, pair,
-    short_branch, summary_for_inventory, valid_targets, with_findings,
-};
-use gitmonger_vcs::write::{RefEdit, VcsBackend, Writer};
+use super::{AdminError, BackupKind, Completed, SlotKey, SlotRef, UndoReport};
+use crate::check::Finding;
+use gitmonger_vcs::write::{RefEdit, Storage, VcsBackend, Writer};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
+
+/// Restore the newest completed replay slot for the current branch.
+///
+/// The default is a read-only preview.  A write first checks out the backup
+/// tree while `HEAD` still names the run result, then performs one expected
+/// value branch update.  If that compare-and-swap fails, the tree is restored
+/// only when the repository still permits a safe owned cleanup.
+///
+/// # Errors
+///
+/// Returns a repository error for a detached or dirty work-tree, an absent or
+/// incomplete completed slot, a concurrent branch movement, or a failed
+/// checkout/reference operation.
+pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
+    let storage = if write {
+        Storage::Persistent
+    } else {
+        Storage::Memory
+    };
+    let mut backend = Writer::open(repository, storage).map_err(AdminError::from)?;
+    // Hold the lock before reading state, inventory, or provenance so an undo
+    // cannot race a persistent apply or prune between its snapshots and CAS.
+    let _operation_lock = if write {
+        Some(backend.acquire_operation_lock().map_err(AdminError::from)?)
+    } else {
+        None
+    };
+    undo_backend(&mut backend, write)
+}
 
 pub(super) fn undo_backend(backend: &mut Writer, write: bool) -> Result<UndoReport, AdminError> {
     let state = backend.state().map_err(AdminError::from)?;
@@ -26,12 +53,12 @@ pub(super) fn undo_backend(backend: &mut Writer, write: bool) -> Result<UndoRepo
         .head
         .clone()
         .ok_or_else(|| AdminError::repository("repo.unborn", "current branch has no commit"))?;
-    let short = short_branch(&branch)?;
-    let inventory = inventory(backend)?;
+    let short = super::short_branch(&branch)?;
+    let inventory = super::inventory(backend)?;
     let mut findings = inventory.findings.clone();
-    let _valid = valid_targets(backend, &inventory.entries, &mut findings);
-    let groups = group_slots(&inventory.entries);
-    append_orphan_findings(&groups, &mut findings);
+    let _valid = super::valid_targets(backend, &inventory.entries, &mut findings);
+    let groups = super::group_slots(&inventory.entries);
+    super::append_orphan_findings(&groups, &mut findings);
     let completed = find_completed(backend, &groups, short, &mut findings)?;
 
     if head != completed.run.oid {
@@ -61,7 +88,7 @@ pub(super) fn undo_backend(backend: &mut Writer, write: bool) -> Result<UndoRepo
         return Err(error);
     }
 
-    let summary = summary_for_inventory(&inventory, &groups);
+    let summary = super::summary_for_inventory(&inventory, &groups);
     let mut report = UndoReport {
         findings,
         summary,
@@ -85,17 +112,17 @@ pub(super) fn find_completed<B: VcsBackend>(
     branch: &str,
     findings: &mut Vec<Finding>,
 ) -> Result<Completed, AdminError> {
-    for members in groups_for_branch(groups, branch) {
-        let Some((backup, run)) = pair(members) else {
+    for members in super::groups_for_branch(groups, branch) {
+        let Some((backup, run)) = super::pair(members) else {
             continue;
         };
         let receipt = members
             .iter()
             .copied()
             .find(|entry| entry.kind == BackupKind::Reparent);
-        match completed(backend, backup, run, receipt) {
+        match super::reparent::completed(backend, backup, run, receipt) {
             Ok(completed) => return Ok(completed),
-            Err(detail) => findings.push(finding(
+            Err(detail) => findings.push(super::finding(
                 "admin.incomplete_slot",
                 format!("slot {branch}/{} is not completed: {detail}", backup.slot),
             )),
@@ -116,10 +143,13 @@ pub(super) fn apply_undo_write(
 ) -> Result<(), AdminError> {
     let runner = backend
         .runner()
-        .map_err(|error| with_findings(AdminError::from(error), &report.findings))?;
+        .map_err(|error| super::with_findings(AdminError::from(error), &report.findings))?;
     let checkout_result = backend.checkout_tree(&completed.run.oid, &completed.backup.oid);
     if let Err(error) = checkout_result {
-        return Err(with_findings(AdminError::from(error), &report.findings));
+        return Err(super::with_findings(
+            AdminError::from(error),
+            &report.findings,
+        ));
     }
     let edit = backend.edit_refs(
         &[RefEdit {
@@ -130,14 +160,14 @@ pub(super) fn apply_undo_write(
         &runner,
     );
     if let Err(error) = edit {
-        let mut admin_error = with_findings(AdminError::from(error), &report.findings);
+        let mut admin_error = super::with_findings(AdminError::from(error), &report.findings);
         preserve_after_failed_publication(backend, &report.branch, completed, &mut admin_error);
         return Err(admin_error);
     }
     let after = match backend.state() {
         Ok(state) => state,
         Err(error) => {
-            let mut admin_error = with_findings(AdminError::from(error), &report.findings);
+            let mut admin_error = super::with_findings(AdminError::from(error), &report.findings);
             rollback_published_undo(backend, &report.branch, completed, &mut admin_error);
             return Err(admin_error);
         }

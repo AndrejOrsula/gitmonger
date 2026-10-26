@@ -3,10 +3,7 @@
 use std::collections::BTreeMap;
 
 use gitmonger_core::hunks::Catalog;
-use gitmonger_core::{
-    Hunk, Meta, Plan, PlanFormat, Policy, Snapshot, Timestamps, Unit, check, check_repository,
-    check_with_catalog,
-};
+use gitmonger_core::{Hunk, Meta, Plan, PlanFormat, Policy, Snapshot, Timestamps, Unit};
 
 fn snapshot() -> Snapshot {
     Snapshot {
@@ -47,18 +44,28 @@ fn plan(paths: Vec<String>) -> Plan {
 
 fn assert_resource_rejection(plan: &Plan) {
     let snapshot = snapshot();
-    let plain_report = check(plan, &snapshot);
-    let catalogued = check_with_catalog(
+    let plain_report = gitmonger_core::check(plan, &snapshot);
+    let catalogued = gitmonger_core::check_with_catalog(
         plan,
         &snapshot,
         &Catalog {
             paths: BTreeMap::new(),
         },
     );
-    for report in [plain_report, catalogued] {
-        assert_eq!(report.findings.len(), 1);
-        assert_eq!(report.findings[0].code, "plan.resources");
-        assert_eq!(report.summary.assigned, 0);
+    for (checker, report) in [("check", plain_report), ("check_with_catalog", catalogued)] {
+        assert_eq!(
+            report.findings.len(),
+            1,
+            "{checker} should return one resource-limit finding"
+        );
+        assert_eq!(
+            report.findings[0].code, "plan.resources",
+            "{checker} should identify the resource-limit error"
+        );
+        assert_eq!(
+            report.summary.assigned, 0,
+            "{checker} should reject before counting assignments"
+        );
     }
 }
 
@@ -95,7 +102,11 @@ fn repository_checker_uses_the_same_assignment_bounds() {
 
     let path = "x".repeat(64 * 1024 * 1024 + 1);
     input.units[0].paths.push(path);
-    let error = check_repository(fixture.fixture().repository().path(), &input)
+    let error = gitmonger_core::check_repository(fixture.fixture().repository().path(), &input)
         .expect_err("oversized plan is rejected");
-    assert_eq!(error.code(), "plan.resources");
+    assert_eq!(
+        error.code(),
+        "plan.resources",
+        "repository checker should reject oversized assignment text"
+    );
 }

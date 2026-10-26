@@ -14,9 +14,9 @@ pub use gitmonger_vcs::process;
 pub mod range;
 mod resource;
 pub use resource::limits;
+mod commit_headers;
 pub mod signature;
 pub mod structural;
-mod util;
 pub mod verify;
 
 pub use admin::{

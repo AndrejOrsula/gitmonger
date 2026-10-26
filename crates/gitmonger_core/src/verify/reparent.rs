@@ -1,25 +1,21 @@
 //! Reparent verification: the receipt, the source suffix and the rewritten
 //! outputs.
 
-use super::ordinary::{
-    audit_records, commit_path_change_evidence_bytes, source_changes, validate_commit_record,
-};
 use super::{
     AuditedRecords, BTreeMap, BTreeSet, ChangedEntry, CommitPathChange, Finding, HashSet,
     MAX_DESCENDANT_COMMITS, MAX_PROVENANCE_PLAN_BYTES, MAX_SPLIT_COMMITS, MAX_TREE_OBJECT_BYTES,
     Plan, PlanFormat, REPARENT_PREFIX, ReparentReceipt, RetainedEvidenceBudget, Severity,
     SourceSuffix, Summary, TREE_EVIDENCE_OVERHEAD, VcsBackend, VerifyError, VerifyInputs,
-    VerifyOptions, VerifyReport, allocation_error, append_plan_drift,
-    append_unknown_output_findings, audit_coverage, compare_plan, finding,
-    same_non_signature_headers, sort_findings,
+    VerifyOptions, VerifyReport,
 };
 use crate::model;
+use gitmonger_vcs::{CommitRecord, Snapshot};
 
 pub(super) fn verify_reparent_with_backend<B: VcsBackend>(
     backend: &B,
     inputs: VerifyInputs,
-    receipt: ReparentReceipt,
     plan: &Plan,
+    receipt_error: Option<String>,
     options: &VerifyOptions,
 ) -> Result<VerifyReport, VerifyError> {
     let split_count = plan.units.len();
@@ -56,7 +52,7 @@ pub(super) fn verify_reparent_with_backend<B: VcsBackend>(
     let source_target = backend
         .read_commit(&source_target_oid)
         .map_err(VerifyError::Backend)?;
-    let source_target_bytes = validate_commit_record(&source_target)?;
+    let source_target_bytes = super::ordinary::validate_commit_record(&source_target)?;
     ensure_source_record_budget(&inputs, &source_target.oid, source_target_bytes)?;
     append_reparent_plan_findings(
         backend,
@@ -68,10 +64,10 @@ pub(super) fn verify_reparent_with_backend<B: VcsBackend>(
             split_count,
             prefix_per_commit,
         },
-        receipt.error,
+        receipt_error,
         &mut findings,
     );
-    sort_findings(&mut findings);
+    super::provenance::sort_findings(&mut findings);
     let mut report = reparent_report(inputs, findings, audit);
     report.matches = report.exit_code() == 0;
     Ok(report)
@@ -81,7 +77,7 @@ pub(super) fn reparent_source_records<B: VcsBackend>(
     backend: &B,
     inputs: &VerifyInputs,
     plan: &Plan,
-) -> Result<(gitmonger_vcs::Snapshot, String, SourceSuffix), VerifyError> {
+) -> Result<(Snapshot, String, SourceSuffix), VerifyError> {
     let split_snapshot = backend
         .inspect(&plan.meta.target, &plan.meta.base)
         .map_err(VerifyError::Backend)?;
@@ -89,14 +85,16 @@ pub(super) fn reparent_source_records<B: VcsBackend>(
         let source_target = backend
             .read_commit(&split_snapshot.target)
             .map_err(VerifyError::Backend)?;
-        let bytes = validate_commit_record(&source_target)?;
+        let bytes = super::ordinary::validate_commit_record(&source_target)?;
         (source_target.oid.clone(), bytes)
     };
     ensure_source_record_budget(inputs, &source_target_oid, source_target_bytes)?;
     let mut output_oids = HashSet::new();
     output_oids
         .try_reserve(inputs.records.len())
-        .map_err(|error| allocation_error(&format!("reparent output OIDs: {error}")))?;
+        .map_err(|error| {
+            super::repeated::allocation_error(&format!("reparent output OIDs: {error}"))
+        })?;
     output_oids.extend(inputs.records.iter().map(|record| record.oid.as_str()));
     let source_suffix = reparent_source_suffix(
         backend,
@@ -127,7 +125,7 @@ pub(super) fn validate_reparent_counts(
     findings: &mut Vec<Finding>,
 ) -> Result<(), VerifyError> {
     if split_count == 0 {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -136,7 +134,7 @@ pub(super) fn validate_reparent_counts(
         ));
     }
     if suffix_count == 0 {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -146,9 +144,9 @@ pub(super) fn validate_reparent_counts(
     }
     let expected_count = split_count
         .checked_add(suffix_count)
-        .ok_or_else(|| allocation_error("reparent commit count overflow"))?;
+        .ok_or_else(|| super::repeated::allocation_error("reparent commit count overflow"))?;
     if output_count != expected_count {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -196,15 +194,15 @@ pub(super) fn reparent_report(
 pub(super) fn audit_reparent_outputs<B: VcsBackend>(
     backend: &B,
     inputs: &VerifyInputs,
-    split_snapshot: &gitmonger_vcs::Snapshot,
+    split_snapshot: &Snapshot,
     split_count: usize,
     source_suffix: &SourceSuffix,
     options: &VerifyOptions,
     findings: &mut Vec<Finding>,
 ) -> Result<ReparentAudit, VerifyError> {
-    let source_paths = source_changes(split_snapshot.changes.clone());
+    let source_paths = super::ordinary::source_changes(split_snapshot.changes.clone());
     let source_path_set = source_paths.keys().cloned().collect::<BTreeSet<_>>();
-    let audited = audit_records(
+    let audited = super::ordinary::audit_records(
         backend,
         &inputs.records,
         &source_path_set,
@@ -217,12 +215,17 @@ pub(super) fn audit_reparent_outputs<B: VcsBackend>(
     let mut retained = RetainedEvidenceBudget {
         bytes: audited.evidence_bytes,
     };
-    append_unknown_output_findings(findings, &source_path_set, prefix_per_commit, &mut retained)?;
+    super::tree::append_unknown_output_findings(
+        findings,
+        &source_path_set,
+        prefix_per_commit,
+        &mut retained,
+    )?;
     let prefix_changes =
         prefix_output_changes(&audited.output_changes, split_count, retained.bytes)?;
-    audit_coverage(backend, &source_paths, &prefix_changes, findings)?;
+    super::tree::audit_coverage(backend, &source_paths, &prefix_changes, findings)?;
     if inputs.head_tree != inputs.against_tree {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.tree_mismatch",
             Severity::Error,
             None,
@@ -233,21 +236,23 @@ pub(super) fn audit_reparent_outputs<B: VcsBackend>(
             ),
         ));
     }
-    match inputs
-        .records
-        .get(split_count.checked_sub(1).unwrap_or(usize::MAX))
-    {
-        Some(split) if split.tree != split_snapshot.target_tree => findings.push(finding(
-            "verify.reparent",
-            Severity::Error,
-            None,
-            None,
-            format!(
-                "split-prefix tree {} differs from captured target tree {}",
-                split.tree, split_snapshot.target_tree
-            ),
-        )),
-        None if split_count != 0 => findings.push(finding(
+    let split_head = split_count
+        .checked_sub(1)
+        .and_then(|index| inputs.records.get(index));
+    match split_head {
+        Some(split) if split.tree != split_snapshot.target_tree => {
+            findings.push(super::support::finding(
+                "verify.reparent",
+                Severity::Error,
+                None,
+                None,
+                format!(
+                    "split-prefix tree {} differs from captured target tree {}",
+                    split.tree, split_snapshot.target_tree
+                ),
+            ));
+        }
+        None if split_count != 0 => findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -260,9 +265,7 @@ pub(super) fn audit_reparent_outputs<B: VcsBackend>(
         backend,
         &source_suffix.oids,
         inputs.records.get(split_count..).unwrap_or(&[]),
-        inputs
-            .records
-            .get(split_count.checked_sub(1).unwrap_or(usize::MAX)),
+        split_head,
         findings,
     )?;
     Ok(ReparentAudit {
@@ -280,7 +283,7 @@ pub(super) fn append_reparent_plan_findings<B: VcsBackend>(
 ) {
     let mut drift = Vec::new();
     match crate::hunks::Catalog::read_for_plan(backend, context.split_snapshot, context.plan) {
-        Ok(catalog) => compare_plan(
+        Ok(catalog) => super::provenance::compare_plan(
             backend,
             context.plan,
             (&context.source_target.oid, &context.inputs.base),
@@ -293,7 +296,7 @@ pub(super) fn append_reparent_plan_findings<B: VcsBackend>(
             Some(&catalog),
             &mut drift,
         ),
-        Err(error) => findings.push(finding(
+        Err(error) => findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -305,7 +308,7 @@ pub(super) fn append_reparent_plan_findings<B: VcsBackend>(
         drift.push(error);
     }
     if !drift.is_empty() {
-        append_plan_drift(findings, drift);
+        super::provenance::append_plan_drift(findings, drift);
     }
 }
 
@@ -317,8 +320,8 @@ pub(super) struct ReparentAudit {
 
 pub(super) struct ReparentPlanContext<'a> {
     plan: &'a Plan,
-    split_snapshot: &'a gitmonger_vcs::Snapshot,
-    source_target: &'a gitmonger_vcs::CommitRecord,
+    split_snapshot: &'a Snapshot,
+    source_target: &'a CommitRecord,
     inputs: &'a VerifyInputs,
     split_count: usize,
     prefix_per_commit: &'a [Vec<ChangedEntry>],
@@ -335,18 +338,21 @@ pub(super) fn prefix_output_changes(
     };
     for (path, entries) in changes {
         let mut prefix = Vec::new();
-        for entry in entries.iter().filter(|entry| entry.commit <= count) {
-            let entry_bytes = commit_path_change_evidence_bytes(entry)?;
+        let prefix_entries = entries.iter().filter(|entry| entry.commit <= count);
+        for entry in prefix_entries {
+            let entry_bytes = super::ordinary::commit_path_change_evidence_bytes(entry)?;
             budget.retain(
                 path.len()
                     .checked_add(TREE_EVIDENCE_OVERHEAD)
                     .and_then(|bytes| bytes.checked_add(entry_bytes))
-                    .ok_or_else(|| allocation_error("reparent path accounting overflowed"))?,
+                    .ok_or_else(|| {
+                        super::repeated::allocation_error("reparent path accounting overflowed")
+                    })?,
                 "reparent path changes",
             )?;
-            prefix
-                .try_reserve(1)
-                .map_err(|error| allocation_error(&format!("reparent path changes: {error}")))?;
+            prefix.try_reserve(1).map_err(|error| {
+                super::repeated::allocation_error(&format!("reparent path changes: {error}"))
+            })?;
             prefix.push(entry.clone());
         }
         if !prefix.is_empty() {
@@ -375,8 +381,9 @@ pub(super) fn reparent_source_suffix<B: VcsBackend>(
                 ),
             });
         }
-        seen.try_reserve(1)
-            .map_err(|error| allocation_error(&format!("verification traversal set: {error}")))?;
+        seen.try_reserve(1).map_err(|error| {
+            super::repeated::allocation_error(&format!("verification traversal set: {error}"))
+        })?;
         if !seen.insert(current.oid.clone()) {
             return Err(VerifyError::NonLinearRange {
                 range: format!("{target}..{head}"),
@@ -389,7 +396,7 @@ pub(super) fn reparent_source_suffix<B: VcsBackend>(
                 message: format!("source descendant {} is not single-parent", current.oid),
             });
         }
-        let bytes = validate_commit_record(&current)?;
+        let bytes = super::ordinary::validate_commit_record(&current)?;
         crate::resource::add_retained(&mut source_bytes, bytes)
             .map_err(|message| VerifyError::Resources { message })?;
         if !output_oids.contains(current.oid.as_str()) {
@@ -399,11 +406,13 @@ pub(super) fn reparent_source_suffix<B: VcsBackend>(
         let parent = current
             .parents
             .first()
-            .ok_or_else(|| allocation_error("source descendant parent disappeared"))?
+            .ok_or_else(|| {
+                super::repeated::allocation_error("source descendant parent disappeared")
+            })?
             .clone();
-        reverse
-            .try_reserve(1)
-            .map_err(|error| allocation_error(&format!("source descendant records: {error}")))?;
+        reverse.try_reserve(1).map_err(|error| {
+            super::repeated::allocation_error(&format!("source descendant records: {error}"))
+        })?;
         reverse.push(current.oid.clone());
         drop(current);
         current = backend.read_commit(&parent).map_err(VerifyError::Backend)?;
@@ -452,7 +461,7 @@ pub(super) fn discover_reparent_receipt<B: VcsBackend>(
                 }));
             }
         };
-        let bytes = validate_commit_record(&commit)?;
+        let bytes = super::ordinary::validate_commit_record(&commit)?;
         crate::resource::ensure_retained(retained_commit_bytes, bytes)
             .map_err(|message| VerifyError::Resources { message })?;
         if commit.parents.len() != 1
@@ -498,7 +507,7 @@ pub(super) fn discover_reparent_receipt<B: VcsBackend>(
 
 pub(super) fn read_plan_from_receipt<B: VcsBackend>(
     backend: &B,
-    receipt: &gitmonger_vcs::CommitRecord,
+    receipt: &CommitRecord,
 ) -> Result<Plan, String> {
     let entries = backend
         .read_tree_bounded(&receipt.tree, MAX_TREE_OBJECT_BYTES)
@@ -524,12 +533,12 @@ pub(super) fn read_plan_from_receipt<B: VcsBackend>(
 pub(super) fn compare_reparent_suffix<B: VcsBackend>(
     backend: &B,
     source_oids: &[String],
-    rewritten: &[gitmonger_vcs::CommitRecord],
-    split: Option<&gitmonger_vcs::CommitRecord>,
+    rewritten: &[CommitRecord],
+    split: Option<&CommitRecord>,
     findings: &mut Vec<Finding>,
 ) -> Result<(), VerifyError> {
     let Some(split) = split else {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -539,7 +548,7 @@ pub(super) fn compare_reparent_suffix<B: VcsBackend>(
         return Ok(());
     };
     if source_oids.len() != rewritten.len() {
-        findings.push(finding(
+        findings.push(super::support::finding(
             "verify.reparent",
             Severity::Error,
             None,
@@ -553,9 +562,9 @@ pub(super) fn compare_reparent_suffix<B: VcsBackend>(
         let source = backend
             .read_commit(source_oid)
             .map_err(VerifyError::Backend)?;
-        validate_commit_record(&source)?;
+        super::ordinary::validate_commit_record(&source)?;
         let Some(expected_parent) = rewritten.parents.first() else {
-            findings.push(finding(
+            findings.push(super::support::finding(
                 "verify.reparent",
                 Severity::Error,
                 None,
@@ -565,7 +574,7 @@ pub(super) fn compare_reparent_suffix<B: VcsBackend>(
             continue;
         };
         if rewritten.parents.len() != 1 || expected_parent != &parent {
-            findings.push(finding(
+            findings.push(super::support::finding(
                 "verify.reparent",
                 Severity::Error,
                 None,
@@ -580,9 +589,12 @@ pub(super) fn compare_reparent_suffix<B: VcsBackend>(
             || rewritten.message != source.message
             || rewritten.author != source.author
             || rewritten.committer != source.committer
-            || !same_non_signature_headers(&rewritten.extra_headers, &source.extra_headers)
+            || !crate::commit_headers::same_non_signature_headers(
+                &rewritten.extra_headers,
+                &source.extra_headers,
+            )
         {
-            findings.push(finding(
+            findings.push(super::support::finding(
                 "verify.reparent",
                 Severity::Error,
                 None,

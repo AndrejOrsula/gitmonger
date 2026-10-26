@@ -2,16 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::fmt::Write as _;
 use std::fs;
 use std::process::Command;
 
 use gitmonger_core::model::{Meta, Policy, Unit};
-use gitmonger_core::{
-    ApplyOptions, Hunk, Plan, Timestamps, VerifyOptions, apply, check_repository, hunks, undo,
-    verify,
-};
-use gitmonger_fixtures::{GitRepository, skip_without_host_tool};
+use gitmonger_core::{ApplyOptions, Hunk, Plan, Timestamps, VerifyOptions};
+use gitmonger_fixtures::GitRepository;
 use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -25,7 +21,7 @@ fn repeated_lines_plan(repository: &GitRepository, order: &[usize]) -> Result<Pl
     repository.write_file("lib.rs", after.as_bytes())?;
     repository.add_all()?;
     let target = repository.commit_at("target", 1_700_000_001)?;
-    let report = hunks(repository.path(), &target)?;
+    let report = gitmonger_core::hunks(repository.path(), &target)?;
     let path = report.paths.first().ok_or("missing hunk path")?;
     ensure(path.hunks.len() == 5, "expected five canonical hunks")?;
     let mut units = Vec::new();
@@ -64,7 +60,7 @@ fn repeated_lines_plan(repository: &GitRepository, order: &[usize]) -> Result<Pl
 
 #[test]
 fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "repeated_line_hunk_series_verifies_with_and_without_provenance",
         &["ssh-keygen"],
     ) {
@@ -73,12 +69,13 @@ fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
     for order in [[1, 2, 3, 4, 5], [5, 4, 3, 2, 1], [3, 5, 2, 1, 4]] {
         let repository = GitRepository::new()?;
         let plan = repeated_lines_plan(&repository, &order)?;
+        let check_report = gitmonger_core::check_repository(repository.path(), &plan)?;
         ensure(
-            check_repository(repository.path(), &plan)?.ok(),
-            "invalid plan",
+            check_report.ok(),
+            &format!("invalid plan: {:?}", check_report.findings),
         )?;
         let _signer = configure_ssh_signer(&repository)?;
-        let applied = apply(
+        let applied = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -106,7 +103,7 @@ fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
             if !stored {
                 repository.git(&["update-ref", "-d", plan_ref, provenance.trim()])?;
             }
-            let verified = verify(
+            let verified = gitmonger_core::verify(
                 repository.path(),
                 &format!("{}..{}", plan.meta.base, applied.head),
                 &plan.meta.target,
@@ -125,7 +122,7 @@ fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
         }
         repository.git(&["update-ref", plan_ref, provenance.trim()])?;
         ensure(
-            undo(repository.path(), true)?.applied,
+            gitmonger_core::undo(repository.path(), true)?.applied,
             "undo was not applied",
         )?;
         ensure(
@@ -142,7 +139,7 @@ fn repeated_line_hunk_series_verifies_with_and_without_provenance() -> Result {
 
 #[test]
 fn repeated_path_overlap_names_the_actual_output_commit() -> Result {
-    if skip_without_host_tool(
+    if gitmonger_fixtures::skip_without_host_tool(
         "repeated_path_overlap_names_the_actual_output_commit",
         &["ssh-keygen"],
     ) {
@@ -173,7 +170,7 @@ fn repeated_path_overlap_names_the_actual_output_commit() -> Result {
         repository.commit_at(path, 1_700_000_002)?;
     }
     let head = repository.head_oid()?;
-    let verified = verify(
+    let verified = gitmonger_core::verify(
         repository.path(),
         &format!("{base}..{head}"),
         &target,
@@ -198,6 +195,8 @@ fn repeated_path_overlap_names_the_actual_output_commit() -> Result {
 }
 
 fn comment_lines(symbols: &str) -> Result<String> {
+    use std::fmt::Write as _;
+
     let mut output = String::new();
     for symbol in symbols.chars() {
         writeln!(output, "// {symbol}")?;

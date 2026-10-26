@@ -72,21 +72,23 @@ impl CheckReport {
     /// not change the successful exit code.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
-        if self
-            .findings
-            .iter()
-            .any(|finding| finding.severity == Severity::Error && finding.code.starts_with("repo."))
-        {
-            5
-        } else if self
-            .findings
-            .iter()
-            .any(|finding| finding.severity == Severity::Error)
-        {
-            2
-        } else {
-            0
-        }
+        report_exit_code(&self.findings)
+    }
+}
+
+pub(crate) fn report_exit_code(findings: &[Finding]) -> u8 {
+    if findings
+        .iter()
+        .any(|finding| finding.severity == Severity::Error && finding.code.starts_with("repo."))
+    {
+        5
+    } else if findings
+        .iter()
+        .any(|finding| finding.severity == Severity::Error)
+    {
+        2
+    } else {
+        0
     }
 }
 
@@ -136,10 +138,12 @@ fn check_impl(
     // repository still reports `repo.*` and exits 5.
     let mut findings = Vec::new();
     check_repository_state(snapshot, &mut findings);
-    if let Some(mut report) = check_plan_resources(plan, snapshot) {
-        findings.append(&mut report.findings);
-        report.findings = findings;
-        return report;
+    if let Some(report) = check_plan_resources(plan, snapshot) {
+        findings.extend(report.findings);
+        return CheckReport {
+            findings,
+            summary: report.summary,
+        };
     }
 
     let effective = crate::range::effective_plan(plan, snapshot);
@@ -1157,9 +1161,68 @@ const NON_IMPERATIVE: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::{Severity, check, is_conventional, parse_final_trailers};
+    use super::{Finding, Severity, check, is_conventional, parse_final_trailers};
     use crate::model::{Hunk, Meta, Plan, Policy, Unit};
+    use crate::order::OrderReport;
     use gitmonger_vcs::{ChangedEntry, Snapshot, TreeEntry};
+
+    fn finding(code: &str, severity: Severity) -> Finding {
+        Finding {
+            code: code.to_owned(),
+            severity,
+            path: None,
+            unit: None,
+            message: String::new(),
+        }
+    }
+
+    fn report_exit_codes(findings: Vec<Finding>) -> [u8; 3] {
+        let summary = crate::Summary {
+            units: 0,
+            paths: 0,
+            assigned: 0,
+        };
+        [
+            crate::CheckReport {
+                findings: findings.clone(),
+                summary: summary.clone(),
+            }
+            .exit_code(),
+            OrderReport {
+                findings: findings.clone(),
+                summary: summary.clone(),
+                edges: Vec::new(),
+                cycles: Vec::new(),
+                suggested_order: Vec::new(),
+            }
+            .exit_code(),
+            crate::ExplainReport {
+                findings,
+                summary,
+                units: Vec::new(),
+            }
+            .exit_code(),
+        ]
+    }
+
+    #[test]
+    fn report_exit_code_precedence_is_shared() {
+        assert_eq!(
+            report_exit_codes(vec![
+                finding("plan.invalid", Severity::Error),
+                finding("repo.dirty", Severity::Error),
+            ]),
+            [5, 5, 5]
+        );
+        assert_eq!(
+            report_exit_codes(vec![finding("plan.invalid", Severity::Error)]),
+            [2, 2, 2]
+        );
+        assert_eq!(
+            report_exit_codes(vec![finding("coverage.split_pair", Severity::Warn)]),
+            [0, 0, 0]
+        );
+    }
 
     fn snapshot(paths: &[&str]) -> Snapshot {
         Snapshot {

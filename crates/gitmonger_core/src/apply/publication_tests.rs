@@ -1,7 +1,13 @@
 //! Inject reference failures at each publication boundary.
 
-use super::*;
-use gitmonger_vcs::write::{CommitRecord, Published, RefValue, RepoState};
+use super::ApplyError;
+use super::publish::Publication;
+use super::{publish, slot};
+use gitmonger_vcs::write::{
+    BackendError, CommitRecord, CommitSpec, Published, RefEdit, RefValue, RepoState, Signature,
+    VcsBackend,
+};
+use gitmonger_vcs::{Snapshot, TreeEntry};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -30,7 +36,7 @@ macro_rules! unused_backend_operation {
 }
 
 impl VcsBackend for References {
-    unused_backend_operation!(inspect(&self, target: &str, base: &str) -> gitmonger_vcs::Snapshot);
+    unused_backend_operation!(inspect(&self, target: &str, base: &str) -> Snapshot);
     unused_backend_operation!(read_commit(&self, revision: &str) -> CommitRecord);
     unused_backend_operation!(tree_of(&self, revision: &str) -> String);
     unused_backend_operation!(build_tree(&mut self, base: &str, target: &str, paths: &[String]) -> String);
@@ -41,7 +47,7 @@ impl VcsBackend for References {
     unused_backend_operation!(signature_state(&self, oid: &str) -> char);
     unused_backend_operation!(published(&self, target: &str, branch: &str) -> Published);
     unused_backend_operation!(read_blob(&self, oid: &str) -> Vec<u8>);
-    unused_backend_operation!(read_tree(&self, tree: &str) -> Vec<(String, gitmonger_vcs::TreeEntry)>);
+    unused_backend_operation!(read_tree(&self, tree: &str) -> Vec<(String, TreeEntry)>);
 
     fn state(&self) -> Result<RepoState, BackendError> {
         Ok(RepoState {
@@ -176,9 +182,9 @@ fn publication_failure_restores_its_refs_at_each_boundary() {
                 concurrent_plan: false,
                 ..References::default()
             };
-            let error = publish(&mut backend, &publication(previous), &runner())
+            let error = publish::publish(&mut backend, &publication(previous), &runner())
                 .expect_err("injected failure");
-            assert_eq!(error.code(), "repo.ref_commit");
+            assert_eq!(error.code(), "repo.ref_commit", "publication failure");
             assert_eq!(
                 backend.values, before,
                 "failure after {boundary} reference writes"
@@ -206,9 +212,13 @@ fn reparent_publication_failure_restores_all_refs_at_each_boundary() {
                 concurrent_plan: false,
                 ..References::default()
             };
-            let error = publish(&mut backend, &reparent_publication(previous), &runner())
+            let error = publish::publish(&mut backend, &reparent_publication(previous), &runner())
                 .expect_err("injected publication failure");
-            assert_eq!(error.code(), "repo.ref_commit");
+            assert_eq!(
+                error.code(),
+                "repo.ref_commit",
+                "reparent publication failure"
+            );
             assert_eq!(
                 backend.values, before,
                 "failure after {boundary} reparent reference writes"
@@ -229,17 +239,19 @@ fn publication_cleanup_preserves_a_concurrent_provenance_change() {
         concurrent_plan: true,
         ..References::default()
     };
-    publish(&mut backend, &publication(None), &runner()).expect_err("injected failure");
+    publish::publish(&mut backend, &publication(None), &runner()).expect_err("injected failure");
     assert_eq!(
         backend.values.get("refs/heads/main").map(String::as_str),
-        Some("source")
+        Some("source"),
+        "failed publication restores the branch"
     );
     assert_eq!(
         backend
             .values
             .get("refs/gitmonger/plans/source")
             .map(String::as_str),
-        Some("concurrent")
+        Some("concurrent"),
+        "cleanup preserves the concurrent provenance value"
     );
 }
 
@@ -253,9 +265,9 @@ fn post_write_backup_reservation_failure_does_not_leak_slots() {
         concurrent_plan: false,
         ..References::default()
     };
-    let error = reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
+    let error = slot::reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
         .expect_err("reservation failure must abort instead of retrying its own ref");
-    assert_eq!(error.code(), "repo.ref_commit");
+    assert_eq!(error.code(), "repo.ref_commit", "reservation failure");
     assert_eq!(backend.values, before);
 }
 
@@ -282,9 +294,13 @@ fn publication_prepare_failure_preserves_external_new_values() {
                 external_before_prepare: Some((name.into(), external.into())),
                 ..References::default()
             };
-            let error = publish(&mut backend, &reparent_publication(previous), &runner())
+            let error = publish::publish(&mut backend, &reparent_publication(previous), &runner())
                 .expect_err("external selection must fail reference preparation");
-            assert_eq!(error.code(), "repo.ref_prepare");
+            assert_eq!(
+                error.code(),
+                "repo.ref_prepare",
+                "external value changed during prepare"
+            );
             assert_eq!(backend.values, expected, "external selection of {name}");
         }
     }
@@ -303,9 +319,13 @@ fn publication_postcondition_failure_restores_completed_writes() {
         dirty_after_publication: true,
         ..References::default()
     };
-    let error = publish(&mut backend, &reparent_publication(None), &runner())
+    let error = publish::publish(&mut backend, &reparent_publication(None), &runner())
         .expect_err("dirty postcondition must roll back completed publication");
-    assert_eq!(error.code(), "repo.dirty");
+    assert_eq!(
+        error.code(),
+        "repo.dirty",
+        "postcondition rejects dirty state"
+    );
     assert_eq!(backend.values, before);
 }
 
@@ -320,7 +340,7 @@ fn failed_run_cleanup_keeps_the_backup_while_the_branch_is_not_restored() {
         ..References::default()
     };
     let mut error = ApplyError::new("repo.ref_commit", 5, "rollback could not restore");
-    cleanup_failed_run(
+    slot::cleanup_failed_run(
         &mut backend,
         "refs/heads/main",
         "source",
@@ -337,8 +357,15 @@ fn failed_run_cleanup_keeps_the_backup_while_the_branch_is_not_restored() {
         Some("source"),
         "undo needs the backup while the branch still names the replay"
     );
-    assert_eq!(error.run_ref.as_deref(), Some("refs/gitmonger/run/main/7"));
-    assert!(error.message.contains("refs/gitmonger/backup/main/7"));
+    assert_eq!(
+        error.run_ref.as_deref(),
+        Some("refs/gitmonger/run/main/7"),
+        "run ref remains available for recovery"
+    );
+    assert!(
+        error.message.contains("refs/gitmonger/backup/main/7"),
+        "error identifies the retained backup"
+    );
 }
 
 #[test]
@@ -351,7 +378,7 @@ fn failed_run_cleanup_removes_the_backup_once_the_branch_is_at_its_source() {
         ..References::default()
     };
     let mut error = ApplyError::new("gate.failed", 3, "gate failed");
-    cleanup_failed_run(
+    slot::cleanup_failed_run(
         &mut backend,
         "refs/heads/main",
         "source",
@@ -364,7 +391,7 @@ fn failed_run_cleanup_removes_the_backup_once_the_branch_is_at_its_source() {
         backend.values,
         BTreeMap::from([("refs/heads/main".into(), "source".into())])
     );
-    assert_eq!(error.run_ref, None);
+    assert_eq!(error.run_ref, None, "removed run ref is not reported");
 }
 
 #[test]
@@ -379,9 +406,12 @@ fn unrestorable_publication_keeps_the_backup_for_undo() {
         reject_branch_restore: true,
         ..References::default()
     };
-    let mut error = publish(&mut backend, &publication(None), &runner())
+    let mut error = publish::publish(&mut backend, &publication(None), &runner())
         .expect_err("dirty postcondition with a failed rollback");
-    assert!(error.message.contains("cannot restore refs/heads/main"));
+    assert!(
+        error.message.contains("cannot restore refs/heads/main"),
+        "rollback failure identifies the branch"
+    );
     assert_eq!(
         backend
             .values
@@ -390,7 +420,7 @@ fn unrestorable_publication_keeps_the_backup_for_undo() {
         Some("provenance"),
         "undo needs the provenance of a branch left on the replay"
     );
-    cleanup_failed_run(
+    slot::cleanup_failed_run(
         &mut backend,
         "refs/heads/main",
         "source",
@@ -401,14 +431,16 @@ fn unrestorable_publication_keeps_the_backup_for_undo() {
     );
     assert_eq!(
         backend.values.get("refs/heads/main").map(String::as_str),
-        Some("result")
+        Some("result"),
+        "failed rollback leaves the replay on the branch"
     );
     assert_eq!(
         backend
             .values
             .get("refs/gitmonger/backup/main/7")
             .map(String::as_str),
-        Some("source")
+        Some("source"),
+        "failed rollback retains the backup for undo"
     );
 }
 
@@ -426,14 +458,14 @@ fn reservation_collision_moves_to_the_next_slot_and_leaves_the_colliding_ref() {
             )),
             ..References::default()
         };
-        let reserved = reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
+        let reserved = slot::reserve_slot(&mut backend, "refs/heads/main", "source", &runner(), 7)
             .expect("a collision is retried on the next slot");
         assert_eq!(
-            reserved,
-            (
-                "refs/gitmonger/backup/main/8".to_owned(),
-                "refs/gitmonger/run/main/8".to_owned()
-            ),
+            reserved.backup, "refs/gitmonger/backup/main/8",
+            "backup reservation after collision with {colliding}"
+        );
+        assert_eq!(
+            reserved.run, "refs/gitmonger/run/main/8",
             "collision with {colliding}"
         );
         assert_eq!(

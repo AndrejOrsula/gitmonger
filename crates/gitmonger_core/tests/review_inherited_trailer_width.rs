@@ -1,25 +1,25 @@
 //! Actionable diagnostics for inherited range trailers.
 #![forbid(unsafe_code)]
 
-use gitmonger_core::{Plan, Timestamps, check, model};
-use gitmonger_fixtures::ranges::range_fixture;
+use gitmonger_core::{Meta, Plan, Policy, Timestamps, Unit};
+use gitmonger_fixtures::ranges;
 use gitmonger_vcs::GitBackend;
 
 fn plan(base: &str, head: &str) -> Plan {
     Plan {
-        meta: model::Meta {
+        meta: Meta {
             target: format!("{base}..{head}"),
             base: base.to_owned(),
             timestamps: Timestamps::Preserve,
             schedule: None,
         },
-        policy: model::Policy {
+        policy: Policy {
             sign: Some(false),
-            ..model::Policy::default()
+            ..Policy::default()
         },
         units: ["net-added.txt", "delete-readd.txt"]
             .into_iter()
-            .map(|path| model::Unit {
+            .map(|path| Unit {
                 message: format!("update {path}"),
                 body: None,
                 paths: vec![path.to_owned()],
@@ -31,7 +31,7 @@ fn plan(base: &str, head: &str) -> Plan {
 
 #[test]
 fn inherited_trailer_width_finding_identifies_policy_and_unit() {
-    let fixture = range_fixture(false).expect("range fixture");
+    let fixture = ranges::range_fixture(false).expect("range fixture");
     let repository = fixture.repository;
     let input = plan(&fixture.base, &fixture.head);
     let backend = GitBackend::open(repository.path()).expect("backend");
@@ -48,7 +48,7 @@ fn inherited_trailer_width_finding_identifies_policy_and_unit() {
     first.message.push_str(&line);
     first.message.push('\n');
 
-    let report = check(&input, &snapshot);
+    let report = gitmonger_core::check(&input, &snapshot);
     let wrap_findings = report
         .findings
         .iter()
@@ -66,7 +66,7 @@ fn inherited_trailer_width_finding_identifies_policy_and_unit() {
 
     let mut wider = input.clone();
     wider.policy.body_wrap = 83;
-    let wider_report = check(&wider, &snapshot);
+    let wider_report = gitmonger_core::check(&wider, &snapshot);
     assert!(
         !wider_report
             .findings
@@ -76,7 +76,7 @@ fn inherited_trailer_width_finding_identifies_policy_and_unit() {
 
     let mut denied = input.clone();
     denied.policy.deny_trailers = vec!["Co-Authored-By".to_owned()];
-    let denied_report = check(&denied, &snapshot);
+    let denied_report = gitmonger_core::check(&denied, &snapshot);
     assert!(
         !denied_report
             .findings
@@ -86,7 +86,7 @@ fn inherited_trailer_width_finding_identifies_policy_and_unit() {
 
     let mut authored = input;
     authored.units[0].body = Some(line.clone());
-    let authored_report = check(&authored, &snapshot);
+    let authored_report = gitmonger_core::check(&authored, &snapshot);
     let authored_finding = authored_report
         .findings
         .iter()

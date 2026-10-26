@@ -2,7 +2,8 @@
 
 #[cfg(test)]
 mod tests {
-    use gitmonger_core::{Meta, Plan, Policy, Timestamps, Unit, order::order};
+    use gitmonger_core::order::{self, Analysis, PathDependency};
+    use gitmonger_core::{Meta, Plan, Policy, Timestamps, Unit};
     use gitmonger_fixtures::GitRepository;
     use std::collections::BTreeSet;
 
@@ -30,7 +31,7 @@ mod tests {
     #[test]
     fn extraction_matches_the_recorded_mixed_language_dag() {
         let fixture = gitmonger_fixtures::import_dag_fixture().expect("DAG fixture");
-        let analysis = gitmonger_core::order::Analysis::read(
+        let analysis = Analysis::read(
             fixture.fixture().path(),
             fixture.fixture().target_oid(),
             "auto",
@@ -63,7 +64,7 @@ mod tests {
     #[test]
     fn rust_macro_expression_dependency_is_observed() {
         let fixture = gitmonger_fixtures::rust_crate_fixture().expect("Rust fixture");
-        let analysis = gitmonger_core::order::Analysis::read(
+        let analysis = Analysis::read(
             fixture.fixture().path(),
             fixture.fixture().target_oid(),
             "auto",
@@ -74,7 +75,10 @@ mod tests {
                 .dependencies
                 .iter()
                 .any(|dependency| dependency.consumer == "src/gamma.rs"
-                    && dependency.prerequisite == "src/beta.rs")
+                    && dependency.prerequisite == "src/beta.rs"),
+            "dependencies: {:?}; findings: {:?}",
+            analysis.dependencies,
+            analysis.findings
         );
         assert!(
             analysis
@@ -82,7 +86,10 @@ mod tests {
                 .iter()
                 .any(|dependency| dependency.consumer == "src/lib.rs"
                     && dependency.prerequisite == "src/gamma.rs"
-                    && !dependency.declaration)
+                    && !dependency.declaration),
+            "dependencies: {:?}; findings: {:?}",
+            analysis.dependencies,
+            analysis.findings
         );
     }
 
@@ -143,8 +150,7 @@ mod tests {
             .commit_at("Target", 1_700_000_001)
             .expect("target commit");
 
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
         assert!(!analysis.dependencies.iter().any(|dependency| {
             dependency.consumer == "app.py" && dependency.prerequisite == "pkg/Foo.py"
         }));
@@ -180,7 +186,7 @@ mod tests {
             analysis.dependencies,
             analysis.findings
         );
-        let report = order(repository.path(), &plan(&target, &["app.py", "pkg/Foo.py"]))
+        let report = order::order(repository.path(), &plan(&target, &["app.py", "pkg/Foo.py"]))
             .expect("ordering report");
         assert!(
             !report
@@ -220,8 +226,7 @@ mod tests {
         let target = repository
             .commit_at("Target", 1_700_000_001)
             .expect("target commit");
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
         let dependencies = analysis
             .dependencies
             .iter()
@@ -277,8 +282,7 @@ mod tests {
         let target = repository
             .commit_at("Target", 1_700_000_001)
             .expect("target commit");
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
         assert!(
             analysis.dependencies.iter().any(|dependency| {
                 dependency.consumer == "pkg/consumer.pyi"
@@ -316,8 +320,7 @@ mod tests {
         let target = repository
             .commit_at("Target", 1_700_000_001)
             .expect("target");
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
         let hunk = analysis
             .catalog
             .paths
@@ -368,12 +371,8 @@ mod tests {
         let target = repository
             .commit_at("Target", 1_700_000_001)
             .expect("target");
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
-        assert_eq!(
-            analysis.dependencies,
-            [] as [gitmonger_core::order::PathDependency; 0]
-        );
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
+        assert_eq!(analysis.dependencies, [] as [PathDependency; 0]);
         assert!(
             analysis
                 .findings
@@ -405,8 +404,7 @@ mod tests {
             .commit_at("Target", 1_700_000_001)
             .expect("target");
 
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
         assert_eq!(
             analysis
                 .dependencies
@@ -444,12 +442,8 @@ mod tests {
             .commit_at("Target", 1_700_000_001)
             .expect("target");
 
-        let analysis = gitmonger_core::order::Analysis::read(repository.path(), &target, "auto")
-            .expect("analysis");
-        assert_eq!(
-            analysis.dependencies,
-            [] as [gitmonger_core::order::PathDependency; 0]
-        );
+        let analysis = Analysis::read(repository.path(), &target, "auto").expect("analysis");
+        assert_eq!(analysis.dependencies, [] as [PathDependency; 0]);
         assert!(analysis.findings.iter().any(|finding| {
             finding.code == "order.unresolved"
                 && finding.message.contains("multiple endpoint candidates")
@@ -480,7 +474,7 @@ mod tests {
             .commit_at("Target", 1_700_000_001)
             .expect("commit target");
         let input = plan(&target, &["a.py", "z.py"]);
-        let report = order(repository.path(), &input).expect("report");
+        let report = order::order(repository.path(), &input).expect("report");
         assert_eq!(report.exit_code(), 2);
         assert_eq!(report.suggested_order, [2, 1]);
         assert!(report.findings.iter().any(|finding| finding.code == "order.forward_reference" && finding.unit == Some(1)));
@@ -493,7 +487,7 @@ mod tests {
         repository
             .write_file("a.py", b"# working copy has no imports\n")
             .expect("dirty bytes");
-        let dirty = order(repository.path(), &input).expect("dirty report");
+        let dirty = order::order(repository.path(), &input).expect("dirty report");
         assert_eq!(dirty.edges, report.edges);
         assert!(
             dirty
@@ -524,8 +518,8 @@ mod tests {
         let target = repository
             .commit_at("Target", 1_700_000_001)
             .expect("commit target");
-        let report =
-            order(repository.path(), &plan(&target, &["c.py", "b.py", "a.py"])).expect("report");
+        let report = order::order(repository.path(), &plan(&target, &["c.py", "b.py", "a.py"]))
+            .expect("report");
         assert_eq!(report.cycles, [vec![2, 3]]);
         assert_eq!(report.suggested_order, [2, 3, 1]);
         assert!(
@@ -557,7 +551,8 @@ mod tests {
         let target = repository
             .commit_at("Target", 1_700_000_001)
             .expect("target");
-        let report = order(repository.path(), &plan(&target, &["z.py", "a.py"])).expect("report");
+        let report =
+            order::order(repository.path(), &plan(&target, &["z.py", "a.py"])).expect("report");
         assert_eq!(report.exit_code(), 2);
         assert_eq!(report.suggested_order, [2, 1]);
         assert!(

@@ -5,336 +5,38 @@
 //! ref after restoring its existing tree in the working copy; `unlock` removes
 //! an operation lock whose owner provably exited.
 
-use std::path::Path;
-
-use gitmonger_vcs::write::{BackendError, Storage, Writer};
-use gitmonger_vcs::{OwnerState, inspect_lock, remove_stale_lock};
-use serde::Serialize;
-use thiserror::Error;
-
-use crate::Finding;
-#[cfg(test)]
-use crate::limits::MAX_PROVENANCE_PLAN_BYTES;
-
 pub(crate) const BACKUP_PREFIX: &str = "refs/gitmonger/backup/";
 pub(crate) const RUN_PREFIX: &str = "refs/gitmonger/run/";
 pub(crate) const REPARENT_PREFIX: &str = "refs/gitmonger/reparents/";
-
-/// Error returned by [`undo`], [`backups`] and [`unlock`].
-#[derive(Debug, Error)]
-#[error("{message}")]
-pub struct AdminError {
-    code: String,
-    status: u8,
-    message: String,
-    /// Findings collected before the operation failed.
-    pub findings: Vec<Finding>,
-    /// Administrative report when a write failed after removing some refs.
-    pub partial: Option<Box<BackupsReport>>,
-}
-
-impl AdminError {
-    /// Stable machine-readable error code.
-    #[must_use]
-    pub fn code(&self) -> &str {
-        &self.code
-    }
-
-    /// Command exit classification.
-    #[must_use]
-    pub const fn exit_code(&self) -> u8 {
-        self.status
-    }
-
-    /// Human-readable error detail.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-
-    fn repository(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            status: 5,
-            message: message.into(),
-            findings: Vec::new(),
-            partial: None,
-        }
-    }
-
-    fn usage(message: impl Into<String>) -> Self {
-        Self {
-            code: "usage".to_owned(),
-            status: 1,
-            message: message.into(),
-            findings: Vec::new(),
-            partial: None,
-        }
-    }
-}
-
-impl From<BackendError> for AdminError {
-    fn from(error: BackendError) -> Self {
-        Self::repository(error.code().to_owned(), error.to_string())
-    }
-}
-
-/// Counts for an administrative report.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-pub struct AdminSummary {
-    /// Number of refs returned by the backup, run, and reparent prefixes.
-    pub refs: usize,
-    /// Number of refs with a canonical branch/slot shape.
-    pub recognized: usize,
-    /// Number of complete backup/run slot pairs.
-    pub paired: usize,
-    /// Number of malformed refs.
-    pub malformed: usize,
-    /// Number of recognized refs without a pair.
-    pub orphaned: usize,
-    /// Number of refs selected for a dry-run or write prune.
-    pub selected: usize,
-    /// Number of refs actually removed.
-    pub removed: usize,
-}
-
-/// Result of the guarded undo operation.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct UndoReport {
-    /// Findings about unrelated malformed or orphaned administrative refs.
-    pub findings: Vec<Finding>,
-    /// Administrative counts.
-    pub summary: AdminSummary,
-    /// Full current branch ref.
-    pub branch: String,
-    /// Run commit before undo.
-    pub from: String,
-    /// Backup commit selected for restoration.
-    pub to: String,
-    /// Selected backup ref.
-    pub backup_ref: String,
-    /// Selected completed run ref.
-    pub run_ref: String,
-    /// Whether checkout and branch publication were performed.
-    pub applied: bool,
-}
-
-/// The kind of an administrative ref.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BackupKind {
-    /// A ref preserving the source commit.
-    Backup,
-    /// A ref naming the current result of a replay run.
-    Run,
-    /// A receipt proving a reparented replay.
-    Reparent,
-}
-
-/// One recognized backup or run ref.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct BackupRef {
-    /// Full ref name.
-    pub name: String,
-    /// Referenced commit object id.
-    pub oid: String,
-    /// Short branch name, preserving slash components.
-    pub branch: String,
-    /// Canonical numeric administrative slot.
-    pub slot: u64,
-    /// Whether this is a backup or run ref.
-    pub kind: BackupKind,
-}
-
-/// Result of listing and optionally pruning administrative refs.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct BackupsReport {
-    /// Recognized refs, sorted by full name.
-    pub refs: Vec<BackupRef>,
-    /// Findings for malformed, orphaned, or unreadable refs.
-    pub findings: Vec<Finding>,
-    /// Administrative counts.
-    pub summary: AdminSummary,
-    /// Refs selected for removal.  This is populated for a prune dry run.
-    pub selected: Vec<String>,
-    /// Refs actually removed.
-    pub removed: Vec<String>,
-    /// Whether selected refs were removed.
-    pub applied: bool,
-}
-
-/// List administrative refs and optionally remove old safe-to-prune slots.
-///
-/// A normal call is read-only.  `write` is accepted only with `prune`; this
-/// keeps an accidental `backups --apply` from becoming a silent no-op with a
-/// surprising authorization meaning.
-///
-/// # Errors
-///
-/// Returns a repository error for inspection or reference failures, or a
-/// usage error when `write` is requested without `prune`.
-pub fn backups(
-    repository: &Path,
-    prune: bool,
-    keep: usize,
-    write: bool,
-) -> Result<BackupsReport, AdminError> {
-    if write && !prune {
-        return Err(AdminError::usage("backups --apply requires --prune"));
-    }
-    let storage = if write {
-        Storage::Persistent
-    } else {
-        Storage::Memory
-    };
-    let mut backend = Writer::open(repository, storage).map_err(AdminError::from)?;
-    // Persistent pruning shares the operation lock with replay and undo.  A
-    // preview only reads through memory storage and remains unlocked.
-    let _operation_lock = if write {
-        Some(backend.acquire_operation_lock().map_err(AdminError::from)?)
-    } else {
-        None
-    };
-    backups_backend(&mut backend, prune, keep, write)
-}
-
-/// Restore the newest completed replay slot for the current branch.
-///
-/// The default is a read-only preview.  A write first checks out the backup
-/// tree while `HEAD` still names the run result, then performs one expected
-/// value branch update.  If that compare-and-swap fails, the tree is restored
-/// only when the repository still permits a safe owned cleanup.
-///
-/// # Errors
-///
-/// Returns a repository error for a detached or dirty work-tree, an absent or
-/// incomplete completed slot, a concurrent branch movement, or a failed
-/// checkout/reference operation.
-pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
-    let storage = if write {
-        Storage::Persistent
-    } else {
-        Storage::Memory
-    };
-    let mut backend = Writer::open(repository, storage).map_err(AdminError::from)?;
-    // Hold the lock before reading state, inventory, or provenance so an undo
-    // cannot race a persistent apply or prune between its snapshots and CAS.
-    let _operation_lock = if write {
-        Some(backend.acquire_operation_lock().map_err(AdminError::from)?)
-    } else {
-        None
-    };
-    undo_backend(&mut backend, write)
-}
-
-/// Recorded owner of an operation lock, as reported by [`unlock`].
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct LockOwnerReport {
-    /// Process ID of the owner.
-    pub pid: u32,
-    /// Process start time in clock ticks since boot, when recorded.
-    pub start_ticks: Option<u64>,
-    /// Kernel boot ID of the owner's host, when recorded.
-    pub boot_id: Option<String>,
-    /// Host name of the owner, when recorded.
-    pub host: Option<String>,
-}
-
-/// Result of inspecting, and optionally removing, the operation lock.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct UnlockReport {
-    /// Path of the operation lock file.
-    pub path: String,
-    /// Whether a lock file was present.
-    pub held: bool,
-    /// Recorded owner; `null` when no lock is held or the lock records none.
-    pub owner: Option<LockOwnerReport>,
-    /// `running`, `exited` or `unknown`; `null` when no lock is held.
-    pub owner_state: Option<&'static str>,
-    /// How the owner state was established, when a lock is held.
-    pub reason: Option<String>,
-    /// Whether `--apply` may remove the lock: only a provably exited owner's.
-    pub removable: bool,
-    /// Whether the lock file was removed.
-    pub applied: bool,
-}
-
-/// Inspect the repository operation lock and, with `write`, remove it when
-/// its recorded owner provably exited.
-///
-/// The preview reads the lock file only. A write refuses to remove a lock
-/// whose owner still runs, whose liveness cannot be established (another
-/// host, an older release's empty lock file, a platform without process
-/// start times), or that changed since it was read.
-///
-/// # Errors
-///
-/// Returns a repository error when the repository cannot be opened, or
-/// `repo.gate_lock` when the lock cannot be read or a requested removal is
-/// refused or fails.
-pub fn unlock(repository: &Path, write: bool) -> Result<UnlockReport, AdminError> {
-    let backend = Writer::open(repository, Storage::Memory).map_err(AdminError::from)?;
-    let path = backend.operation_lock_path();
-    let common_dir = path
-        .parent()
-        .ok_or_else(|| AdminError::repository("repo.gate_lock", "lock path has no parent"))?;
-    let Some(inspection) = inspect_lock(common_dir).map_err(AdminError::from)? else {
-        return Ok(UnlockReport {
-            path: path.display().to_string(),
-            held: false,
-            owner: None,
-            owner_state: None,
-            reason: None,
-            removable: false,
-            applied: false,
-        });
-    };
-    let (owner_state, reason, removable) = match &inspection.state {
-        OwnerState::Running => (
-            "running",
-            "the owner process is still running".to_owned(),
-            false,
-        ),
-        OwnerState::Exited(reason) => ("exited", reason.clone(), true),
-        OwnerState::Unknown(reason) => ("unknown", reason.clone(), false),
-    };
-    if write {
-        remove_stale_lock(&inspection).map_err(AdminError::from)?;
-    }
-    Ok(UnlockReport {
-        path: inspection.path.display().to_string(),
-        held: true,
-        owner: inspection.owner.as_ref().map(|owner| LockOwnerReport {
-            pid: owner.pid,
-            start_ticks: owner.start_ticks,
-            boot_id: owner.boot_id.clone(),
-            host: owner.host.clone(),
-        }),
-        owner_state: Some(owner_state),
-        reason: Some(reason),
-        removable,
-        applied: write,
-    })
-}
 
 mod inventory;
 mod listing;
 mod prune;
 mod reparent;
+mod types;
 mod undo;
+mod unlock;
 
+pub use listing::backups;
+pub use types::{
+    AdminError, AdminSummary, BackupKind, BackupRef, BackupsReport, LockOwnerReport, UndoReport,
+    UnlockReport,
+};
+pub use undo::undo;
+pub use unlock::unlock;
+
+#[cfg(test)]
+use crate::limits::MAX_PROVENANCE_PLAN_BYTES;
+#[cfg(test)]
+use inventory::orphan_count;
 #[cfg(test)]
 use inventory::parse_slot_ref;
 use inventory::{
     Completed, SlotKey, SlotRef, append_orphan_findings, finding, group_slots, groups_for_branch,
-    inventory, is_pair, orphan_count, pair, short_branch, summary_for_inventory, valid_targets,
-    with_findings,
+    inventory, is_pair, pair, short_branch, summary_for_inventory, valid_targets, with_findings,
 };
-use listing::backups_backend;
-use reparent::completed;
 #[cfg(test)]
 use reparent::{read_plan_from_tree, run_records, source_suffix, verify_hunk_edit};
-use undo::undo_backend;
 
 #[cfg(test)]
 mod tests {
@@ -582,18 +284,33 @@ mod tests {
             },
         )?;
 
-        let listed = super::backups(repository.path(), false, 3, false)?;
+        let listed = super::backups(
+            repository.path(),
+            /* prune */ false,
+            3,
+            /* write */ false,
+        )?;
         if listed.refs.len() != 2 || !listed.selected.is_empty() || !listed.removed.is_empty() {
             return Err("list operation changed or omitted refs".into());
         }
 
-        let planned = super::backups(repository.path(), true, 0, false)?;
+        let planned = super::backups(
+            repository.path(),
+            /* prune */ true,
+            0,
+            /* write */ false,
+        )?;
         if planned.selected.len() != 2 || !planned.removed.is_empty() || planned.applied {
             return Err("prune preview did not report planned removals".into());
         }
-        if super::backups(repository.path(), false, 3, false)?
-            .refs
-            .len()
+        if super::backups(
+            repository.path(),
+            /* prune */ false,
+            3,
+            /* write */ false,
+        )?
+        .refs
+        .len()
             != 2
         {
             return Err("prune preview removed refs".into());
@@ -616,13 +333,23 @@ mod tests {
             },
         )?;
 
-        let report = super::backups(repository.path(), true, 0, true)?;
+        let report = super::backups(
+            repository.path(),
+            /* prune */ true,
+            0,
+            /* write */ true,
+        )?;
         if !report.applied || report.selected.len() != 2 || report.removed.len() != 2 {
             return Err("prune apply did not remove the selected refs".into());
         }
-        if !super::backups(repository.path(), false, 3, false)?
-            .refs
-            .is_empty()
+        if !super::backups(
+            repository.path(),
+            /* prune */ false,
+            3,
+            /* write */ false,
+        )?
+        .refs
+        .is_empty()
         {
             return Err("prune apply left administrative refs".into());
         }
@@ -653,7 +380,7 @@ mod tests {
             bounded_limit: Cell::new(0),
             record_overrides: BTreeMap::new(),
         };
-        let Err(error) = super::backups_backend(&mut backend, true, 0, true) else {
+        let Err(error) = super::listing::backups_backend(&mut backend, true, 0, true) else {
             return Err("injected prune failure unexpectedly succeeded".into());
         };
         if error.code() != "repo.injected" {
@@ -724,7 +451,7 @@ mod tests {
             bounded_limit: Cell::new(0),
             record_overrides: BTreeMap::new(),
         };
-        let Err(error) = super::completed(&backend, &backup, &run, None) else {
+        let Err(error) = super::reparent::completed(&backend, &backup, &run, None) else {
             return Err("oversized provenance read unexpectedly succeeded".into());
         };
         if !error.contains("bounded provenance read rejected") {
@@ -1079,13 +806,23 @@ mod tests {
         let (fixture, applied) = applied_with_run_refs(limit)?;
         let repository = fixture.fixture().repository();
 
-        let listed = super::backups(repository.path(), false, 3, false)?;
+        let listed = super::backups(
+            repository.path(),
+            /* prune */ false,
+            3,
+            /* write */ false,
+        )?;
         // One backup ref plus `limit` run refs.
         if listed.summary.refs != limit + 1 || listed.summary.paired != 1 {
             return Err(format!("unexpected inventory: {:?}", listed.summary).into());
         }
         // `--keep 0` selects the completed pair and every stale run-only slot.
-        let pruned = super::backups(repository.path(), true, 0, false)?;
+        let pruned = super::backups(
+            repository.path(),
+            /* prune */ true,
+            0,
+            /* write */ false,
+        )?;
         if pruned.selected.len() != limit + 1 || pruned.applied {
             return Err("prune preview at the ref limit selected the wrong refs".into());
         }
@@ -1118,11 +855,21 @@ mod tests {
             Ok(())
         };
 
-        let Err(error) = super::backups(repository.path(), false, 3, false) else {
+        let Err(error) = super::backups(
+            repository.path(),
+            /* prune */ false,
+            3,
+            /* write */ false,
+        ) else {
             return Err("backups listed more refs than the limit".into());
         };
         check(&error, "backups")?;
-        let Err(error) = super::backups(repository.path(), true, 0, true) else {
+        let Err(error) = super::backups(
+            repository.path(),
+            /* prune */ true,
+            0,
+            /* write */ true,
+        ) else {
             return Err("prune accepted more refs than the limit".into());
         };
         check(&error, "backups --prune --apply")?;

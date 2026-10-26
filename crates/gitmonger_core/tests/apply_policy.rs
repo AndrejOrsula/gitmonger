@@ -6,10 +6,9 @@ mod tests {
     use std::fs;
 
     use gitmonger_core::{
-        ApplyOptions, ApplyTrailer, Plan, Severity, Signer, Timestamps, apply, model,
+        ApplyOptions, ApplyTrailer, Meta, Plan, Policy, Severity, Signer, Timestamps, Unit,
     };
     use gitmonger_fixtures::GitRepository;
-    use tempfile::tempdir;
 
     const BASE_TIMESTAMP: i64 = 1_700_000_000;
     const TARGET_TIMESTAMP: i64 = BASE_TIMESTAMP + 1;
@@ -38,24 +37,24 @@ mod tests {
 
     fn split_plan(base: &str, target: &str) -> Plan {
         Plan {
-            meta: model::Meta {
+            meta: Meta {
                 target: target.to_owned(),
                 base: base.to_owned(),
                 timestamps: Timestamps::Preserve,
                 schedule: None,
             },
-            policy: model::Policy {
+            policy: Policy {
                 sign: Some(false),
-                ..model::Policy::default()
+                ..Policy::default()
             },
             units: vec![
-                model::Unit {
+                Unit {
                     message: "first".to_owned(),
                     body: None,
                     paths: vec!["a.txt".to_owned()],
                     hunks: Vec::new(),
                 },
-                model::Unit {
+                Unit {
                     message: "second".to_owned(),
                     body: None,
                     paths: vec!["b.txt".to_owned()],
@@ -147,7 +146,7 @@ mod tests {
 
         configure_identity(&first, "runner one", "runner-one@gitmonger.invalid");
         configure_identity(&second, "runner two", "runner-two@gitmonger.invalid");
-        let first_report = apply(
+        let first_report = gitmonger_core::apply(
             first.path(),
             &split_plan(&first_base, &first_target),
             &ApplyOptions {
@@ -156,7 +155,7 @@ mod tests {
             },
         )
         .expect("first persistent replay");
-        let second_report = apply(
+        let second_report = gitmonger_core::apply(
             second.path(),
             &split_plan(&second_base, &second_target),
             &ApplyOptions {
@@ -189,19 +188,19 @@ mod tests {
     #[test]
     fn invalid_schedule_is_rejected_before_repository_writes() {
         let (repository, base, target) = split_repository();
-        let schedule_directory = tempdir().expect("schedule directory");
+        let schedule_directory = tempfile::tempdir().expect("schedule directory");
         fs::write(
-        schedule_directory.path().join("schedule.toml"),
-        "[[entry]]\nunit = 1\ndate = \"2023-11-14T22:13:20Z\"\n\n[[entry]]\nunit = 1\ndate = \"2023-11-14T22:13:21Z\"\n",
-    )
-    .expect("invalid schedule");
+            schedule_directory.path().join("schedule.toml"),
+            "[[entry]]\nunit = 1\ndate = \"2023-11-14T22:13:20Z\"\n\n[[entry]]\nunit = 1\ndate = \"2023-11-14T22:13:21Z\"\n",
+        )
+        .expect("invalid schedule");
         let mut plan = split_plan(&base, &target);
         plan.meta.timestamps = Timestamps::Schedule;
         plan.meta.schedule = Some("schedule.toml".to_owned());
         let before_refs = ref_state(&repository);
         let before_objects = object_state(&repository);
 
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -224,7 +223,7 @@ mod tests {
         const MAX_SCHEDULE_BYTES: usize = 16 * 1024 * 1024;
 
         let (repository, base, target) = split_repository();
-        let directory = tempdir().expect("schedule directory");
+        let directory = tempfile::tempdir().expect("schedule directory");
         let mut schedule = String::from(
             "[[entry]]\nunit = 1\ndate = \"2023-11-14T22:13:20Z\"\n\n[[entry]]\nunit = 2\ndate = \"2023-11-14T22:13:21Z\"\n",
         );
@@ -238,7 +237,7 @@ mod tests {
         plan.meta.timestamps = Timestamps::Schedule;
         plan.meta.schedule = Some("schedule.toml".to_owned());
 
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -255,14 +254,16 @@ mod tests {
     #[test]
     fn authored_schedule_preserves_each_offset_in_actual_commit_headers() {
         let (repository, base, target) = split_repository();
-        let directory = tempdir().expect("schedule directory");
-        fs::write(directory.path().join("schedule.toml"),
-        "[[entry]]\nunit = 1\ndate = \"2024-01-01T01:00:00+01:00\"\n\n[[entry]]\nunit = 2\ndate = \"2024-01-01T00:00:01Z\"\n",
-    ).expect("schedule");
+        let directory = tempfile::tempdir().expect("schedule directory");
+        fs::write(
+            directory.path().join("schedule.toml"),
+            "[[entry]]\nunit = 1\ndate = \"2024-01-01T01:00:00+01:00\"\n\n[[entry]]\nunit = 2\ndate = \"2024-01-01T00:00:01Z\"\n",
+        )
+        .expect("schedule");
         let mut plan = split_plan(&base, &target);
         plan.meta.timestamps = Timestamps::Schedule;
         plan.meta.schedule = Some("schedule.toml".into());
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -303,7 +304,7 @@ mod tests {
             .expect("unrelated base object");
         let before_refs = ref_state(&repository);
         let before_objects = object_state(&repository);
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &split_plan(unrelated.trim(), &target),
             &ApplyOptions {
@@ -335,7 +336,7 @@ mod tests {
         };
         let before_refs = refs();
         let before_objects = object_state(&repository);
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &split_plan(&base, &target),
             &ApplyOptions {
@@ -352,13 +353,13 @@ mod tests {
     #[test]
     fn missing_schedule_file_is_a_plan_error_before_any_write() {
         let (repository, base, target) = split_repository();
-        let directory = tempdir().expect("schedule directory");
+        let directory = tempfile::tempdir().expect("schedule directory");
         let mut plan = split_plan(&base, &target);
         plan.meta.timestamps = Timestamps::Schedule;
         plan.meta.schedule = Some("missing.toml".into());
         let before_refs = ref_state(&repository);
         let before_objects = object_state(&repository);
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -382,7 +383,7 @@ mod tests {
         plan.policy.signoff = true;
         plan.units[0].body = Some("Reason.\n\nReviewed-by: Reviewer".to_owned());
 
-        let report = apply(
+        let report = gitmonger_core::apply(
             repository.path(),
             &plan,
             &ApplyOptions {
@@ -421,7 +422,7 @@ mod tests {
     fn upstream_publication_warns_but_shared_publication_requires_acknowledgement() {
         let (upstream_repository, upstream_base, upstream_target) = split_repository();
         configure_upstream(&upstream_repository, &upstream_target);
-        let upstream_report = apply(
+        let upstream_report = gitmonger_core::apply(
             upstream_repository.path(),
             &split_plan(&upstream_base, &upstream_target),
             &ApplyOptions {
@@ -443,7 +444,7 @@ mod tests {
             .git(&["update-ref", "refs/remotes/team/main", &shared_target])
             .expect("second remote ref");
         let before = ref_state(&shared_repository);
-        let error = apply(
+        let error = gitmonger_core::apply(
             shared_repository.path(),
             &split_plan(&shared_base, &shared_target),
             &ApplyOptions {
@@ -463,7 +464,7 @@ mod tests {
 
     fn assert_missing_signing_key_failure(repository: &GitRepository, plan: &Plan, label: &str) {
         let before = ref_state(repository);
-        let error = apply(
+        let error = gitmonger_core::apply(
             repository.path(),
             plan,
             &ApplyOptions {

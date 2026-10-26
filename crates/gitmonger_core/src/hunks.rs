@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use gitmonger_vcs::hunks::{TextHunks, text_hunks};
+use gitmonger_vcs::hunks::TextHunks;
 use gitmonger_vcs::{BackendError, Snapshot, Storage, TreeEntry, VcsBackend, Writer};
 use serde::Serialize;
 use thiserror::Error;
@@ -34,6 +34,11 @@ pub struct CatalogFile {
     pub info: HunkPath,
     /// Endpoint text diff retained for replay and further validation.
     pub text: Option<TextHunks>,
+}
+
+struct PathRead {
+    hunks: Vec<HunkInfo>,
+    text: Result<TextHunks, String>,
 }
 
 /// Stable hunk report data for one repository-relative path.
@@ -179,21 +184,20 @@ impl Catalog {
             let path = change.path.clone();
             let before = change.before.clone();
             let after = change.after.clone();
-            let (info, text): (Vec<HunkInfo>, Result<TextHunks, String>) =
-                if selected.is_some_and(|selected| !selected.contains(path.as_str())) {
-                    (
-                        Vec::new(),
-                        Err("hunk text was not requested by this plan".to_owned()),
-                    )
-                } else {
-                    read_path(
-                        backend,
-                        &path,
-                        before.as_ref(),
-                        after.as_ref(),
-                        &mut remaining_bytes,
-                    )?
-                };
+            let read = if selected.is_some_and(|selected| !selected.contains(path.as_str())) {
+                PathRead {
+                    hunks: Vec::new(),
+                    text: Err("hunk text was not requested by this plan".to_owned()),
+                }
+            } else {
+                read_path(
+                    backend,
+                    &path,
+                    before.as_ref(),
+                    after.as_ref(),
+                    &mut remaining_bytes,
+                )?
+            };
             paths.insert(
                 path.clone(),
                 CatalogFile {
@@ -201,10 +205,10 @@ impl Catalog {
                     after,
                     info: HunkPath {
                         path,
-                        hunks: info,
-                        unavailable: text.as_ref().err().cloned(),
+                        hunks: read.hunks,
+                        unavailable: read.text.as_ref().err().cloned(),
                     },
-                    text: text.ok(),
+                    text: read.text.ok(),
                 },
             );
         }
@@ -271,10 +275,11 @@ impl Catalog {
         if reference.index == 0 {
             return Err(unsupported(path, "hunk index is zero without a line range"));
         }
-        let Some(record) = text
-            .records
-            .iter()
-            .find(|record| record.index == reference.index)
+        let Some(record) = reference
+            .index
+            .checked_sub(1)
+            .and_then(|offset| text.records.get(offset))
+            .filter(|record| record.index == reference.index)
         else {
             return Err(stale(
                 path,
@@ -326,8 +331,13 @@ fn read_path<B: VcsBackend>(
     before: Option<&TreeEntry>,
     after: Option<&TreeEntry>,
     remaining_bytes: &mut usize,
-) -> Result<(Vec<HunkInfo>, Result<TextHunks, String>), BackendError> {
-    let unavailable = |message: &str| Ok((Vec::new(), Err(message.to_owned())));
+) -> Result<PathRead, BackendError> {
+    let unavailable = |message: &str| {
+        Ok(PathRead {
+            hunks: Vec::new(),
+            text: Err(message.to_owned()),
+        })
+    };
     let (Some(before), Some(after)) = (before, after) else {
         return unavailable("structural path transition has no hunk catalogue");
     };
@@ -342,7 +352,7 @@ fn read_path<B: VcsBackend>(
     let after_bytes = read_endpoint(backend, &after.oid, remaining_bytes)?;
     let before_symbols = symbols(path, &before_bytes);
     let after_symbols = symbols(path, &after_bytes);
-    let text = match text_hunks(before_bytes, after_bytes) {
+    let text = match gitmonger_vcs::hunks::text_hunks(before_bytes, after_bytes) {
         Ok(text) => text,
         Err(error) => return unavailable(&error.to_string()),
     };
@@ -365,7 +375,10 @@ fn read_path<B: VcsBackend>(
             },
         });
     }
-    Ok((info, Ok(text)))
+    Ok(PathRead {
+        hunks: info,
+        text: Ok(text),
+    })
 }
 
 fn read_endpoint<B: VcsBackend>(
@@ -540,6 +553,25 @@ mod tests {
         );
         let stale = catalog.resolve(&indexed("src/lib.rs", first.index, "deadbeef"));
         assert_eq!(stale.expect_err("stale fingerprint").code(), "hunk.stale");
+    }
+
+    #[test]
+    fn catalog_indices_map_to_their_one_based_record_positions() {
+        let (_fixture, catalog) = read_rust_catalog();
+        let lib = catalog.paths.get("src/lib.rs").expect("lib path");
+        let text = lib.text.as_ref().expect("text hunks");
+
+        assert_eq!(lib.info.hunks.len(), text.records.len());
+        for (offset, (info, record)) in lib.info.hunks.iter().zip(&text.records).enumerate() {
+            let expected_index = offset + 1;
+            assert_eq!(info.index, expected_index);
+            assert_eq!(record.index, expected_index);
+            assert_eq!(info.fingerprint, record.fingerprint);
+            assert_eq!(
+                catalog.resolve(&indexed("src/lib.rs", expected_index, &info.fingerprint)),
+                Ok(expected_index)
+            );
+        }
     }
 
     #[test]

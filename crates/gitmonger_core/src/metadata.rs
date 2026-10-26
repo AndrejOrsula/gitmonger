@@ -4,7 +4,8 @@
 //! inputs.  Loading a schedule file and choosing the production RFC 3339
 //! parser belong to the caller that owns the VCS boundary.
 
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -33,7 +34,7 @@ pub struct CommitTimes {
 }
 
 /// An error while preparing or consuming replay timestamps.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum MetadataError {
     /// A timestamp policy or clock operation failed.
     #[error("{message}")]
@@ -273,7 +274,11 @@ fn prepare_schedule(
         )));
     }
 
-    let mut ordered = dates.into_iter().collect::<Vec<_>>();
+    let mut ordered: Vec<(usize, Timestamp)> = Vec::new();
+    ordered.try_reserve(dates.len()).map_err(|error| {
+        MetadataError::schedule(format!("cannot allocate ordered schedule dates: {error}"))
+    })?;
+    ordered.extend(dates);
     ordered.sort_unstable_by_key(|(unit, _)| *unit);
 
     let mut previous: Option<Timestamp> = None;
