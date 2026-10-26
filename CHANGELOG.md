@@ -27,6 +27,8 @@ could notice.
 
 ### Changed
 
+- Additional Rust error and result types and pure helpers carry `#[must_use]`,
+  so discarding their values may now produce compiler warnings.
 - Gate-cache notes are scoped to the Rust host, toolchain, build flags and
   Cargo configuration files, so a mismatch becomes a cache miss and the gate
   reruns.
@@ -41,6 +43,36 @@ could notice.
 
 ### Fixed
 
+- Interrupt handling no longer reads a poisoned section counter. An unknown
+  count defers immediate exit so cleanup can finish.
+- Operation-lock acquisition, release and stale removal now share persistent
+  coordination, preventing a stale unlock from removing a replacement owner's
+  lock. Unreadable process identity and mismatched PID namespaces remain unknown.
+  Rejected initial plans no longer leave a coordination file behind, and
+  inherited file handles no longer delay coordination-lock release.
+- Gate-cache fingerprints resolve Cargo's configured compiler and relative
+  Cargo home. Command-line Cargo configuration disables caching when its
+  effective configuration cannot be fingerprinted, as does Cargo's `-C`
+  working-directory override.
+- Auxiliary Cargo, Python and TypeScript probes have finite deadlines and
+  report incomplete reachability evidence on timeout. Interrupted gated
+  verification returns the signal exit status after restoration.
+- Repeated-text proofs charge retained edit scripts to the same storage budget
+  as their audit state. Apply checks a plan-size lower bound before canonical
+  provenance serialization, and indexed hunk lookup avoids repeated scans.
+- Ordering checks bound tree decoding and reject excessive unit counts before
+  analysis. Rust dependencies follow binary and custom Cargo roots; Go
+  dependencies stay within their nearest module.
+- Rust raw identifiers resolve consistently and conditional path attributes
+  retain unsupported-mapping diagnostics. TypeScript accepts leading zeroes
+  in braced Unicode escapes and distinguishes locally bound `require` calls,
+  including bindings scoped to class static blocks.
+- Churn planning rejects duplicate commit evidence and keeps component order
+  stable when equivalent evidence records are permuted.
+- Schema generation exclusively owns its temporary files, preserves existing
+  file modes and leaves unrelated staging-name collisions untouched.
+- Fixture tool discovery honors empty Unix `PATH` components as the current
+  directory.
 - Verification accepts valid canonical hunk subsets across repeated lines and
   bounds intermediate-blob checks by the combined endpoint sizes.
 - A failed apply or undo publication preserves external branch selections,

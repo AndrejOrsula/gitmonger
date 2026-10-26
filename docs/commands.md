@@ -394,6 +394,12 @@ process group killed, and its stage fails with the stage's usual failure code
 and exit status plus a `gate.timeout` warning. Without it a gate may run
 indefinitely.
 
+Auxiliary Cargo metadata, Python import and TypeScript source probes also run
+with a deadline for each subprocess: the configured `--gate-timeout`, or ten
+seconds when no timeout is configured. A probe timeout stops its process group
+on Unix and marks reachability evidence incomplete (`gate.unprobed`); it does not turn
+a successful authored gate into `gate.failed`.
+
 Gate notes are host-scoped. Each note records the `release:`, `commit-hash:`
 and `host:` lines of `rustc -vV` and a SHA-256 digest of the sorted names and
 values of three groups of variables in gitmonger's environment: `RUSTFLAGS`;
@@ -405,13 +411,17 @@ build scripts. These are `CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and
 `CFLAGS_x86_64-unknown-linux-gnu`, or preceded by `HOST_` or `TARGET_`, such
 as `TARGET_CXX`; names that merely start with the same letters, such as
 `CCACHE_DIR`, are not included. The digest also covers the path and contents
-of every Cargo configuration file Cargo reads from the repository root:
+of candidate Cargo configuration files found from the repository root:
 `.cargo/config.toml` and `.cargo/config` in that directory and each ancestor,
-then in `CARGO_HOME` (default `~/.cargo`). A note is honoured only under the
+then in `CARGO_HOME` (default `~/.cargo`). A relative `CARGO_HOME` is resolved
+from the repository directory where the gate runs. A note is honoured only under the
 same fingerprint; notes from another fingerprint and notes of an earlier
 format version, which record no commit hash and no C toolchain variables, are
 cache misses, so those gates rerun. The compiler is `RUSTC`, else
-`CARGO_BUILD_RUSTC`, else `rustc`; it runs once per gated session from the
+`CARGO_BUILD_RUSTC`, else the effective `[build].rustc` setting, else `rustc`.
+For compiler selection, `.cargo/config` takes precedence over
+`.cargo/config.toml` in the same directory, nearer configurations override
+ancestor configurations, and Cargo home is consulted last. The compiler runs once per gated session from the
 repository root, with a 10-second limit and 4 KiB output captures. A compiler
 built without its Git commit prints `commit-hash: unknown`, which is recorded
 as is. A compiler that is not installed records `absent` for all three lines,
@@ -423,6 +433,11 @@ cannot be read, exceeds 1 MiB or cannot be parsed, or has a top-level
 `gate.cache_read` warning; the gates still run. Files that a configuration
 includes are not part of the fingerprint, so any `include` key turns the cache
 off rather than risk a stale pass.
+Caching is also disabled when a configured compiler path cannot be resolved
+accurately, including relative `[build].rustc` paths with directory components,
+or when a direct Cargo command supplies `--config` or `-C` before its `--`
+separator. Command-line configuration files and working-directory overrides
+are not included in the host fingerprint.
 
 **Host environment.** Gate subprocesses inherit gitmonger's environment and
 the host's tool configuration. Flags from a global `~/.cargo/config.toml`, such
@@ -478,12 +493,14 @@ the checkout needing manual recovery.
 The tool never pushes; `forge` only prints commands for the caller.
 
 A killed operation can leave its lock behind; later writes then fail with
-`repo.gate_lock`. The lock records the owner's PID, process start time, boot ID
-and host. `gitmonger unlock` reports the owner as `running`, `exited` or
+`repo.gate_lock`. The lock records the owner's PID, process start time, boot ID,
+host and PID namespace. `gitmonger unlock` reports the owner as `running`, `exited` or
 `unknown`; `unlock --apply` removes the lock only when the owner is `exited`
 and the lock is unchanged since inspection, and otherwise exits 5 and keeps it.
-An owner is `unknown` when it ran on another host, when `/proc` is unavailable,
-or when the lock predates the recorded owner. Delete an `unknown` lock by hand
+An owner is `unknown` when its identity cannot be checked, including when it
+ran on another host or in another PID namespace, when process information is
+unavailable or unreadable, or when an older lock lacks the required identity.
+Delete an `unknown` lock by hand
 only after confirming that no gitmonger process uses the repository from any
 worktree or host; the preview prints its path.
 
@@ -507,7 +524,10 @@ worktree or host; the preview prints its path.
   after write or restoration failures.
 - **Operation lock:** `gitmonger-gate.lock` in the common Git directory exists
   only while a write operation runs; inspect a leftover one with
-  `gitmonger unlock`.
+  `gitmonger unlock`. The adjacent `gitmonger-gate.lock.guard` coordinates
+  acquisition, release and stale removal and remains after the operation.
+  Never delete or replace the guard while any gitmonger process may use the
+  repository; doing so can break mutual exclusion.
 
 ## 5 — Output
 
