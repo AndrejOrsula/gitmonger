@@ -152,7 +152,7 @@ restore that backup.
 | `apply <plan>` | Preview the split; `--apply` publishes it after verification. |
 | `verify <base>..<head> --against <commit>` | Audit a series' tree, changed-path coverage, signatures and saved-plan drift; an explicit gate is optional. `--allow-unsigned` warns on unsigned commits. |
 | `undo` | Preview restoration of the newest completed run. |
-| `backups [--prune] [--keep N]` | List recovery refs or preview pruning; default retention is three slots per branch. |
+| `backups [--prune] [--keep N]` | List recovery refs or preview pruning; `--prune --apply` deletes. Default retention is three slots per branch. |
 | `unlock` | Inspect the operation lock; `--apply` removes it only when its owner has provably exited. |
 
 ### Optional integrations
@@ -216,7 +216,10 @@ target, so it usually ends near the target's merge bases; a remote branch that
 diverged long ago extends it back to the divergence. Like Git, it treats
 shallow commits as having no parents. More refs, or more than 1,000,000
 commits in the walk, fail with `repo.resources`, exit 5, rather than report
-the target unpublished.
+the target unpublished; `--published` does not skip the check. To recover,
+delete the local remote-tracking refs of long-diverged branches
+(`git branch -r -d <remote>/<branch>`; a later fetch restores them) or narrow
+the remote's fetch refspec, then rerun.
 
 Range plans preserve inherited `Co-authored-by` trailers, and those lines count
 toward `policy.body_wrap` (default 80). `check` or `explain` may report an
