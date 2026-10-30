@@ -2,10 +2,18 @@ name: CI
 
 on:
   push:
+    branches:
+      - dev
+      - main
   pull_request:
 
 permissions:
   contents: read
+
+# A newer push to the same branch or pull request supersedes the running one,
+concurrency:
+  group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,6 +22,9 @@ jobs:
   gate:
     name: Gate (pinned 1.92.0)
     runs-on: ubuntu-24.04
+    # A bound well above the observed 4 to 5 minutes, so a hang frees the
+    # runner instead of holding it for GitHub's six-hour default.
+    timeout-minutes: 30
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,10 +58,11 @@ jobs:
       - name: Install cargo-deny
         env:
           CARGO_DENY_VERSION: 0.20.2
-          CARGO_DENY_ARCHIVE: cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
         run: |
           set -eu
+          target=x86_64-unknown-linux-musl; CARGO_DENY_SHA256="$CARGO_DENY_SHA256"
+          CARGO_DENY_ARCHIVE="cargo-deny-$CARGO_DENY_VERSION-$target.tar.gz"
           archive="$RUNNER_TEMP/$CARGO_DENY_ARCHIVE"
           install_dir="$RUNNER_TEMP/cargo-deny"
           mkdir -p "$install_dir"
@@ -66,6 +78,7 @@ jobs:
   stable:
     name: Gate (stable)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -88,10 +101,11 @@ jobs:
       - name: Install cargo-deny
         env:
           CARGO_DENY_VERSION: 0.20.2
-          CARGO_DENY_ARCHIVE: cargo-deny-0.20.2-x86_64-unknown-linux-musl.tar.gz
           CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
         run: |
           set -eu
+          target=x86_64-unknown-linux-musl; CARGO_DENY_SHA256="$CARGO_DENY_SHA256"
+          CARGO_DENY_ARCHIVE="cargo-deny-$CARGO_DENY_VERSION-$target.tar.gz"
           archive="$RUNNER_TEMP/$CARGO_DENY_ARCHIVE"
           install_dir="$RUNNER_TEMP/cargo-deny"
           mkdir -p "$install_dir"
@@ -105,20 +119,12 @@ jobs:
         run: git diff --check
 
   features:
-    name: Features (${{ matrix.package }})
+    # One job rather than a matrix leg per package: each leg paid its own
+    # toolchain install and dependency build on a fresh runner, and eight legs
+    # took the whole shared runner pool for one push.
+    name: Features
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        package:
-          - gitmonger_core
-          - gitmonger_vcs
-          - gitmonger_lang
-          - gitmonger_plan
-          - gitmonger
-          - gitmonger_cli
-          - gitmonger_dev
-          - gitmonger_fixtures
+    timeout-minutes: 30
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,7 +132,21 @@ jobs:
           persist-credentials: false
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Test without default features
-        run: cargo +stable test -p ${{ matrix.package }} --no-default-features --all-targets --locked
-      - name: Test all features
-        run: cargo +stable test -p ${{ matrix.package }} --all-features --all-targets --locked
+      # Every package runs even after a failure, as the matrix legs did, and
+      # the step fails at the end naming each failed run.
+      - name: Test each package without default features and with all features
+        run: |
+          failed=""
+          for package in gitmonger_core gitmonger_vcs gitmonger_lang gitmonger_plan gitmonger gitmonger_cli gitmonger_dev gitmonger_fixtures; do
+            for features in --no-default-features --all-features; do
+              echo "::group::$package $features"
+              if ! cargo +stable test -p "$package" "$features" --all-targets --locked; then
+                failed="$failed $package($features)"
+              fi
+              echo "::endgroup::"
+            done
+          done
+          if [ -n "$failed" ]; then
+            echo "::error::failed:$failed"
+            exit 1
+          fi

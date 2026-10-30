@@ -235,10 +235,18 @@ mod tests {
         repository.write_file(Path::new("file"), b"content")?;
         repository.add_all()?;
         let commit = repository.commit_at("fixture: deterministic", INITIAL_TIMESTAMP)?;
-        let author = repository.git(&["show", "-s", "--format=%an <%ae> %aI", &commit])?;
+        // Raw dates read the same on every Git; strict ISO renders UTC as `+00:00`
+        // on older Git and as `Z` on newer Git.
+        let author = repository.git(&[
+            "show",
+            "-s",
+            "--date=raw",
+            "--format=%an <%ae> %ad",
+            &commit,
+        ])?;
         assert_eq!(
             author.trim(),
-            "gitmonger fixture <fixture@gitmonger.invalid> 2023-11-14T22:13:20+00:00"
+            "gitmonger fixture <fixture@gitmonger.invalid> 1700000000 +0000"
         );
         Ok(())
     }
