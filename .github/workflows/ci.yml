@@ -132,12 +132,21 @@ jobs:
           persist-credentials: false
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      # Every package runs even after a failure, as the matrix legs did, and
-      # the step fails at the end naming each failed run.
+      # The package list comes from the workspace, so a new crate is tested
+      # without editing this step. Every package runs even after a failure, as
+      # the matrix legs did, and the step fails at the end naming each failed
+      # run.
       - name: Test each package without default features and with all features
         run: |
+          packages=$(cargo +stable metadata --no-deps --format-version 1 --locked |
+            python3 -c 'import json, sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"]))')
+          if [ -z "$packages" ]; then
+            echo "::error::cargo metadata listed no workspace packages"
+            exit 1
+          fi
+          echo "packages: $packages"
           failed=""
-          for package in gitmonger_core gitmonger_vcs gitmonger_lang gitmonger_plan gitmonger gitmonger_cli gitmonger_dev gitmonger_fixtures; do
+          for package in $packages; do
             for features in --no-default-features --all-features; do
               echo "::group::$package $features"
               if ! cargo +stable test -p "$package" "$features" --all-targets --locked; then
