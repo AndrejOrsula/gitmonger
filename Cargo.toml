@@ -27,7 +27,7 @@ gitmonger_fixtures = { path = "crates/gitmonger_fixtures", version = "0.1.0" }
 gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.1.0" }
 gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.1.0" }
 gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.1.0" }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
 clap_complete = "=4.6.11"
 clap_mangen = "=0.3.3"
 gix = { version = "0.89", features = ["sha256"] }
