@@ -3,7 +3,7 @@
 
 use super::{AdminError, BackupKind, Completed, SlotKey, SlotRef, UndoReport};
 use crate::check::Finding;
-use gitmonger_vcs::write::{RefEdit, Storage, VcsBackend, Writer};
+use gitmonger_vcs::write::{BackendError, RefEdit, Storage, VcsBackend, Writer};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -37,7 +37,33 @@ pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
     undo_backend(&mut backend, write)
 }
 
-pub(super) fn undo_backend(backend: &mut Writer, write: bool) -> Result<UndoReport, AdminError> {
+/// Work-tree checkout consumed by undo publication and rollback.
+///
+/// The public [`VcsBackend`] trait has no tree-to-tree checkout, and adding a
+/// required method would break custom backends.  This crate-private seam keeps
+/// production on [`Writer::checkout_tree`] while letting in-memory test
+/// backends inject publication and rollback failures.
+pub(super) trait UndoBackend: VcsBackend {
+    /// Move the index and work-tree from tree `from` to tree `to`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] when the checkout is refused or fails.
+    fn checkout_tree(&mut self, from: &str, to: &str) -> Result<(), BackendError>;
+}
+
+impl UndoBackend for Writer {
+    fn checkout_tree(&mut self, from: &str, to: &str) -> Result<(), BackendError> {
+        // Inherent methods take precedence, so this delegates rather than
+        // recursing.
+        Self::checkout_tree(self, from, to)
+    }
+}
+
+pub(super) fn undo_backend<B: UndoBackend>(
+    backend: &mut B,
+    write: bool,
+) -> Result<UndoReport, AdminError> {
     let state = backend.state().map_err(AdminError::from)?;
     let branch = state
         .branch
@@ -136,8 +162,8 @@ pub(super) fn find_completed<B: VcsBackend>(
     Err(error)
 }
 
-pub(super) fn apply_undo_write(
-    backend: &mut Writer,
+pub(super) fn apply_undo_write<B: UndoBackend>(
+    backend: &mut B,
     report: &mut UndoReport,
     completed: &Completed,
 ) -> Result<(), AdminError> {
@@ -188,8 +214,8 @@ pub(super) fn apply_undo_write(
     Ok(())
 }
 
-pub(super) fn preserve_after_failed_publication(
-    backend: &mut Writer,
+pub(super) fn preserve_after_failed_publication<B: UndoBackend>(
+    backend: &mut B,
     branch: &str,
     completed: &Completed,
     error: &mut AdminError,
@@ -219,8 +245,8 @@ pub(super) fn preserve_after_failed_publication(
     }
 }
 
-pub(super) fn rollback_published_undo(
-    backend: &mut Writer,
+pub(super) fn rollback_published_undo<B: UndoBackend>(
+    backend: &mut B,
     branch: &str,
     completed: &Completed,
     error: &mut AdminError,
@@ -266,8 +292,8 @@ pub(super) fn rollback_published_undo(
     restore_working_tree(backend, completed, error);
 }
 
-pub(super) fn restore_working_tree(
-    backend: &mut Writer,
+pub(super) fn restore_working_tree<B: UndoBackend>(
+    backend: &mut B,
     completed: &Completed,
     error: &mut AdminError,
 ) {
@@ -275,5 +301,264 @@ pub(super) fn restore_working_tree(
     // cannot overwrite new user dirt introduced during recovery.
     if let Err(failure) = backend.checkout_tree(&completed.backup.oid, &completed.run.oid) {
         let _ = write!(error.message, "; cannot restore working tree: {failure}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Inject failures into the rollback of a published undo.
+
+    use super::{AdminError, BackupKind, Completed, SlotRef, UndoBackend, rollback_published_undo};
+    use gitmonger_vcs::write::{
+        BackendError, CommitRecord, CommitSpec, Published, RefEdit, RefValue, RepoState, Signature,
+        VcsBackend,
+    };
+    use gitmonger_vcs::{Snapshot, TreeEntry};
+    use std::collections::BTreeMap;
+
+    const BRANCH: &str = "refs/heads/main";
+    const FAILURE: &str = "branch or working copy changed after undo publication";
+
+    /// In-memory references whose rollback operations can each be failed.
+    #[derive(Default)]
+    struct RollbackRefs {
+        values: BTreeMap<String, String>,
+        inspect_failure: bool,
+        runner_failure: bool,
+        restore_failure: bool,
+        edits: Vec<RefEdit>,
+        checkouts: Vec<(String, String)>,
+    }
+
+    macro_rules! unused_backend_operation {
+        ($name:ident(&self $(, $argument:ident: $kind:ty)*) -> $output:ty) => {
+            fn $name(&self, $($argument: $kind),*) -> Result<$output, BackendError> {
+                $(let _ = $argument;)*
+                Err(BackendError::new("test.unexpected", stringify!($name)))
+            }
+        };
+        ($name:ident(&mut self $(, $argument:ident: $kind:ty)*) -> $output:ty) => {
+            fn $name(&mut self, $($argument: $kind),*) -> Result<$output, BackendError> {
+                $(let _ = $argument;)*
+                Err(BackendError::new("test.unexpected", stringify!($name)))
+            }
+        };
+    }
+
+    impl VcsBackend for RollbackRefs {
+        unused_backend_operation!(inspect(&self, target: &str, base: &str) -> Snapshot);
+        unused_backend_operation!(state(&self) -> RepoState);
+        unused_backend_operation!(read_commit(&self, revision: &str) -> CommitRecord);
+        unused_backend_operation!(tree_of(&self, revision: &str) -> String);
+        unused_backend_operation!(build_tree(&mut self, base: &str, target: &str, paths: &[String]) -> String);
+        unused_backend_operation!(commit(&mut self, spec: &CommitSpec) -> String);
+        unused_backend_operation!(store_plan(&mut self, parent: &str, text: &str, runner: &Signature) -> String);
+        unused_backend_operation!(signing_default(&self) -> bool);
+        unused_backend_operation!(signature_state(&self, oid: &str) -> char);
+        unused_backend_operation!(refs(&self, prefix: &str) -> Vec<RefValue>);
+        unused_backend_operation!(published(&self, target: &str, branch: &str) -> Published);
+        unused_backend_operation!(read_blob(&self, oid: &str) -> Vec<u8>);
+        unused_backend_operation!(read_tree(&self, tree: &str) -> Vec<(String, TreeEntry)>);
+
+        fn runner(&self) -> Result<Signature, BackendError> {
+            if self.runner_failure {
+                return Err(BackendError::new(
+                    "repo.identity",
+                    "injected runner failure",
+                ));
+            }
+            Ok(Signature {
+                name: "Runner".into(),
+                email: "runner@example.test".into(),
+                seconds: 1,
+                offset: 0,
+            })
+        }
+
+        fn ref_value(&self, name: &str) -> Result<Option<String>, BackendError> {
+            if self.inspect_failure {
+                return Err(BackendError::new("repo.refs", "injected inspect failure"));
+            }
+            Ok(self.values.get(name).cloned())
+        }
+
+        fn edit_refs(&mut self, edits: &[RefEdit], _: &Signature) -> Result<(), BackendError> {
+            self.edits.extend_from_slice(edits);
+            if self.restore_failure {
+                return Err(BackendError::new(
+                    "repo.ref_commit",
+                    "injected restore failure",
+                ));
+            }
+            for edit in edits {
+                if self.values.get(&edit.name) != edit.expected.as_ref() {
+                    return Err(BackendError::new(
+                        "repo.ref_prepare",
+                        "expected value differs",
+                    ));
+                }
+            }
+            for edit in edits {
+                if let Some(new) = &edit.new {
+                    self.values.insert(edit.name.clone(), new.clone());
+                } else {
+                    self.values.remove(&edit.name);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl UndoBackend for RollbackRefs {
+        fn checkout_tree(&mut self, from: &str, to: &str) -> Result<(), BackendError> {
+            self.checkouts.push((from.to_owned(), to.to_owned()));
+            Ok(())
+        }
+    }
+
+    /// References as they stand once undo published `backup` over `run`.
+    fn published(current: Option<&str>) -> RollbackRefs {
+        let mut values = BTreeMap::new();
+        if let Some(current) = current {
+            values.insert(BRANCH.to_owned(), current.to_owned());
+        }
+        RollbackRefs {
+            values,
+            ..RollbackRefs::default()
+        }
+    }
+
+    fn completed() -> Completed {
+        let slot = |kind: BackupKind, name: &str, oid: &str| SlotRef {
+            name: name.to_owned(),
+            oid: oid.to_owned(),
+            branch: "main".to_owned(),
+            slot: 1,
+            kind,
+        };
+        Completed {
+            backup: slot(BackupKind::Backup, "refs/gitmonger/backup/main/1", "backup"),
+            run: slot(BackupKind::Run, "refs/gitmonger/run/main/1", "run"),
+        }
+    }
+
+    /// Roll back after a failed postcondition and return the amended error.
+    fn rollback(backend: &mut RollbackRefs) -> AdminError {
+        let mut error = AdminError::repository("repo.undo_postcondition", FAILURE);
+        rollback_published_undo(backend, BRANCH, &completed(), &mut error);
+        assert_eq!(error.code(), "repo.undo_postcondition");
+        error
+    }
+
+    fn restore_edit() -> RefEdit {
+        RefEdit {
+            name: BRANCH.to_owned(),
+            expected: Some("backup".to_owned()),
+            new: Some("run".to_owned()),
+        }
+    }
+
+    fn working_tree_restore() -> Vec<(String, String)> {
+        vec![("backup".to_owned(), "run".to_owned())]
+    }
+
+    #[test]
+    fn rollback_moves_owned_branch_back_to_the_run() {
+        let mut backend = published(Some("backup"));
+        let error = rollback(&mut backend);
+        assert_eq!(error.message(), FAILURE);
+        assert_eq!(backend.values.get(BRANCH).map(String::as_str), Some("run"));
+        assert_eq!(backend.edits, vec![restore_edit()]);
+        assert_eq!(backend.checkouts, working_tree_restore());
+    }
+
+    #[test]
+    fn rollback_reports_a_failed_branch_restore() {
+        let mut backend = RollbackRefs {
+            restore_failure: true,
+            ..published(Some("backup"))
+        };
+        let error = rollback(&mut backend);
+        assert_eq!(
+            error.message(),
+            format!("{FAILURE}; cannot restore branch {BRANCH}: injected restore failure")
+        );
+        assert_eq!(
+            backend.values.get(BRANCH).map(String::as_str),
+            Some("backup")
+        );
+        assert_eq!(backend.edits, vec![restore_edit()]);
+        assert_eq!(backend.checkouts, working_tree_restore());
+    }
+
+    #[test]
+    fn rollback_reports_an_unavailable_runner() {
+        let mut backend = RollbackRefs {
+            runner_failure: true,
+            ..published(Some("backup"))
+        };
+        let error = rollback(&mut backend);
+        assert_eq!(
+            error.message(),
+            format!(
+                "{FAILURE}; cannot restore branch {BRANCH}: runner unavailable: injected runner failure"
+            )
+        );
+        assert_eq!(
+            backend.values.get(BRANCH).map(String::as_str),
+            Some("backup")
+        );
+        assert!(backend.edits.is_empty());
+        assert_eq!(backend.checkouts, working_tree_restore());
+    }
+
+    #[test]
+    fn rollback_leaves_a_concurrently_moved_branch_untouched() {
+        let mut backend = published(Some("external"));
+        let error = rollback(&mut backend);
+        assert_eq!(
+            error.message(),
+            format!(
+                "{FAILURE}; branch {BRANCH} changed concurrently to external; ref left untouched"
+            )
+        );
+        assert_eq!(
+            backend.values.get(BRANCH).map(String::as_str),
+            Some("external")
+        );
+        assert!(backend.edits.is_empty());
+        assert_eq!(backend.checkouts, working_tree_restore());
+    }
+
+    #[test]
+    fn rollback_leaves_a_disappeared_branch_untouched() {
+        let mut backend = published(None);
+        let error = rollback(&mut backend);
+        assert_eq!(
+            error.message(),
+            format!("{FAILURE}; branch {BRANCH} disappeared; ref left untouched")
+        );
+        assert!(backend.values.is_empty());
+        assert!(backend.edits.is_empty());
+        assert_eq!(backend.checkouts, working_tree_restore());
+    }
+
+    #[test]
+    fn rollback_reports_an_uninspectable_branch() {
+        let mut backend = RollbackRefs {
+            inspect_failure: true,
+            ..published(Some("backup"))
+        };
+        let error = rollback(&mut backend);
+        assert_eq!(
+            error.message(),
+            format!("{FAILURE}; cannot inspect branch {BRANCH}: injected inspect failure")
+        );
+        assert_eq!(
+            backend.values.get(BRANCH).map(String::as_str),
+            Some("backup")
+        );
+        assert!(backend.edits.is_empty());
+        assert_eq!(backend.checkouts, working_tree_restore());
     }
 }
