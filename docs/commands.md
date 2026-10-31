@@ -405,24 +405,25 @@ a successful authored gate into `gate.failed`.
 
 Gate notes are host-scoped. Each note records the `release:`, `commit-hash:`
 and `host:` lines of `rustc -vV` and a SHA-256 digest of the sorted names and
-values of three groups of variables in gitmonger's environment: `RUSTFLAGS`;
-every variable whose name starts with `CARGO_`, `RUSTC` or `RUSTDOC`, such as
-`CARGO_PROFILE_*`, `CARGO_TARGET_<triple>_*`, `CARGO_HOME`, `RUSTC_WRAPPER`
-and `RUSTDOCFLAGS`; and the C toolchain variables the `cc` crate reads for
-build scripts. These are `CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and
-`ARFLAGS`, each also followed by `_` and any suffix, such as
-`CFLAGS_x86_64-unknown-linux-gnu`, or preceded by `HOST_` or `TARGET_`, such
-as `TARGET_CXX`; names that merely start with the same letters, such as
-`CCACHE_DIR`, are not included. The digest also covers the path and contents
-of candidate Cargo configuration files found from the repository root:
+values of three groups of variables in gitmonger's environment: `RUSTFLAGS`,
+`CARGO`, `RUSTUP_TOOLCHAIN` and `LD_PRELOAD`; every variable whose name starts
+with `CARGO_`, `RUSTC` or `RUSTDOC`, such as `CARGO_PROFILE_*`,
+`CARGO_TARGET_<triple>_*`, `CARGO_HOME`, `RUSTC_WRAPPER` and `RUSTDOCFLAGS`;
+and the C toolchain variables the `cc` crate reads for build scripts. These
+are `CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, each also
+followed by `_` and any suffix, such as `CFLAGS_x86_64-unknown-linux-gnu`,
+or preceded by `HOST_` or `TARGET_`, such as `TARGET_CXX`; names that
+merely start with the same letters, such as `CCACHE_DIR`, are not included.
+The digest also covers the path and contents of candidate Cargo
+configuration files found from the repository root:
 `.cargo/config.toml` and `.cargo/config` in that directory and each ancestor,
 then in `CARGO_HOME` (default `~/.cargo`). A relative `CARGO_HOME` is resolved
 from the repository directory where the gate runs. A note is honoured only under the
 same fingerprint; notes from another fingerprint and notes of an earlier
-format version, which record no commit hash and no C toolchain variables, are
-cache misses, so those gates rerun. The compiler is `RUSTC`, else
-`CARGO_BUILD_RUSTC`, else the effective `[build].rustc` setting, else `rustc`.
-For compiler selection, `.cargo/config` takes precedence over
+format version, which do not cover `CARGO`, `RUSTUP_TOOLCHAIN` or
+`LD_PRELOAD`, are cache misses, so those gates rerun. The compiler is
+`RUSTC`, else `CARGO_BUILD_RUSTC`, else the effective `[build].rustc` setting,
+else `rustc`. For compiler selection, `.cargo/config` takes precedence over
 `.cargo/config.toml` in the same directory, nearer configurations override
 ancestor configurations, and Cargo home is consulted last. The compiler runs once per gated session from the
 repository root, with a 10-second limit and 4 KiB output captures. A compiler
@@ -448,11 +449,16 @@ as `-Ctarget-cpu=native` or a `mold` linker, `RUSTC_WRAPPER` (for example
 `sccache`), C toolchain variables such as `CC` and `CFLAGS`, `LD_PRELOAD` and
 locale variables such as `LANG` and `LC_ALL` all reach gate subprocesses and
 can change their results. Only the variables listed above are part of the
-fingerprint: `LD_PRELOAD`, locale variables and others such as `CCACHE_DIR`,
-`LDFLAGS` and `RANLIB` are not, and a C compiler is identified only by the
-variable values that name it, not by its version.
-When the host differs from CI, launch gitmonger without `LD_PRELOAD` and
-bypass the cache:
+fingerprint: locale variables and others such as `CCACHE_DIR`, `LDFLAGS` and
+`RANLIB` are not, and a C compiler or preloaded library is identified only by
+the variable values that name it, not by its version or contents. Cargo sets
+`CARGO`, and the rustup proxies set `CARGO_HOME` and `RUSTUP_TOOLCHAIN`, for
+the processes they start; `cargo run` also sets `CARGO_MANIFEST_DIR` and
+`CARGO_PKG_*`. Gitmonger launched through them therefore does not share notes
+with gitmonger launched directly.
+When the host differs from CI, launch gitmonger without `LD_PRELOAD`, and
+bypass the cache when inputs outside the fingerprint, such as locale
+variables, may also differ:
 
 ```console
 env -u LD_PRELOAD gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
@@ -513,7 +519,7 @@ worktree or host; the preview prints its path.
   `verify` reads the newest record when present.
 - **Gate cache:** notes live at `refs/notes/gitmonger/gate`. Inspect a tree's
   note with `git notes --ref gitmonger/gate show <tree>`. Use
-  `--no-gate-cache` to bypass reads and writes. Version-four notes are keyed
+  `--no-gate-cache` to bypass reads and writes. Version-five notes are keyed
   by tree, gate argv and the host fingerprint described in
   [Safety](#3--safety); notes of earlier versions are misses. Other tools and
   environment, metadata and refs are outside the cache key. Notes are

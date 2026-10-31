@@ -26,14 +26,14 @@ pub use crate::limits::{MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES};
 use crate::process as supervisor;
 
 /// Version of the gate-note payload understood by this crate.
-pub const CACHE_VERSION: u32 = 4;
+pub const CACHE_VERSION: u32 = 5;
 
 /// Release, commit hash and host recorded when the compiler is not installed.
 const ABSENT_COMPILER: &str = "absent";
 
 /// Name prefixes of the environment variables covered by
 /// [`HostFingerprint::build_env_sha256`] in addition to
-/// [`BUILD_ENV_VARIABLE`] and the C toolchain variables of
+/// [`BUILD_ENV_VARIABLES`] and the C toolchain variables of
 /// [`C_TOOLCHAIN_VARIABLES`]. Cargo reads every configuration key from a
 /// `CARGO_*` variable and also takes its home, network, registry and unstable
 /// settings from them; `RUSTC*` and `RUSTDOC*` variables select, wrap or
@@ -46,10 +46,12 @@ const ABSENT_COMPILER: &str = "absent";
 /// they never reach the environment this module reads.
 const BUILD_ENV_PREFIXES: [&str; 3] = ["CARGO_", "RUSTC", "RUSTDOC"];
 
-/// Environment variable covered by [`HostFingerprint::build_env_sha256`] in
+/// Environment variables covered by [`HostFingerprint::build_env_sha256`] in
 /// addition to every variable that starts with one of [`BUILD_ENV_PREFIXES`]
-/// and the C toolchain variables of [`C_TOOLCHAIN_VARIABLES`].
-const BUILD_ENV_VARIABLE: &str = "RUSTFLAGS";
+/// and the C toolchain variables of [`C_TOOLCHAIN_VARIABLES`]. `CARGO` and
+/// `RUSTUP_TOOLCHAIN` select the Cargo and toolchain a nested gate command
+/// runs, and `LD_PRELOAD` loads code into every gate process.
+const BUILD_ENV_VARIABLES: [&str; 4] = ["CARGO", "LD_PRELOAD", "RUSTFLAGS", "RUSTUP_TOOLCHAIN"];
 
 /// Base names of the C and C++ toolchain variables covered by
 /// [`HostFingerprint::build_env_sha256`]. The `cc` crate, which build scripts
@@ -67,10 +69,11 @@ const C_TOOLCHAIN_VARIABLES: [&str; 6] = ["CC", "CFLAGS", "CXX", "CXXFLAGS", "AR
 /// covered only `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`,
 /// `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_*`. Version two covered
 /// `RUSTFLAGS` and every `CARGO_*`, `RUSTC*` and `RUSTDOC*` variable but no C
-/// toolchain variable. Each new separator keeps the notes the previous one
-/// fingerprinted from matching a wider environment that happens to select the
-/// same variables.
-const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v3\0";
+/// toolchain variable. Version three added the C toolchain variables but not
+/// `CARGO`, `LD_PRELOAD` or `RUSTUP_TOOLCHAIN`. Each new separator keeps the
+/// notes the previous one fingerprinted from matching a wider environment that
+/// happens to select the same variables.
+const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v4\0";
 
 /// Separator between the variables and the Cargo configuration files in the
 /// build-environment digest encoding.
@@ -152,7 +155,7 @@ pub struct SourceEvidence {
 /// set of Cargo, compiler and C toolchain variables or Cargo configuration is
 /// not reused where they differ. A Cargo configuration file with an `include`
 /// key yields no fingerprint, because the files it includes are not digested.
-/// `LD_PRELOAD`, locale and other tools are not covered.
+/// Locale and other tools are not covered.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFingerprint {
@@ -164,12 +167,13 @@ pub struct HostFingerprint {
     /// Value of the `host:` line printed by `rustc -vV`.
     pub rustc_host: String,
     /// Lowercase hexadecimal SHA-256 of the names and values of `RUSTFLAGS`,
-    /// every variable whose name starts with `CARGO_`, `RUSTC` or `RUSTDOC`
-    /// and the C toolchain variables the `cc` crate reads (`CC`, `CFLAGS`,
-    /// `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, each also followed by `_` and
-    /// any suffix, such as a target triple, or preceded by `HOST_` or
-    /// `TARGET_`), sorted by name and value, followed by the path and content
-    /// digest of each Cargo configuration file in Cargo's search order.
+    /// `CARGO`, `RUSTUP_TOOLCHAIN`, `LD_PRELOAD`, every variable whose name
+    /// starts with `CARGO_`, `RUSTC` or `RUSTDOC` and the C toolchain
+    /// variables the `cc` crate reads (`CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR`
+    /// and `ARFLAGS`, each also followed by `_` and any suffix, such as a
+    /// target triple, or preceded by `HOST_` or `TARGET_`), sorted by name and
+    /// value, followed by the path and content digest of each Cargo
+    /// configuration file in Cargo's search order.
     pub build_env_sha256: String,
 }
 
@@ -666,8 +670,9 @@ fn build_env_variables(
     };
     let oversized = || FingerprintError::Environment {
         reason: format!(
-            "the names and values of the `CARGO_*`, `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS` and C \
-             toolchain variables exceed {MAX_BUILD_ENV_BYTES} bytes"
+            "the names and values of the `CARGO_*`, `RUSTC*`, `RUSTDOC*`, `CARGO`, \
+             `LD_PRELOAD`, `RUSTFLAGS`, `RUSTUP_TOOLCHAIN` and C toolchain variables \
+             exceed {MAX_BUILD_ENV_BYTES} bytes"
         ),
     };
     let mut selected = Vec::new();
@@ -739,7 +744,9 @@ fn build_env_digest(
 
 fn is_build_env_variable(name: &OsStr) -> bool {
     let name = name.as_encoded_bytes();
-    name == BUILD_ENV_VARIABLE.as_bytes()
+    BUILD_ENV_VARIABLES
+        .iter()
+        .any(|variable| name == variable.as_bytes())
         || BUILD_ENV_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix.as_bytes()))
@@ -770,7 +777,7 @@ fn append_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-/// Construct a version-four cache entry.
+/// Construct a version-five cache entry.
 #[must_use]
 pub fn new(
     hash: String,
@@ -793,7 +800,7 @@ pub fn new(
 ///
 /// # Errors
 ///
-/// Returns a descriptive error when the entry is not a version-four payload,
+/// Returns a descriptive error when the entry is not a version-five payload,
 /// contains an invalid gate identity, host fingerprint, status, output capture,
 /// source path, or evidence bound, or serializes beyond [`MAX_NOTE_BYTES`].
 pub fn encode(entry: &CacheEntry) -> Result<Vec<u8>, String> {
@@ -808,8 +815,8 @@ pub fn encode(entry: &CacheEntry) -> Result<Vec<u8>, String> {
 
 /// Decode a gate-note payload for the expected gate identity and host.
 ///
-/// Malformed, unknown-version (including version-three and earlier, which do
-/// not record the compiler commit hash or digest the C toolchain variables),
+/// Malformed, unknown-version (including version-four and earlier, which do
+/// not digest `CARGO`, `LD_PRELOAD` or `RUSTUP_TOOLCHAIN`),
 /// oversized, invalid, differently keyed, or other-host payloads are cache
 /// misses.  The caller must still compare the returned source evidence with
 /// the current unit before treating the result as a hit.
@@ -1451,6 +1458,24 @@ mod tests {
     }
 
     #[test]
+    fn version_four_notes_are_cache_misses() {
+        // The version-four wire format is the current one; only the label and
+        // the variables behind `build_env_sha256` differ.
+        let entry = new(
+            HASH.to_owned(),
+            host(),
+            0,
+            result(success_status()),
+            vec![evidence()],
+        );
+        let mut value = serde_json::to_value(entry).expect("entry value");
+        let object = value.as_object_mut().expect("entry object");
+        object.insert("version".to_owned(), serde_json::json!(4));
+        let v4 = serde_json::to_vec(&value).expect("version-four note");
+        assert!(decode(&v4, HASH, &host()).is_none());
+    }
+
+    #[test]
     fn rejects_invalid_host_fingerprints() {
         for invalid in [
             HostFingerprint {
@@ -1647,9 +1672,9 @@ mod tests {
         let mut unrelated = forward.clone();
         unrelated.retain(|(name, _)| name != "HOME");
         unrelated.extend(variables(&[
-            ("LD_PRELOAD", "/opt/lib.so"),
+            ("LD_LIBRARY_PATH", "/opt/lib"),
             ("LC_ALL", "C"),
-            ("CARGO", "/usr/bin/cargo"),
+            ("CARGOX", "/usr/bin/cargo"),
             ("MY_RUSTFLAGS", "-g"),
             ("XCARGO_HOME", "/tmp"),
             ("RUSTFLAGS_EXTRA", "-g"),
@@ -1781,6 +1806,53 @@ mod tests {
     }
 
     #[test]
+    fn cargo_rustup_toolchain_and_ld_preload_change_the_fingerprint() {
+        let base = variables(&[("RUSTFLAGS", "-g"), ("HOME", "/fixture/home")]);
+        let digest = env_digest(base.clone()).expect("digest");
+        let mut seen = BTreeSet::from([digest.clone()]);
+        for name in ["CARGO", "RUSTUP_TOOLCHAIN", "LD_PRELOAD"] {
+            for value in ["1", "2"] {
+                let mut changed = base.clone();
+                changed.push((OsString::from(name), OsString::from(value)));
+                assert!(
+                    seen.insert(env_digest(changed).expect("digest")),
+                    "{name}={value} did not change the digest"
+                );
+            }
+        }
+        let mut lookalikes = base.clone();
+        lookalikes.extend(variables(&[
+            ("CARGOX", "1"),
+            ("MY_LD_PRELOAD", "/opt/lib.so"),
+            ("RUSTUP_TOOLCHAIN_X", "1"),
+        ]));
+        assert_eq!(env_digest(lookalikes).expect("digest"), digest);
+
+        // A note recorded under one preload is honoured only under the same.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let preload = |library: &str| {
+            fingerprint_host(
+                directory.path(),
+                variables(&[("LD_PRELOAD", library)]),
+                None,
+            )
+            .expect("fingerprint")
+        };
+        let recorded = preload("/opt/a.so");
+        let bytes = encode(&new(
+            HASH.to_owned(),
+            recorded.clone(),
+            0,
+            result(success_status()),
+            vec![evidence()],
+        ))
+        .expect("note");
+        assert!(decode(&bytes, HASH, &preload("/opt/a.so")).is_some());
+        assert!(decode(&bytes, HASH, &preload("/opt/b.so")).is_none());
+        assert_ne!(preload("/opt/b.so"), recorded);
+    }
+
+    #[test]
     fn version_one_build_env_digests_are_not_reproduced() {
         // Digests the version-one encoding produced for these environments,
         // which notes recorded before the wider variable set still carry.
@@ -1813,6 +1885,24 @@ mod tests {
             ),
         ] {
             assert_ne!(env_digest(environment).expect("digest"), version_two);
+        }
+    }
+
+    #[test]
+    fn version_three_build_env_digests_are_not_reproduced() {
+        // Digests the version-three encoding produced for environments whose
+        // variables the wider selection still covers unchanged.
+        for (environment, version_three) in [
+            (
+                Vec::new(),
+                "6e17102eeb349fd9eba06fec8f4a1e25398d93aeb2fdaf0ba36914132d516680",
+            ),
+            (
+                variables(&[("RUSTFLAGS", "-g")]),
+                "0602042c5f4d07a86e439ec9d1a3a1ef0c2eadb4484b63991b9771cc69190185",
+            ),
+        ] {
+            assert_ne!(env_digest(environment).expect("digest"), version_three);
         }
     }
 

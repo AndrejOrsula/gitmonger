@@ -37,6 +37,8 @@ could notice.
   longer share notes, and digests the C toolchain variables the `cc` crate
   reads (`CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, with their
   `_<target>`, `HOST_` and `TARGET_` forms). Earlier notes are misses.
+- Gate-cache notes are version five: the host fingerprint also digests
+  `CARGO`, `RUSTUP_TOOLCHAIN` and `LD_PRELOAD`. Earlier notes are misses.
 - `check` reports repository state before plan resource-limit findings.
 - Planning, `explain`, `import-todo`, backup pruning and tree-edit validation
   use indexed lookups instead of repeated linear scans.

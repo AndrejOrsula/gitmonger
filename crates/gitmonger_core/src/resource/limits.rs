@@ -121,8 +121,8 @@ pub(crate) const MAX_CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_CARGO_CONFIG_DIRECTORIES: usize = 256;
 /// Aggregate bytes of the names and values of the environment variables the
 /// gate host fingerprint digests: every `CARGO_*`, `RUSTC*` and `RUSTDOC*`
-/// variable, `RUSTFLAGS` and the C toolchain variables. Above it the session
-/// reads and writes no notes.
+/// variable, `RUSTFLAGS`, `CARGO`, `RUSTUP_TOOLCHAIN`, `LD_PRELOAD` and the C
+/// toolchain variables. Above it the session reads and writes no notes.
 pub(crate) const MAX_BUILD_ENV_BYTES: usize = 1024 * 1024;
 /// Evidence entries in one gate-cache note.
 pub(crate) const MAX_GATE_EVIDENCE_ENTRIES: usize = 100_000;
