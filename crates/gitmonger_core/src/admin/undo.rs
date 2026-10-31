@@ -508,7 +508,7 @@ mod tests {
             backend.values.get(BRANCH).map(String::as_str),
             Some("backup")
         );
-        assert!(backend.edits.is_empty());
+        assert_eq!(backend.edits, []);
         assert_eq!(backend.checkouts, working_tree_restore());
     }
 
@@ -526,7 +526,7 @@ mod tests {
             backend.values.get(BRANCH).map(String::as_str),
             Some("external")
         );
-        assert!(backend.edits.is_empty());
+        assert_eq!(backend.edits, []);
         assert_eq!(backend.checkouts, working_tree_restore());
     }
 
@@ -539,7 +539,7 @@ mod tests {
             format!("{FAILURE}; branch {BRANCH} disappeared; ref left untouched")
         );
         assert!(backend.values.is_empty());
-        assert!(backend.edits.is_empty());
+        assert_eq!(backend.edits, []);
         assert_eq!(backend.checkouts, working_tree_restore());
     }
 
@@ -558,7 +558,7 @@ mod tests {
             backend.values.get(BRANCH).map(String::as_str),
             Some("backup")
         );
-        assert!(backend.edits.is_empty());
+        assert_eq!(backend.edits, []);
         assert_eq!(backend.checkouts, working_tree_restore());
     }
 }
