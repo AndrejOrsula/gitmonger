@@ -950,11 +950,15 @@ mod tests {
             assert!(matches!(stale.state, OwnerState::Exited(_)));
 
             let common_dir = path.parent().expect("lock parent").to_owned();
+            let (holding_tx, holding_rx) = std::sync::mpsc::channel();
             let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
             let (released_tx, released_rx) = std::sync::mpsc::channel();
             let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
             let replacement_writer = Writer::open(repository.path(), Storage::Persistent)?;
             let replacer = std::thread::spawn(move || {
+                // Attempt only once the removal holds the coordination lock;
+                // an earlier attempt would find it free.
+                holding_rx.recv().expect("coordination holder");
                 let blocked = match super::coordination_try_lock(&common_dir) {
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
                     Ok(lock) => {
@@ -973,6 +977,7 @@ mod tests {
             });
 
             let outcome = remove_stale_lock_with(&stale, |_| {
+                holding_tx.send(()).expect("holding receiver");
                 assert!(
                     attempted_rx
                         .recv_timeout(std::time::Duration::from_secs(5))
