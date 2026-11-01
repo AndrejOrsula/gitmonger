@@ -253,18 +253,21 @@ pub(super) fn rollback_published_undo<B: UndoBackend>(
 ) {
     match backend.ref_value(branch) {
         Ok(Some(current)) if current == completed.backup.oid => match backend.runner() {
-            Ok(runner) => {
-                if let Err(failure) = backend.edit_refs(
-                    &[RefEdit {
-                        name: branch.to_owned(),
-                        expected: Some(completed.backup.oid.clone()),
-                        new: Some(completed.run.oid.clone()),
-                    }],
-                    &runner,
-                ) {
+            Ok(runner) => match backend.edit_refs(
+                &[RefEdit {
+                    name: branch.to_owned(),
+                    expected: Some(completed.backup.oid.clone()),
+                    new: Some(completed.run.oid.clone()),
+                }],
+                &runner,
+            ) {
+                // Restore the working tree only once the branch names the run
+                // again, so it keeps matching HEAD.
+                Ok(()) => restore_working_tree(backend, completed, error),
+                Err(failure) => {
                     let _ = write!(error.message, "; cannot restore branch {branch}: {failure}");
                 }
-            }
+            },
             Err(failure) => {
                 let _ = write!(
                     error.message,
@@ -288,8 +291,6 @@ pub(super) fn rollback_published_undo<B: UndoBackend>(
             let _ = write!(error.message, "; cannot inspect branch {branch}: {failure}");
         }
     }
-
-    restore_working_tree(backend, completed, error);
 }
 
 pub(super) fn restore_working_tree<B: UndoBackend>(
@@ -488,7 +489,7 @@ mod tests {
             Some("backup")
         );
         assert_eq!(backend.edits, vec![restore_edit()]);
-        assert_eq!(backend.checkouts, working_tree_restore());
+        assert_eq!(backend.checkouts, []);
     }
 
     #[test]
@@ -509,7 +510,7 @@ mod tests {
             Some("backup")
         );
         assert_eq!(backend.edits, []);
-        assert_eq!(backend.checkouts, working_tree_restore());
+        assert_eq!(backend.checkouts, []);
     }
 
     #[test]
@@ -527,7 +528,7 @@ mod tests {
             Some("external")
         );
         assert_eq!(backend.edits, []);
-        assert_eq!(backend.checkouts, working_tree_restore());
+        assert_eq!(backend.checkouts, []);
     }
 
     #[test]
@@ -540,7 +541,7 @@ mod tests {
         );
         assert!(backend.values.is_empty());
         assert_eq!(backend.edits, []);
-        assert_eq!(backend.checkouts, working_tree_restore());
+        assert_eq!(backend.checkouts, []);
     }
 
     #[test]
@@ -559,6 +560,6 @@ mod tests {
             Some("backup")
         );
         assert_eq!(backend.edits, []);
-        assert_eq!(backend.checkouts, working_tree_restore());
+        assert_eq!(backend.checkouts, []);
     }
 }

@@ -145,6 +145,9 @@ could notice.
 - An operation lock that cannot be removed when its operation ends is
   reported as a warning naming its path instead of being left silently;
   `gitmonger unlock --apply` removes it once the operation has exited.
+- When a failed undo cannot move its branch back to the run, it leaves the
+  working tree as it is instead of checking out the run's tree, which would no
+  longer match `HEAD`.
 
 ### Security
 
