@@ -32,13 +32,12 @@ could notice.
 - Gate-cache notes are scoped to the Rust host, toolchain, build flags and
   Cargo configuration files, so a mismatch becomes a cache miss and the gate
   reruns.
-- Gate-cache notes are version four: the host fingerprint also records the
+- Gate-cache notes are version five: the host fingerprint also records the
   `commit-hash:` line of `rustc -vV`, so two builds of one compiler release no
-  longer share notes, and digests the C toolchain variables the `cc` crate
-  reads (`CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, with their
-  `_<target>`, `HOST_` and `TARGET_` forms). Earlier notes are misses.
-- Gate-cache notes are version five: the host fingerprint also digests
-  `CARGO`, `RUSTUP_TOOLCHAIN` and `LD_PRELOAD`. Earlier notes are misses.
+  longer share notes, and digests `CARGO`, `RUSTUP_TOOLCHAIN`, `LD_PRELOAD`
+  and the C toolchain variables the `cc` crate reads (`CC`, `CFLAGS`, `CXX`,
+  `CXXFLAGS`, `AR` and `ARFLAGS`, with their `_<target>`, `HOST_` and
+  `TARGET_` forms). Earlier notes are misses.
 - `check` reports repository state before plan resource-limit findings.
 - Planning, `explain`, `import-todo`, backup pruning and tree-edit validation
   use indexed lookups instead of repeated linear scans.
@@ -145,9 +144,6 @@ could notice.
 - An operation lock that cannot be removed when its operation ends is
   reported as a warning naming its path instead of being left silently;
   `gitmonger unlock --apply` removes it once the operation has exited.
-- When a failed undo cannot move its branch back to the run, it leaves the
-  working tree as it is instead of checking out the run's tree, which would no
-  longer match `HEAD`.
 
 ### Security
 

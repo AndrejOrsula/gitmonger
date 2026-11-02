@@ -261,7 +261,8 @@ pub enum FingerprintError {
 /// successfully within the deadline, prints more than 4 KiB, or does not print
 /// exactly one valid `release:`, `commit-hash:` and `host:` line, when the
 /// environment cannot be digested or the names and values of its `CARGO_*`,
-/// `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS` and C toolchain variables (see
+/// `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS`, `CARGO`, `RUSTUP_TOOLCHAIN`,
+/// `LD_PRELOAD` and C toolchain variables (see
 /// [`HostFingerprint::build_env_sha256`]) exceed 1 MiB together, or when a
 /// Cargo configuration file exists but cannot be read, exceeds 1 MiB, is not
 /// valid UTF-8 TOML or has a top-level `include` key, or a configured compiler

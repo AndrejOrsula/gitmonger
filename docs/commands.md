@@ -216,10 +216,15 @@ target, so it usually ends near the target's merge bases; a remote branch that
 diverged long ago extends it back to the divergence. Like Git, it treats
 shallow commits as having no parents. More refs, or more than 1,000,000
 commits in the walk, fail with `repo.resources`, exit 5, rather than report
-the target unpublished; `--published` does not skip the check. To recover,
-delete the local remote-tracking refs of long-diverged branches
-(`git branch -r -d <remote>/<branch>`; a later fetch restores them) or narrow
-the remote's fetch refspec, then rerun.
+the target unpublished; `--published` does not skip the check. The walk
+grows with remote-tracking refs whose history lies far from the target: a
+branch that diverged long ago, a tip far behind it, or an unrelated history
+such as `gh-pages`. `git for-each-ref --sort=committerdate refs/remotes/`
+lists candidates oldest first. To recover, delete such refs locally with
+`git branch -r -d <remote>/<branch>`, but only refs known not to contain the
+target, since a deleted ref no longer counts as publication; then rerun. A
+later fetch restores them unless the remote's fetch refspec is narrowed
+first.
 
 Range plans preserve inherited `Co-authored-by` trailers, and those lines count
 toward `policy.body_wrap` (default 80). `check` or `explain` may report an

@@ -261,8 +261,8 @@ pub(super) fn rollback_published_undo<B: UndoBackend>(
                 }],
                 &runner,
             ) {
-                // Restore the working tree only once the branch names the run
-                // again, so it keeps matching HEAD.
+                // Move the working tree back only with the branch, as
+                // preserve_after_failed_publication leaves both alone.
                 Ok(()) => restore_working_tree(backend, completed, error),
                 Err(failure) => {
                     let _ = write!(error.message, "; cannot restore branch {branch}: {failure}");
