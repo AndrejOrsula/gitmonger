@@ -43,7 +43,7 @@ for arg in "$@"; do
   esac
   previous="$arg"
 done
-if [ -e "$DIR/index" ]; then
+if [ -n "$git_dir" ] && [ -e "$DIR/index" ]; then
   mv "$DIR/index" "$git_dir/index"
 fi
 case " $* " in
@@ -176,7 +176,9 @@ fn run_wrapped_child(test_name: &str, fault: Fault) -> Result {
         .env(REAL_GIT_ENV, real_git)
         .env("PATH", path)
         .output()?;
-    if output.status.success() {
+    // A filter that matches no test also exits successfully.
+    let ran = format!("test {test_name} ... ok");
+    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&ran) {
         return Ok(());
     }
     Err(format!(
