@@ -58,6 +58,9 @@ pub(crate) const MAX_TREE_ENTRY_VISITS: usize = 1_000_000;
 pub(crate) const MAX_TREE_EVIDENCE_BYTES: usize = 256 * 1024 * 1024;
 /// Bytes of one endpoint blob read for a repeated-text proof.
 pub(crate) const MAX_REPEATED_TEXT_BLOB_BYTES: usize = 16 * 1024 * 1024;
+// A hunk intermediate can hold both endpoints, and verification diffs it.
+const _: () =
+    assert!(2 * MAX_REPEATED_TEXT_BLOB_BYTES <= gitmonger_vcs::limits::MAX_TEXT_DIFF_SIDE_BYTES);
 /// Candidate reconstructions one repeated-text proof keeps.
 pub(crate) const MAX_REPEATED_TEXT_CANDIDATES: usize = 4096;
 /// Estimated bytes one repeated-text proof retains.

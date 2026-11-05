@@ -13,6 +13,7 @@ pub mod limits;
 pub mod notes;
 pub mod operation_lock;
 pub mod process;
+mod revision;
 pub mod write;
 
 pub use checkout::{CheckoutState, Dirty};

@@ -16,7 +16,10 @@ use std::process::{Command, Stdio};
 use std::cell::RefCell;
 
 use crate::git_command;
-use crate::limits::{MAX_GIT_PATH_RECORDS, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES};
+use crate::limits::{
+    MAX_GIT_PATH_RECORDS, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES, MAX_PATH_TEXT_BYTES,
+};
+use crate::revision::check_revision_cost;
 use crate::write::{BackendError, Storage, Writer};
 
 #[cfg(test)]
@@ -216,56 +219,54 @@ impl Writer {
     ///
     /// Returns a repository error when the repository is bare, memory-backed,
     /// the target is invalid, a path is invalid, an untracked path would be
-    /// clobbered, or Git rejects restoration.
+    /// clobbered, or Git rejects restoration. Returns `repo.resources`, before
+    /// any change, for more paths or path text than a checkout scan retains.
     pub fn restore_tracked(&mut self, commit: &str, paths: &[PathBuf]) -> Result<(), BackendError> {
         self.reject_checkout_memory("restore_tracked")?;
         if paths.is_empty() {
             return Ok(());
         }
+        check_restore_paths(paths)?;
         let work_dir = self.work_dir()?;
         let commit = self.resolve_checkout_commit(commit)?.to_string();
-        self.refuse_untracked_clobber(&commit, &work_dir)?;
-        let target_paths = self.target_paths(&commit, &work_dir)?;
-        let mut present = Vec::new();
-        let mut absent = Vec::new();
-        let mut seen = BTreeSet::new();
-        for path in paths {
-            let path = path_to_git(path)?;
-            if !seen.insert(path.clone()) {
-                continue;
-            }
-            if sorted_path_present(&target_paths, path.as_bytes()) {
-                present.push(path);
-            } else {
-                absent.push(path);
-            }
+        let (present, absent) = self.classify_restore_paths(&commit, &work_dir, paths)?;
+        self.git_restore(&work_dir, &commit, &["--staged", "--worktree"], present)?;
+        self.git_restore(&work_dir, &commit, &["--staged"], absent)
+    }
+
+    /// Refuse an untracked clobber and split `paths` by presence in `commit`.
+    fn classify_restore_paths(
+        &self,
+        commit: &str,
+        work_dir: &Path,
+        paths: &[PathBuf],
+    ) -> Result<(Vec<String>, Vec<String>), BackendError> {
+        self.refuse_untracked_clobber(commit, work_dir)?;
+        let target_paths = self.target_paths(commit, work_dir)?;
+        partition_restore_paths(paths, &target_paths)
+    }
+
+    /// Run `git restore` for any `paths` with literal pathspecs.
+    fn git_restore(
+        &self,
+        work_dir: &Path,
+        commit: &str,
+        targets: &[&str],
+        paths: Vec<String>,
+    ) -> Result<(), BackendError> {
+        if paths.is_empty() {
+            return Ok(());
         }
-        if !present.is_empty() {
-            let mut args = vec![
-                "--literal-pathspecs".to_owned(),
-                "restore".to_owned(),
-                "--source".to_owned(),
-                commit.clone(),
-                "--staged".to_owned(),
-                "--worktree".to_owned(),
-                "--".to_owned(),
-            ];
-            args.extend(present);
-            self.git_bytes(&work_dir, args)?;
-        }
-        if !absent.is_empty() {
-            let mut args = vec![
-                "--literal-pathspecs".to_owned(),
-                "restore".to_owned(),
-                "--source".to_owned(),
-                commit,
-                "--staged".to_owned(),
-                "--".to_owned(),
-            ];
-            args.extend(absent);
-            self.git_bytes(&work_dir, args)?;
-        }
-        Ok(())
+        let mut args = vec![
+            "--literal-pathspecs".to_owned(),
+            "restore".to_owned(),
+            "--source".to_owned(),
+            commit.to_owned(),
+        ];
+        args.extend(targets.iter().map(|target| (*target).to_owned()));
+        args.push("--".to_owned());
+        args.extend(paths);
+        self.git_bytes(work_dir, args).map(drop)
     }
 
     /// Restore the work-tree and original symbolic/detached `HEAD`.
@@ -382,6 +383,8 @@ impl Writer {
                 message: "revision is empty".to_owned(),
             });
         }
+        check_revision_cost(revision)
+            .map_err(|message| BackendError::new("repo.resources", message))?;
         let id = self
             .repo
             .rev_parse_single(revision)
@@ -686,6 +689,8 @@ impl Writer {
     }
 
     fn resolve_tree_oid(&self, value: &str) -> Result<String, BackendError> {
+        check_revision_cost(value)
+            .map_err(|message| BackendError::new("repo.resources", message))?;
         let id = self
             .repo
             .rev_parse_single(value)
@@ -1058,6 +1063,51 @@ fn command_output(stderr: &[u8], stdout: &[u8]) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Split unique paths into those present in and absent from the target.
+fn partition_restore_paths(
+    paths: &[PathBuf],
+    target_paths: &[Vec<u8>],
+) -> Result<(Vec<String>, Vec<String>), BackendError> {
+    let mut present = Vec::new();
+    let mut absent = Vec::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let path = path_to_git(path)?;
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        if sorted_path_present(target_paths, path.as_bytes()) {
+            present.push(path);
+        } else {
+            absent.push(path);
+        }
+    }
+    Ok((present, absent))
+}
+
+/// Refuse a caller-built path list larger than a checkout scan could retain.
+fn check_restore_paths(paths: &[PathBuf]) -> Result<(), BackendError> {
+    if paths.len() > MAX_GIT_PATH_RECORDS {
+        return Err(BackendError::new(
+            "repo.resources",
+            format!(
+                "restoration names {} paths; limit is {MAX_GIT_PATH_RECORDS}",
+                paths.len()
+            ),
+        ));
+    }
+    let bytes = paths.iter().fold(0_usize, |total, path| {
+        total.saturating_add(path.as_os_str().len())
+    });
+    if bytes > MAX_PATH_TEXT_BYTES {
+        return Err(BackendError::new(
+            "repo.resources",
+            format!("restoration path text exceeds {MAX_PATH_TEXT_BYTES} bytes"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

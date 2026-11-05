@@ -51,6 +51,10 @@ pub(crate) const MAX_REMOTE_REFS: usize = 65_536;
 /// A check that reaches it refuses instead of treating the unexplored history
 /// as unpublished.
 pub(crate) const MAX_PUBLICATION_COMMITS: usize = 1_000_000;
+/// Ancestry steps one revision expression may request, summed across its `~N`
+/// and `^N` suffixes. Resolution walks history before any later bound applies,
+/// so it shares the publication check's limit on commits read.
+pub(crate) const MAX_REVISION_ANCESTRY_STEPS: usize = MAX_PUBLICATION_COMMITS;
 /// Base-to-target tree comparison, also reused by replay's leaf collection:
 /// bytes of one tree, of all trees and similarity blobs, entries decoded and
 /// retained path text.
@@ -68,6 +72,11 @@ pub(crate) const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
 /// Path records one checkout or restoration scan collects across its Git
 /// outputs, and dirty paths it retains.
 pub(crate) const MAX_GIT_PATH_RECORDS: usize = 100_000;
+/// Bytes of one side of a text diff. The line model's working memory grows with
+/// its input, so the limit applies before interning. Verification diffs hunk
+/// intermediates, which can hold all of both 16 MiB endpoints, so one side may
+/// reach twice the endpoint blob limit.
+pub const MAX_TEXT_DIFF_SIDE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Bytes of one serialized gate-cache note read from or written to the notes
 /// ref.
@@ -117,6 +126,7 @@ mod tests {
 
     use super::{
         MAX_COMMIT_OBJECT_BYTES, MAX_GIT_PATH_RECORDS, MAX_GIT_STDERR_BYTES, MAX_GIT_STDOUT_BYTES,
+        MAX_REVISION_ANCESTRY_STEPS,
     };
     use crate::process::DRAIN_GRACE;
 
@@ -132,6 +142,10 @@ mod tests {
         let records = gitmonger_fixtures::docs::grouped(MAX_GIT_PATH_RECORDS as u64);
         for quoted in [
             "processes that still hold its output get two seconds to finish".to_owned(),
+            format!(
+                "A revision may request at most {} ancestry steps,",
+                gitmonger_fixtures::docs::grouped(MAX_REVISION_ANCESTRY_STEPS as u64)
+            ),
             format!(
                 "Each created commit object, signature included, is limited to {} bytes;",
                 gitmonger_fixtures::docs::grouped(MAX_COMMIT_OBJECT_BYTES as u64)

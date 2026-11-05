@@ -9,6 +9,8 @@ use std::ops::Range;
 
 use thiserror::Error;
 
+use crate::limits::MAX_TEXT_DIFF_SIDE_BYTES;
+
 /// A contiguous replacement in a line-oriented edit script.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TextEdit {
@@ -44,7 +46,8 @@ pub enum DiffError {
 /// # Errors
 ///
 /// Returns [`DiffError::Binary`] when either blob contains a NUL byte, or
-/// [`DiffError::Resources`] when the line model cannot represent or allocate
+/// [`DiffError::Resources`] when a side exceeds
+/// [`MAX_TEXT_DIFF_SIDE_BYTES`] or the line model cannot represent or allocate
 /// the required intermediate state.
 pub fn line_edits(before: &[u8], after: &[u8]) -> Result<Vec<TextEdit>, DiffError> {
     line_edits_with_budget(before, after, usize::MAX)
@@ -59,19 +62,15 @@ pub fn line_edits(before: &[u8], after: &[u8]) -> Result<Vec<TextEdit>, DiffErro
 /// # Errors
 ///
 /// Returns [`DiffError::Binary`] for NUL-containing blobs, or
-/// [`DiffError::Resources`] when the result capacity would exceed the budget
+/// [`DiffError::Resources`] when a side exceeds
+/// [`MAX_TEXT_DIFF_SIDE_BYTES`], the result capacity would exceed the budget
 /// or the diff cannot be represented or allocated.
 pub fn line_edits_with_budget(
     before: &[u8],
     after: &[u8],
     max_output_bytes: usize,
 ) -> Result<Vec<TextEdit>, DiffError> {
-    if before.contains(&0) || after.contains(&0) {
-        return Err(DiffError::Binary);
-    }
-    let before_tokens = line_count(before);
-    let after_tokens = line_count(after);
-    validate_line_counts(before_tokens, after_tokens)?;
+    validate_diff_input(before, after)?;
 
     let mut input = gix::diff::blob::InternedInput::default();
     input.update_before(gix::diff::blob::sources::byte_lines(before));
@@ -80,45 +79,68 @@ pub fn line_edits_with_budget(
         gix::diff::blob::diff_with_slider_heuristics(gix::diff::blob::Algorithm::Histogram, &input);
     let mut edits = Vec::<TextEdit>::new();
     for hunk in diff.hunks() {
-        let required_capacity = edits
-            .len()
-            .checked_add(1)
-            .ok_or_else(|| resource_error("hunk output length overflowed usize"))?;
-        let max_capacity = max_output_bytes / size_of::<TextEdit>();
-        if required_capacity > max_capacity {
-            return Err(resource_error(
-                "hunk output exceeds the retained edit-script budget",
-            ));
-        }
-        if required_capacity > edits.capacity() {
-            let geometric_capacity = edits.capacity().checked_mul(2).unwrap_or(max_capacity);
-            let requested_capacity = required_capacity.max(geometric_capacity.min(max_capacity));
-            let additional = requested_capacity - edits.len();
-            edits.try_reserve_exact(additional).map_err(|error| {
-                resource_error(&format!("hunk output allocation failed: {error}"))
-            })?;
-        }
-        let output_bytes = edits
-            .capacity()
-            .checked_mul(size_of::<TextEdit>())
-            .ok_or_else(|| resource_error("hunk output capacity overflowed usize"))?;
-        if output_bytes > max_output_bytes {
-            return Err(resource_error(
-                "hunk output exceeds the retained edit-script budget",
-            ));
-        }
-        edits.push(TextEdit {
-            before_start: usize::try_from(hunk.before.start)
-                .map_err(|_| resource_error("before hunk position cannot fit usize"))?,
-            before_end: usize::try_from(hunk.before.end)
-                .map_err(|_| resource_error("before hunk position cannot fit usize"))?,
-            after_start: usize::try_from(hunk.after.start)
-                .map_err(|_| resource_error("after hunk position cannot fit usize"))?,
-            after_end: usize::try_from(hunk.after.end)
-                .map_err(|_| resource_error("after hunk position cannot fit usize"))?,
-        });
+        reserve_edit(&mut edits, max_output_bytes)?;
+        edits.push(text_edit(&hunk)?);
     }
     Ok(edits)
+}
+
+/// Refuse inputs the line model must not intern.
+fn validate_diff_input(before: &[u8], after: &[u8]) -> Result<(), DiffError> {
+    if before.len().max(after.len()) > MAX_TEXT_DIFF_SIDE_BYTES {
+        return Err(resource_error(&format!(
+            "each side is limited to {MAX_TEXT_DIFF_SIDE_BYTES} bytes"
+        )));
+    }
+    if before.contains(&0) || after.contains(&0) {
+        return Err(DiffError::Binary);
+    }
+    validate_line_counts(line_count(before), line_count(after))
+}
+
+/// Make room for one more edit without exceeding `max_output_bytes`.
+fn reserve_edit(edits: &mut Vec<TextEdit>, max_output_bytes: usize) -> Result<(), DiffError> {
+    let required_capacity = edits
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| resource_error("hunk output length overflowed usize"))?;
+    let max_capacity = max_output_bytes / size_of::<TextEdit>();
+    if required_capacity > max_capacity {
+        return Err(resource_error(
+            "hunk output exceeds the retained edit-script budget",
+        ));
+    }
+    if required_capacity > edits.capacity() {
+        let geometric_capacity = edits.capacity().checked_mul(2).unwrap_or(max_capacity);
+        let requested_capacity = required_capacity.max(geometric_capacity.min(max_capacity));
+        let additional = requested_capacity - edits.len();
+        edits
+            .try_reserve_exact(additional)
+            .map_err(|error| resource_error(&format!("hunk output allocation failed: {error}")))?;
+    }
+    let output_bytes = edits
+        .capacity()
+        .checked_mul(size_of::<TextEdit>())
+        .ok_or_else(|| resource_error("hunk output capacity overflowed usize"))?;
+    if output_bytes > max_output_bytes {
+        return Err(resource_error(
+            "hunk output exceeds the retained edit-script budget",
+        ));
+    }
+    Ok(())
+}
+
+fn text_edit(hunk: &gix::diff::blob::Hunk) -> Result<TextEdit, DiffError> {
+    let position = |value: u32, side: &str| {
+        usize::try_from(value)
+            .map_err(|_| resource_error(&format!("{side} hunk position cannot fit usize")))
+    };
+    Ok(TextEdit {
+        before_start: position(hunk.before.start, "before")?,
+        before_end: position(hunk.before.end, "before")?,
+        after_start: position(hunk.after.start, "after")?,
+        after_end: position(hunk.after.end, "after")?,
+    })
 }
 
 fn validate_line_counts(before_tokens: usize, after_tokens: usize) -> Result<(), DiffError> {

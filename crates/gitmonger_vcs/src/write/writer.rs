@@ -10,6 +10,7 @@ use gix::{ObjectId, Repository};
 
 use crate::inspect::GitBackend;
 use crate::limits::{MAX_COMMIT_BYTES, MAX_TAG_DEPTH};
+use crate::revision::check_revision_cost;
 
 use super::{BackendError, Storage};
 
@@ -81,77 +82,13 @@ impl Writer {
     }
 
     pub(super) fn resolve_commit_id(&self, revision: &str) -> Result<ObjectId, BackendError> {
-        if revision.is_empty() {
-            return Err(BackendError::InvalidInput {
-                message: "revision is empty".to_owned(),
-            });
-        }
-        let mut id = if let Ok(full_id) = ObjectId::from_hex(revision.as_bytes()) {
-            if self.repo.has_object(full_id) {
-                full_id
-            } else {
-                self.repo
-                    .rev_parse_single(revision)
-                    .map_err(|source| BackendError::InvalidObject {
-                        oid: revision.to_owned(),
-                        message: format!("revision `{revision}` could not be resolved: {source}"),
-                    })?
-                    .detach()
-            }
-        } else {
-            self.repo
-                .rev_parse_single(revision)
-                .map_err(|source| BackendError::InvalidObject {
-                    oid: revision.to_owned(),
-                    message: format!("revision `{revision}` could not be resolved: {source}"),
-                })?
-                .detach()
-        };
+        let mut id = self.parse_revision(revision)?;
         // Check each object header before loading it. Generic object peeling
         // materializes the final commit, which is too early for a size guard.
-        for depth in 0..=MAX_TAG_DEPTH {
-            let header =
-                self.repo
-                    .find_header(id)
-                    .map_err(|source| BackendError::InvalidObject {
-                        oid: revision.to_owned(),
-                        message: format!(
-                            "revision `{revision}` header could not be read: {source}"
-                        ),
-                    })?;
-            if header.size() > MAX_COMMIT_BYTES {
-                return Err(BackendError::new(
-                    "repo.resources",
-                    format!(
-                        "commit or tag `{id}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
-                        header.size()
-                    ),
-                ));
-            }
-            match header.kind() {
+        for _ in 0..=MAX_TAG_DEPTH {
+            match self.commit_or_tag_kind(id, revision)? {
                 ObjectKind::Commit => return Ok(id),
-                ObjectKind::Tag if depth < MAX_TAG_DEPTH => {
-                    let tag =
-                        self.repo
-                            .find_tag(id)
-                            .map_err(|source| BackendError::InvalidObject {
-                                oid: revision.to_owned(),
-                                message: format!("tag `{id}` could not be read: {source}"),
-                            })?;
-                    id = tag
-                        .target_id()
-                        .map_err(|source| BackendError::InvalidObject {
-                            oid: revision.to_owned(),
-                            message: format!("tag `{id}` target could not be read: {source}"),
-                        })?
-                        .detach();
-                }
-                ObjectKind::Tag => {
-                    return Err(BackendError::new(
-                        "repo.resources",
-                        "tag chain exceeds 64 objects",
-                    ));
-                }
+                ObjectKind::Tag => id = self.tag_target(id, revision)?,
                 kind => {
                     return Err(BackendError::InvalidObject {
                         oid: revision.to_owned(),
@@ -164,5 +101,66 @@ impl Writer {
             "repo.resources",
             "tag chain exceeds 64 objects",
         ))
+    }
+
+    /// Resolve a non-empty, affordable expression to an object id.
+    fn parse_revision(&self, revision: &str) -> Result<ObjectId, BackendError> {
+        if revision.is_empty() {
+            return Err(BackendError::InvalidInput {
+                message: "revision is empty".to_owned(),
+            });
+        }
+        check_revision_cost(revision)
+            .map_err(|message| BackendError::new("repo.resources", message))?;
+        if let Ok(full_id) = ObjectId::from_hex(revision.as_bytes())
+            && self.repo.has_object(full_id)
+        {
+            return Ok(full_id);
+        }
+        self.repo
+            .rev_parse_single(revision)
+            .map(gix::Id::detach)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("revision `{revision}` could not be resolved: {source}"),
+            })
+    }
+
+    /// Read an object's kind, refusing one too large to load as a commit or tag.
+    fn commit_or_tag_kind(&self, id: ObjectId, revision: &str) -> Result<ObjectKind, BackendError> {
+        let header = self
+            .repo
+            .find_header(id)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("revision `{revision}` header could not be read: {source}"),
+            })?;
+        if header.size() > MAX_COMMIT_BYTES {
+            return Err(BackendError::new(
+                "repo.resources",
+                format!(
+                    "commit or tag `{id}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
+                    header.size()
+                ),
+            ));
+        }
+        Ok(header.kind())
+    }
+
+    /// Read the object a tag points to.
+    fn tag_target(&self, id: ObjectId, revision: &str) -> Result<ObjectId, BackendError> {
+        let tag = self
+            .repo
+            .find_tag(id)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("tag `{id}` could not be read: {source}"),
+            })?;
+        tag.target_id()
+            .map(gix::Id::detach)
+            .map_err(|source| BackendError::InvalidObject {
+                oid: revision.to_owned(),
+                message: format!("tag `{id}` target could not be read: {source}"),
+            })
     }
 }

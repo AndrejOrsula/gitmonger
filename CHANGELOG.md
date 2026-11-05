@@ -27,6 +27,12 @@ could notice.
 
 ### Changed
 
+- `line_edits` and `line_edits_with_budget` refuse a side above 32 MiB, and
+  `Writer::restore_tracked` refuses more than 100,000 paths or 16 MiB of path
+  text, before any work. Both report resource errors.
+- A revision that requests more than 1,000,000 ancestry steps, or searches commit
+  messages with `:/text` or `^{/text}`, now fails with `repo.resources` before
+  resolution walks history.
 - A failed `undo --apply` now reports the branch it found (its object ID, a
   missing ref or an inspection failure), what happened to the working tree and
   the safe next step; codes and exit statuses are unchanged.

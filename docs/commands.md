@@ -377,6 +377,12 @@ Apply, undo, pruning and gated verify share one operation lock in the
 repository's common Git directory, so linked worktrees exclude each other;
 previews do not take it.
 
+A revision may request at most 1,000,000 ancestry steps, summed across its `~N`
+and `^N` suffixes, and may not search commit messages with `:/text` or
+`^{/text}`, because resolving either walks history before any other limit
+applies. Both fail with `repo.resources`, exit 5; name the commit by object ID
+or ref instead.
+
 Git subprocesses run with untranslated messages (`LC_ALL=C`, `LANGUAGE=C`), no
 terminal prompt and no repository redirects such as `GIT_DIR` or
 `GIT_INDEX_FILE`, in their own process group like gates. Their stdout is capped

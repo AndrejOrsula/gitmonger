@@ -12,6 +12,7 @@ use crate::limits::{
     MAX_RANGE_MESSAGE_TOTAL_BYTES, MAX_SAMPLED_SUBJECT_BYTES, MAX_SAMPLED_SUBJECTS, MAX_TAG_DEPTH,
     TREE_DIFF_BOUNDS,
 };
+use crate::revision::check_revision_cost;
 
 #[derive(Debug)]
 struct TreeChanges {
@@ -617,41 +618,11 @@ impl GitBackend {
     }
 
     fn resolve_commit_id(&self, revision: &str) -> Result<gix::ObjectId, Error> {
-        if revision.is_empty() {
-            return Err(Error::InvalidRevision {
-                message: "revision is empty".to_owned(),
-                revision: revision.to_owned(),
-            });
-        }
-        let id = self
-            .repository
-            .rev_parse_single(revision)
-            .map_err(|source| Error::InvalidRevision {
-                message: format!("revision `{revision}` could not be resolved: {source}"),
-                revision: revision.to_owned(),
-            })?;
-        let mut id = id.detach();
-        for depth in 0..=MAX_TAG_DEPTH {
-            let kind = self.check_object_header(id)?;
-            match kind {
+        let mut id = self.parse_revision(revision)?;
+        for _ in 0..=MAX_TAG_DEPTH {
+            match self.check_object_header(id)? {
                 gix::objs::Kind::Commit => return Ok(id),
-                gix::objs::Kind::Tag if depth < MAX_TAG_DEPTH => {
-                    let tag =
-                        self.repository
-                            .find_tag(id)
-                            .map_err(|source| Error::InvalidRevision {
-                                revision: revision.into(),
-                                message: format!("cannot read tag `{id}`: {source}"),
-                            })?;
-                    id = tag
-                        .target_id()
-                        .map_err(|source| Error::InvalidRevision {
-                            revision: revision.into(),
-                            message: format!("cannot read tag `{id}` target: {source}"),
-                        })?
-                        .detach();
-                }
-                gix::objs::Kind::Tag => break,
+                gix::objs::Kind::Tag => id = self.tag_target(id, revision)?,
                 _ => {
                     return Err(Error::InvalidRevision {
                         revision: revision.into(),
@@ -663,6 +634,41 @@ impl GitBackend {
         Err(Error::Resources {
             message: "tag chain exceeds 64 objects".into(),
         })
+    }
+
+    /// Resolve a non-empty, affordable expression to an object id.
+    fn parse_revision(&self, revision: &str) -> Result<gix::ObjectId, Error> {
+        if revision.is_empty() {
+            return Err(Error::InvalidRevision {
+                message: "revision is empty".to_owned(),
+                revision: revision.to_owned(),
+            });
+        }
+        check_revision_cost(revision).map_err(|message| Error::Resources { message })?;
+        self.repository
+            .rev_parse_single(revision)
+            .map(gix::Id::detach)
+            .map_err(|source| Error::InvalidRevision {
+                message: format!("revision `{revision}` could not be resolved: {source}"),
+                revision: revision.to_owned(),
+            })
+    }
+
+    /// Read the object a tag points to.
+    fn tag_target(&self, id: gix::ObjectId, revision: &str) -> Result<gix::ObjectId, Error> {
+        let tag = self
+            .repository
+            .find_tag(id)
+            .map_err(|source| Error::InvalidRevision {
+                revision: revision.into(),
+                message: format!("cannot read tag `{id}`: {source}"),
+            })?;
+        tag.target_id()
+            .map(gix::Id::detach)
+            .map_err(|source| Error::InvalidRevision {
+                revision: revision.into(),
+                message: format!("cannot read tag `{id}` target: {source}"),
+            })
     }
 
     fn check_object_header(&self, id: gix::ObjectId) -> Result<gix::objs::Kind, Error> {
