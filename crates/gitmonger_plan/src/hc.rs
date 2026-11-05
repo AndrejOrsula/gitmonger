@@ -263,7 +263,8 @@ pub fn import_hc(
     let (units, hunk_paths) = build_units(&rewrite.commits, &snapshot)?;
     validate_hunk_evidence(&hunk_paths, &evidence_files)?;
 
-    let mut plan = crate::directory(&snapshot);
+    let mut plan = crate::directory(&snapshot)
+        .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
     plan.units = units;
     let provisional = provisional_hunk_plan(&plan, &hunk_paths)?;
     let catalog = Catalog::read_for_plan(&backend, &snapshot, &provisional)?;

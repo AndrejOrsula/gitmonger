@@ -27,6 +27,9 @@ could notice.
 
 ### Changed
 
+- **Breaking (library):** `directory` now returns `Result<Plan, DirectoryError>`,
+  and `Directory` uses that error, refusing a caller-built snapshot beyond the plan
+  bounds of 1,000,000 paths or 64 MiB of path text instead of copying it.
 - `line_edits` and `line_edits_with_budget` refuse a side above 32 MiB, and
   `Writer::restore_tracked` refuses more than 100,000 paths or 16 MiB of path
   text, before any work. Both report resource errors.

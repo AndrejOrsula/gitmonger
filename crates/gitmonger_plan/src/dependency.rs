@@ -80,7 +80,8 @@ fn dependency_from_analysis(analysis: &Analysis) -> Result<DependencyPlan, Order
 }
 
 fn ordered_plan(analysis: &Analysis) -> Result<Plan, OrderError> {
-    let seed = crate::directory(&analysis.snapshot);
+    let seed = crate::directory(&analysis.snapshot)
+        .map_err(|error| OrderError::new("order.resources", error.to_string()))?;
     let inventory = atomize(analysis, &seed)?;
     let mut disjoint_sets = DisjointSets::new(inventory.atoms.len())?;
 

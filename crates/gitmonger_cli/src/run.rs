@@ -290,7 +290,8 @@ fn execute_plan(
             let snapshot = repository
                 .inspect(target, "auto")
                 .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-            let plan = gitmonger::directory(&snapshot);
+            let plan = gitmonger::directory(&snapshot)
+                .map_err(|error| repository_failure(error.code(), error.to_string()))?;
             let report = gitmonger::check(&plan, &snapshot);
             (plan, report)
         }
@@ -462,7 +463,8 @@ fn execute_plan_jj(
     let snapshot = repository
         .inspect(&revision.commit_id, "auto")
         .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-    let plan = gitmonger::directory(&snapshot);
+    let plan = gitmonger::directory(&snapshot)
+        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
     let report = gitmonger::check(&plan, &snapshot);
     output::write_named_plan(&mut io::stdout().lock(), format, "plan-jj", &plan, &report)
         .map_err(Failure::output)?;

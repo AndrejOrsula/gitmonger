@@ -148,9 +148,16 @@ fn ensure_matching_snapshot_parts(
     Ok(())
 }
 
+fn seed_plan(analysis: &Analysis) -> Result<Plan, ChurnError> {
+    crate::directory(&analysis.snapshot).map_err(|error| ChurnError::Resource {
+        code: error.code(),
+        message: error.to_string(),
+    })
+}
+
 fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, ChurnError> {
     validate_evidence_bounds(evidence)?;
-    let seed = crate::directory(&analysis.snapshot);
+    let seed = seed_plan(analysis)?;
     let mut paths = BTreeSet::new();
     for entry in &analysis.snapshot.changes {
         paths.insert(entry.path.clone());

@@ -46,7 +46,7 @@ fn assert_replacement_grouping(
         dependency.report.ok(),
         format!("dependency findings: {:?}", dependency.report.findings),
     )?;
-    let directory = gitmonger_plan::directory(&analysis.snapshot);
+    let directory = gitmonger_plan::directory(&analysis.snapshot)?;
     let evidence = churn::changed_paths(repository.path(), target, "auto")?;
     let churn = Churn::new(&analysis, &evidence).propose(&PlanContext {
         snapshot: &analysis.snapshot,

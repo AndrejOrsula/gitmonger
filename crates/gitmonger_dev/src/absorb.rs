@@ -368,7 +368,8 @@ fn split_roundtrip(
 }
 
 fn directory_plan(snapshot: &Snapshot) -> Result<(Plan, usize, usize), Error> {
-    let plan = gitmonger::directory(snapshot);
+    let plan =
+        gitmonger::directory(snapshot).map_err(|error| Error::Repository(error.to_string()))?;
     let split_units = plan.units.len();
     let split_paths = plan
         .units

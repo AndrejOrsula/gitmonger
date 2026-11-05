@@ -103,7 +103,9 @@ pub use gitmonger_plan::jj::script as jj_script;
 pub use gitmonger_plan::jj::{JjError, JjRevision, JjScript, resolve_change, script};
 pub use gitmonger_plan::{Churn, ChurnError, ChurnPlan, churn};
 pub use gitmonger_plan::{Dependency, DependencyPlan, dependency};
-pub use gitmonger_plan::{Directory, DraftPlan, PlanContext, PlannerBackend, directory};
+pub use gitmonger_plan::{
+    Directory, DirectoryError, DraftPlan, PlanContext, PlannerBackend, directory,
+};
 pub use gitmonger_plan::{
     ForgeCommand, ForgeError, ForgeOptions, ForgeProvider, ForgeReport, forge,
 };

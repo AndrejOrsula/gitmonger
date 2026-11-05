@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::convert::Infallible;
 
+use gitmonger_core::limits::{MAX_PLAN_ASSIGNMENTS, MAX_PLAN_PATH_BYTES};
 use gitmonger_core::{MessageStyle, Meta, Plan, Policy, Snapshot, Timestamps, Unit};
 
 use crate::{DraftPlan, PlanContext, PlannerBackend};
@@ -9,14 +9,56 @@ use crate::{DraftPlan, PlanContext, PlannerBackend};
 #[derive(Debug)]
 pub struct Directory;
 
+/// A caller-built snapshot holds more paths than one plan can assign.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("{message}")]
+pub struct DirectoryError {
+    message: String,
+}
+
+impl DirectoryError {
+    /// Stable machine-readable error code.
+    #[must_use]
+    pub const fn code(&self) -> &'static str {
+        "repo.resources"
+    }
+}
+
 impl PlannerBackend for Directory {
-    type Error = Infallible;
+    type Error = DirectoryError;
 
     fn propose(&self, context: &PlanContext<'_>) -> Result<DraftPlan, Self::Error> {
+        check_snapshot(context.snapshot)?;
         Ok(DraftPlan {
             units: directory_units(context.snapshot),
         })
     }
+}
+
+/// Refuse a snapshot beyond the plan bounds before copying any of its paths.
+///
+/// Repository inspection already stays within budgets of its own; this covers
+/// snapshots a caller builds directly.
+fn check_snapshot(snapshot: &Snapshot) -> Result<(), DirectoryError> {
+    let change_bytes = snapshot.changes.iter().fold(0_usize, |total, entry| {
+        total.saturating_add(entry.path.len())
+    });
+    check_paths(snapshot.changes.len(), change_bytes)?;
+    let rename_bytes = snapshot.renames.iter().fold(0_usize, |total, (old, new)| {
+        total.saturating_add(old.len()).saturating_add(new.len())
+    });
+    check_paths(snapshot.renames.len(), rename_bytes)
+}
+
+fn check_paths(count: usize, bytes: usize) -> Result<(), DirectoryError> {
+    let message = if count > MAX_PLAN_ASSIGNMENTS {
+        format!("snapshot names {count} paths; limit is {MAX_PLAN_ASSIGNMENTS}")
+    } else if bytes > MAX_PLAN_PATH_BYTES {
+        format!("snapshot path text exceeds {MAX_PLAN_PATH_BYTES} bytes")
+    } else {
+        return Ok(());
+    };
+    Err(DirectoryError { message })
 }
 
 /// Manifest and lockfile groups that the dependency and churn planners keep
@@ -136,12 +178,14 @@ fn sampled_style(snapshot: &Snapshot) -> MessageStyle {
 }
 
 /// Wrap a directory draft with resolved metadata and default policy.
-#[must_use]
-pub fn directory(snapshot: &Snapshot) -> Plan {
-    let draft = Directory
-        .propose(&PlanContext { snapshot })
-        .unwrap_or_else(|never| match never {});
-    Plan {
+///
+/// # Errors
+///
+/// Returns [`DirectoryError`] when the snapshot holds more paths or path text
+/// than one plan can assign. The plan is never truncated to fit.
+pub fn directory(snapshot: &Snapshot) -> Result<Plan, DirectoryError> {
+    let draft = Directory.propose(&PlanContext { snapshot })?;
+    Ok(Plan {
         meta: Meta {
             target: snapshot.plan_target(),
             base: snapshot.base.clone(),
@@ -153,5 +197,5 @@ pub fn directory(snapshot: &Snapshot) -> Plan {
             ..Policy::default()
         },
         units: draft.units,
-    }
+    })
 }

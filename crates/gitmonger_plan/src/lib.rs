@@ -7,7 +7,7 @@ mod backend;
 pub use backend::{DraftPlan, PlanContext, PlannerBackend};
 mod directory;
 pub(crate) use directory::BUILT_IN_COUPLES;
-pub use directory::{Directory, directory};
+pub use directory::{Directory, DirectoryError, directory};
 pub mod churn;
 mod structural;
 pub use churn::{Churn, ChurnError, ChurnPlan, churn};
@@ -24,6 +24,7 @@ pub use todo::{TodoError, TodoPlan, import_todo};
 #[cfg(test)]
 mod tests {
     use super::BUILT_IN_COUPLES;
+    use gitmonger_core::limits::{MAX_PLAN_ASSIGNMENTS, MAX_PLAN_PATH_BYTES};
     use gitmonger_core::{ChangedEntry, MessageStyle, Snapshot, TreeEntry};
     use std::collections::BTreeSet;
 
@@ -72,9 +73,9 @@ mod tests {
     fn directory_plan_is_deterministic_and_keeps_cross_directory_renames() {
         let mut input = snapshot(&["new/name", "docs/readme", "old/name", "README"]);
         input.renames.push(("old/name".into(), "new/name".into()));
-        let plan = super::directory(&input);
+        let plan = super::directory(&input).expect("bounded snapshot");
         input.changes.reverse();
-        let reordered = super::directory(&input);
+        let reordered = super::directory(&input).expect("bounded snapshot");
         assert_eq!(plan, reordered);
         assert_eq!(plan.units.len(), 3);
         assert!(
@@ -86,18 +87,72 @@ mod tests {
     }
 
     #[test]
+    fn directory_refuses_more_changes_than_a_plan_can_assign() {
+        let mut input = snapshot(&[]);
+        input.changes = vec![snapshot(&["a"]).changes[0].clone(); MAX_PLAN_ASSIGNMENTS + 1];
+        let error = super::directory(&input).expect_err("too many changes");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.to_string().contains("1000001 paths"), "{error}");
+    }
+
+    #[test]
+    fn directory_refuses_more_path_text_than_a_plan_can_assign() {
+        let long = "p".repeat(MAX_PLAN_PATH_BYTES + 1);
+        let error = super::directory(&snapshot(&[long.as_str()])).expect_err("too much text");
+        assert_eq!(error.code(), "repo.resources");
+        assert!(error.to_string().contains("path text"), "{error}");
+    }
+
+    #[test]
+    fn directory_refuses_oversized_renames() {
+        let mut input = snapshot(&["a"]);
+        let long = "p".repeat(MAX_PLAN_PATH_BYTES);
+        input.renames.push((long, "b".into()));
+        let error = super::directory(&input).expect_err("too much rename text");
+        assert_eq!(error.code(), "repo.resources");
+        input.renames = vec![("a".into(), "b".into()); MAX_PLAN_ASSIGNMENTS + 1];
+        let error = super::directory(&input).expect_err("too many renames");
+        assert_eq!(error.code(), "repo.resources");
+    }
+
+    #[test]
+    fn directory_accepts_the_plan_limits() {
+        let mut input = snapshot(&[]);
+        input.changes = vec![snapshot(&["a"]).changes[0].clone(); MAX_PLAN_ASSIGNMENTS];
+        input.renames = vec![("a".into(), "b".into()); MAX_PLAN_ASSIGNMENTS];
+        assert!(super::directory(&input).is_ok());
+        let long = "p".repeat(MAX_PLAN_PATH_BYTES);
+        assert!(super::directory(&snapshot(&[long.as_str()])).is_ok());
+    }
+
+    #[test]
     fn style_threshold_is_eighty_percent_and_empty_history_is_plain() {
         let mut input = snapshot(&["file"]);
-        assert_eq!(super::directory(&input).policy.style, MessageStyle::None);
+        assert_eq!(
+            super::directory(&input)
+                .expect("bounded snapshot")
+                .policy
+                .style,
+            MessageStyle::None
+        );
         input.subjects = ["feat: a", "fix: b", "docs: c", "chore: d", "plain"]
             .into_iter()
             .map(str::to_owned)
             .collect();
         assert_eq!(
-            super::directory(&input).policy.style,
+            super::directory(&input)
+                .expect("bounded snapshot")
+                .policy
+                .style,
             MessageStyle::Conventional
         );
         input.subjects.push("another plain subject".into());
-        assert_eq!(super::directory(&input).policy.style, MessageStyle::None);
+        assert_eq!(
+            super::directory(&input)
+                .expect("bounded snapshot")
+                .policy
+                .style,
+            MessageStyle::None
+        );
     }
 }

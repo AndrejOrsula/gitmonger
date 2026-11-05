@@ -113,7 +113,8 @@ pub fn import_todo(repository: &Path, target: &str, todo: &str) -> Result<TodoPl
     let oid_index = source_oid_index(range)?;
     let entries = parse_todo(todo, range, &oid_index)?;
     let source_changes = source_change_paths(&backend, &snapshot, range)?;
-    let mut plan = crate::directory(&snapshot);
+    let mut plan = crate::directory(&snapshot)
+        .map_err(|error| TodoError::new("todo.resources", 2, error.to_string()))?;
     plan.units = project_units(&entries, range, &source_changes, &snapshot)?;
 
     // Use the repository-backed checker so range authorship, inherited
