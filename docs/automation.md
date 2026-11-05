@@ -13,8 +13,9 @@ JSON automation is optional.
 
 With `--format json`, stdout contains one `gitmonger.result.v1` envelope and
 diagnostics go to stderr. Clap help and version output remain plain text. A
-result has `schema`, `command`, `ok`, `findings` and `summary`; `plan` also has
-a `plan` payload. Finding `code` is stable; `message` is for people and may
+result has `schema`, `command`, `ok`, `findings` and `summary`; `plan`,
+`import-todo`, `import-hc` and `plan-jj` also return a `plan` payload when
+they produce a draft. Finding `code` is stable; `message` is for people and may
 change. Preserve the exit status, stdout and stderr together. `path` and
 `unit` may be null or absent.
 
@@ -23,7 +24,7 @@ require all of the following:
 
 | Command | Accepted result |
 | --- | --- |
-| `plan` | Exit 0 with `ok: true`, or exit 2 with `ok: false` for a repairable draft; require a `plan` object and extract only `.plan` to the `.json` plan file. |
+| `plan`, `import-todo`, `import-hc`, `plan-jj` | Exit 0 with `ok: true`, or exit 2 with `ok: false` for a repairable draft; require a `plan` object and extract only `.plan` to the `.json` plan file. |
 | `check`, `explain` | Exit 0 and `ok: true`. |
 | `apply` preview | Exit 0, `ok: true`, `applied: false`, `unsigned_preview: true`, `gate: null`. |
 | `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. |
@@ -110,6 +111,7 @@ Exit codes classify gitmonger, not the payload.
 | 3 | A requested gate failed |
 | 4 | Verification failed: tree, signature or descendant check |
 | 5 | Repository state unsuitable |
+| 129, 130, 143 | Interrupted by `SIGHUP`, `SIGINT` or `SIGTERM` |
 
 Parseable but schema-invalid plans exit 2. Malformed or unsupported hc source
 JSON also exits 2. Findings map to codes by class: `repo.*` to 5, other

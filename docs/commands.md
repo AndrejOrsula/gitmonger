@@ -548,8 +548,9 @@ worktree or host; the preview prints its path.
 Human output is the default. It shows units and a summary, then identifies the
 first failing unit and reproduction command on failure. `--format json` writes
 one versioned result envelope to stdout and diagnostics to stderr. The envelope
-contains `schema`, `command`, `ok`, `findings` and `summary`; `plan` also
-contains a `plan` payload. Exit status remains authoritative. Clap help and
+contains `schema`, `command`, `ok`, `findings` and `summary`; `plan`,
+`import-todo`, `import-hc` and `plan-jj` also contain a `plan` payload when
+they produce a draft. Exit status remains authoritative. Clap help and
 version output stay plain text even with `--format json`.
 
 Diagnostic logs go to stderr only, so they never change stdout or the JSON
