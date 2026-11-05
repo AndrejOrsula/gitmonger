@@ -270,7 +270,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "A plan for splitting one target commit into ordered units.",
+  "description": "A plan for splitting one target commit or commit range into ordered units.",
   "properties": {
     "meta": {
       "$ref": "#/$defs/Meta",

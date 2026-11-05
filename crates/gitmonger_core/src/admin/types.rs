@@ -115,7 +115,7 @@ pub enum BackupKind {
     Reparent,
 }
 
-/// One recognized backup or run ref.
+/// One recognized backup, run or reparent ref.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct BackupRef {
     /// Full ref name.
@@ -126,7 +126,7 @@ pub struct BackupRef {
     pub branch: String,
     /// Canonical numeric administrative slot.
     pub slot: u64,
-    /// Whether this is a backup or run ref.
+    /// Whether this is a backup, run or reparent ref.
     pub kind: BackupKind,
 }
 

@@ -27,6 +27,8 @@ could notice.
 
 ### Changed
 
+- `Plan` and `BackupRef` rustdoc now cover commit ranges and reparent refs; the
+  `plan.v1` schema changes only in its top-level description.
 - Additional Rust error and result types and pure helpers carry `#[must_use]`,
   so discarding their values may now produce compiler warnings.
 - Gate-cache notes are scoped to the Rust host, toolchain, build flags and

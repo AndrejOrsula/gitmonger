@@ -148,7 +148,7 @@ impl ParseError {
     }
 }
 
-/// A plan for splitting one target commit into ordered units.
+/// A plan for splitting one target commit or commit range into ordered units.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
