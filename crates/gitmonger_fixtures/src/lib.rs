@@ -15,6 +15,7 @@ mod error;
 mod fixture_repository;
 mod git_repository;
 mod host_tools;
+mod process;
 
 pub use error::{Error, Result};
 pub use fixture_repository::FixtureRepository;
@@ -46,6 +47,7 @@ mod tests {
     use std::process::Command;
 
     use super::git_repository::INITIAL_TIMESTAMP;
+    use super::process::{CARGO_LIMITS, capture};
     use super::*;
 
     #[test]
@@ -147,7 +149,8 @@ mod tests {
         let fixture = rust_crate_fixture()?;
         let root = fs::read_to_string(fixture.lib_path())?;
         assert_eq!(root.matches("pub mod ").count(), 3);
-        let output = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        command
             .args([
                 "check",
                 "--locked",
@@ -156,8 +159,8 @@ mod tests {
                 "--manifest-path",
             ])
             .arg(fixture.manifest_path())
-            .env("CARGO_NET_OFFLINE", "true")
-            .output()?;
+            .env("CARGO_NET_OFFLINE", "true");
+        let output = capture(&mut command, CARGO_LIMITS, b"")?;
         assert!(
             output.status.success(),
             "cargo check failed: {}",
@@ -179,10 +182,11 @@ mod tests {
         let fixture = rust_crate_fixture()?;
         let repository = fixture.fixture().repository();
         repository.git(&["checkout", "--detach", fixture.fixture().base_oid()])?;
-        let output = Command::new("cargo")
+        let mut command = Command::new("cargo");
+        command
             .args(["check", "--locked", "--offline", "--quiet"])
-            .current_dir(repository.path())
-            .output()?;
+            .current_dir(repository.path());
+        let output = capture(&mut command, CARGO_LIMITS, b"")?;
         assert!(
             output.status.success(),
             "base Cargo gate failed: {}",

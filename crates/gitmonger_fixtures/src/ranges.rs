@@ -1,5 +1,6 @@
 //! range fixtures for endpoint-only path coverage and authorship checks.
 
+use crate::process::{GIT_LIMITS, capture};
 use crate::{Error, GitRepository, Result};
 
 const BASE_TIMESTAMP: i64 = 1_700_000_000;
@@ -144,7 +145,7 @@ fn commit_with_identity(
         .env("GIT_COMMITTER_NAME", COMMITTER_NAME)
         .env("GIT_COMMITTER_EMAIL", COMMITTER_EMAIL)
         .env("GIT_COMMITTER_DATE", &date);
-    let output = command.output()?;
+    let output = capture(&mut command, GIT_LIMITS, b"")?;
     if !output.status.success() {
         return Err(Error::Git {
             command: "git commit --quiet --no-verify --no-gpg-sign -m <fixture message>".to_owned(),

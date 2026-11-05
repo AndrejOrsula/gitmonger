@@ -2,7 +2,7 @@
 
 use std::fs;
 #[cfg(unix)]
-use std::io::{self, Write};
+use std::io;
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
@@ -28,23 +28,20 @@ use super::Result;
 #[cfg(unix)]
 pub fn write_executable(path: &Path, contents: &[u8]) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Stdio;
 
     // `set -C` refuses to replace an existing file, like `File::create_new`.
-    let mut child = Command::new("sh")
+    // An empty `input` leaves stdin at `/dev/null`, which `cat` copies as empty.
+    let mut command = Command::new("sh");
+    command
         .args(["-c", "set -C && cat > \"$1\"", "sh"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    let written = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("shell stdin is unavailable"))
-        .and_then(|mut stdin| stdin.write_all(contents));
-    let status = child.wait()?;
-    written?;
-    if !status.success() {
-        let message = format!("could not write {}: shell {status}", path.display());
+        .arg(path);
+    let output = crate::process::capture(&mut command, crate::process::GIT_LIMITS, contents)?;
+    if !output.status.success() {
+        let message = format!(
+            "could not write {}: shell {}",
+            path.display(),
+            output.status
+        );
         return Err(io::Error::other(message).into());
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
@@ -125,7 +122,8 @@ mod tests {
 
         let directory = tempfile::tempdir().expect("temporary directory");
         write_executable(&directory.path().join(TOOL), b"#!/bin/sh\n").expect("write executable");
-        let output = Command::new(std::env::current_exe().expect("test executable"))
+        let mut child = Command::new(std::env::current_exe().expect("test executable"));
+        child
             .args([
                 "--exact",
                 "host_tools::tests::empty_path_component_finds_tool_in_child_current_directory",
@@ -133,8 +131,8 @@ mod tests {
             ])
             .current_dir(directory.path())
             .env(CHILD_MARKER, "1")
-            .env("PATH", ":")
-            .output()
+            .env("PATH", ":");
+        let output = crate::process::capture(&mut child, crate::process::GIT_LIMITS, b"")
             .expect("run isolated lookup process");
         assert!(
             output.status.success(),

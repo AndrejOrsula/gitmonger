@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use super::process::{GIT_LIMITS, capture};
 use super::{Error, Result};
 use tempfile::{NamedTempFile, TempDir, tempdir};
 
@@ -371,7 +372,7 @@ impl GitRepository {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let output = command.output()?;
+        let output = capture(&mut command, GIT_LIMITS, b"")?;
         if !output.status.success() {
             return Err(Error::Git {
                 command: format_command(args),
