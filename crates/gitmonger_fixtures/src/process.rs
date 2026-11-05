@@ -24,13 +24,13 @@ pub(crate) struct Limits {
 
 /// Bounds for fixed Git commands; output covers the 100 MiB fixture blob.
 pub(crate) const GIT_LIMITS: Limits = Limits {
-    timeout: Duration::from_secs(300),
+    timeout: Duration::from_mins(5),
     max_output_bytes: 256 * 1024 * 1024,
 };
 /// Bounds for Cargo checks of small fixture crates.
 #[cfg(test)]
 pub(crate) const CARGO_LIMITS: Limits = Limits {
-    timeout: Duration::from_secs(900),
+    timeout: Duration::from_mins(15),
     max_output_bytes: 16 * 1024 * 1024,
 };
 
