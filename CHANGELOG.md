@@ -27,6 +27,9 @@ could notice.
 
 ### Changed
 
+- A failed `undo --apply` now reports the branch it found (its object ID, a
+  missing ref or an inspection failure), what happened to the working tree and
+  the safe next step; codes and exit statuses are unchanged.
 - `Plan` and `BackupRef` rustdoc now cover commit ranges and reparent refs; the
   `plan.v1` schema changes only in its top-level description.
 - Additional Rust error and result types and pure helpers carry `#[must_use]`,
