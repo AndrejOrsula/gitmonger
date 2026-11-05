@@ -656,3 +656,63 @@ fn ensure(condition: bool, message: impl Into<String>) -> Result<(), Error> {
         Err(Error::Expectation(message.into()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Snapshot of a commit that adds `paths` on top of a seed commit.
+    fn snapshot_adding(
+        paths: &[&str],
+    ) -> Result<(GitRepository, Snapshot), Box<dyn std::error::Error>> {
+        let repository = GitRepository::new()?;
+        repository.write_file("seed.txt", b"seed\n")?;
+        repository.add_all()?;
+        repository.commit_at("seed", 1_700_000_000)?;
+        for path in paths {
+            repository.write_file(path, b"content\n")?;
+        }
+        repository.add_all()?;
+        repository.commit_at("change", 1_700_000_001)?;
+        let snapshot = GitBackend::open(repository.path())?.inspect("HEAD", "auto")?;
+        Ok((repository, snapshot))
+    }
+
+    fn refusal(paths: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+        let (_repository, snapshot) = snapshot_adding(paths)?;
+        match directory_plan(&snapshot) {
+            Err(Error::Expectation(message)) => Ok(message),
+            other => Err(format!("unexpected result: {other:?}").into()),
+        }
+    }
+
+    #[test]
+    fn directory_plan_counts_two_units_of_one_path() -> TestResult {
+        let (_repository, snapshot) = snapshot_adding(&["alpha/a.txt", "beta/b.txt"])?;
+        let (plan, units, paths) = directory_plan(&snapshot)?;
+        if (plan.units.len(), units, paths) != (2, 2, 2) {
+            return Err(format!("got {} units, {units}, {paths}", plan.units.len()).into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_plan_refuses_a_single_unit() -> TestResult {
+        let message = refusal(&["alpha/a.txt"])?;
+        if message != "expected 2 split units, got 1" {
+            return Err(message.into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn directory_plan_refuses_extra_paths() -> TestResult {
+        let message = refusal(&["alpha/a.txt", "alpha/c.txt", "beta/b.txt"])?;
+        if message != "expected 2 split paths, got 3" {
+            return Err(message.into());
+        }
+        Ok(())
+    }
+}
