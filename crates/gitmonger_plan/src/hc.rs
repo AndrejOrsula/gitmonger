@@ -194,8 +194,44 @@ pub fn import_hc(
     rewrite_json: &str,
     evidence_json: &str,
 ) -> Result<HcPlan, HcError> {
-    use gitmonger_vcs::VcsBackend;
+    let (rewrite, evidence) = parse_documents(rewrite_json, evidence_json)?;
+    let (rewrite, evidence_commit) = single_source(&rewrite, &evidence)?;
+    let backend = Writer::open(repository, Storage::Memory)?;
+    let snapshot = source_snapshot(&backend, &rewrite.commit, evidence_commit)?;
 
+    let (plan, catalog) = addressed_plan(&backend, &snapshot, rewrite, evidence_commit)?;
+
+    // The snapshot and catalogue were produced by core from local endpoints;
+    // reuse them for core's final check instead of reading both a second time.
+    let report = gitmonger_core::check_with_catalog(&plan, &snapshot, &catalog);
+    Ok(HcPlan { plan, report })
+}
+
+/// Project the rewrite onto the snapshot and prove its hunk addresses.
+fn addressed_plan(
+    backend: &Writer,
+    snapshot: &Snapshot,
+    rewrite: &Rewrite,
+    evidence_commit: &EvidenceCommit,
+) -> Result<(Plan, Catalog), HcError> {
+    let evidence_files = validate_evidence_paths(&evidence_commit.files, snapshot)?;
+    let (units, hunk_paths) = build_units(&rewrite.commits, snapshot)?;
+    validate_hunk_evidence(&hunk_paths, &evidence_files)?;
+
+    let mut plan = crate::directory(snapshot)
+        .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
+    plan.units = units;
+    let provisional = provisional_hunk_plan(&plan, &hunk_paths)?;
+    let catalog = Catalog::read_for_plan(backend, snapshot, &provisional)?;
+    apply_hunk_addresses(&mut plan, &hunk_paths, &evidence_files, &catalog)?;
+    Ok((plan, catalog))
+}
+
+/// Parse both bounded documents and require one rewrite of one commit.
+fn parse_documents(
+    rewrite_json: &str,
+    evidence_json: &str,
+) -> Result<(RewriteDocument, EvidenceDocument), HcError> {
     check_input_bound(rewrite_json, "rewrite")?;
     check_input_bound(evidence_json, "evidence")?;
     let rewrite: RewriteDocument = parse_json(rewrite_json, "rewrite", "hc.rewrite_schema")?;
@@ -210,6 +246,14 @@ pub fn import_hc(
             "evidence must contain exactly one source commit",
         ));
     }
+    Ok((rewrite, evidence))
+}
+
+/// Select the one rewrite and its evidence commit, validating their addresses.
+fn single_source<'a>(
+    rewrite: &'a RewriteDocument,
+    evidence: &'a EvidenceDocument,
+) -> Result<(&'a Rewrite, &'a EvidenceCommit), HcError> {
     let rewrite = rewrite
         .rewrites
         .first()
@@ -224,10 +268,35 @@ pub fn import_hc(
         evidence_commit.subject.as_str(),
         evidence_commit.message.as_deref(),
     );
-    validate_evidence_summary(&evidence)?;
+    validate_evidence_summary(evidence)?;
+    Ok((rewrite, evidence_commit))
+}
 
-    let backend = Writer::open(repository, Storage::Memory)?;
-    let rewrite_source = backend.read_commit_prefix(&rewrite.commit)?;
+/// Read the single-parent snapshot both documents must describe.
+fn source_snapshot(
+    backend: &Writer,
+    rewrite_commit: &str,
+    evidence_commit: &EvidenceCommit,
+) -> Result<Snapshot, HcError> {
+    use gitmonger_vcs::VcsBackend;
+
+    let (target, base) = source_endpoints(backend, rewrite_commit, evidence_commit)?;
+    let snapshot = backend.inspect(&target, &base)?;
+    if snapshot.target != target || snapshot.base.as_str() != base || snapshot.parent_count != 1 {
+        return Err(unsupported(
+            "source endpoint did not resolve to the derived single-parent snapshot",
+        ));
+    }
+    Ok(snapshot)
+}
+
+/// Resolve both documents to one non-merge commit and its only parent.
+fn source_endpoints(
+    backend: &Writer,
+    rewrite_commit: &str,
+    evidence_commit: &EvidenceCommit,
+) -> Result<(String, String), HcError> {
+    let rewrite_source = backend.read_commit_prefix(rewrite_commit)?;
     let evidence_source = backend.read_commit_prefix(&evidence_commit.sha)?;
     if rewrite_source.oid != evidence_source.oid {
         return Err(unsupported(
@@ -244,36 +313,12 @@ pub fn import_hc(
             "hc evidence marks the source commit as a merge",
         ));
     }
-    let target = rewrite_source.oid;
     let base = rewrite_source
         .parents
-        .first()
+        .into_iter()
+        .next()
         .ok_or_else(|| unsupported("source commit has no parent"))?;
-    let snapshot = backend.inspect(&target, base)?;
-    if snapshot.target != target
-        || snapshot.base.as_str() != base.as_str()
-        || snapshot.parent_count != 1
-    {
-        return Err(unsupported(
-            "source endpoint did not resolve to the derived single-parent snapshot",
-        ));
-    }
-
-    let evidence_files = validate_evidence_paths(&evidence_commit.files, &snapshot)?;
-    let (units, hunk_paths) = build_units(&rewrite.commits, &snapshot)?;
-    validate_hunk_evidence(&hunk_paths, &evidence_files)?;
-
-    let mut plan = crate::directory(&snapshot)
-        .map_err(|error| HcError::new("hc.resources", 2, error.to_string()))?;
-    plan.units = units;
-    let provisional = provisional_hunk_plan(&plan, &hunk_paths)?;
-    let catalog = Catalog::read_for_plan(&backend, &snapshot, &provisional)?;
-    apply_hunk_addresses(&mut plan, &hunk_paths, &evidence_files, &catalog)?;
-
-    // The snapshot and catalogue were produced by core from local endpoints;
-    // reuse them for core's final check instead of reading both a second time.
-    let report = gitmonger_core::check_with_catalog(&plan, &snapshot, &catalog);
-    Ok(HcPlan { plan, report })
+    Ok((rewrite_source.oid, base))
 }
 
 fn check_input_bound(input: &str, label: &str) -> Result<(), HcError> {

@@ -139,6 +139,9 @@ fn requested_format(arguments: &[OsString]) -> Format {
     format
 }
 
+/// A strategy's plan, its check report and any planner invocation count.
+type ProposedPlan = (gitmonger::Plan, gitmonger::CheckReport);
+
 fn execute(cli: &Cli) -> Result<u8, Failure> {
     if cli.explain.is_some() && cli.command.is_some() {
         return Err(Failure::usage(
@@ -285,36 +288,51 @@ fn execute_plan(
     format: Format,
 ) -> Result<u8, Failure> {
     let (plan, report) = match strategy {
-        Strategy::Dir => {
-            let repository = open_repository(repository_path)?;
-            let snapshot = repository
-                .inspect(target, "auto")
-                .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-            let plan = gitmonger::directory(&snapshot)
-                .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-            let report = gitmonger::check(&plan, &snapshot);
-            (plan, report)
-        }
-        Strategy::Dep => {
-            let dependency = gitmonger::dependency(repository_path, target)
-                .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-            (dependency.plan, dependency.report)
-        }
-        Strategy::Churn => {
-            let churn = gitmonger::churn(repository_path, target).map_err(|error| {
-                let code = error.code();
-                Failure::core(&code, error.exit_code(), error.to_string())
-            })?;
-            (churn.plan, churn.report)
-        }
-    };
+        Strategy::Dir => plan_directory(repository_path, target),
+        Strategy::Dep => plan_dependency(repository_path, target),
+        Strategy::Churn => plan_churn(repository_path, target),
+    }?;
+    print_plan(format, &plan, &report)?;
+    Ok(report.exit_code())
+}
+
+fn print_plan(
+    format: Format,
+    plan: &gitmonger::Plan,
+    report: &gitmonger::CheckReport,
+) -> Result<(), Failure> {
     let mut stdout = io::stdout().lock();
-    output::write_plan(&mut stdout, format, &plan, &report).map_err(Failure::output)?;
+    write_plan_result(&mut stdout, format, plan, report).map_err(Failure::output)?;
     if format == Format::Human && !report.findings.is_empty() {
-        output::write_check(&mut io::stderr().lock(), Format::Human, &report)
+        output::write_check(&mut io::stderr().lock(), Format::Human, report)
             .map_err(Failure::output)?;
     }
-    Ok(report.exit_code())
+    Ok(())
+}
+
+fn plan_directory(repository_path: &Path, target: &str) -> Result<ProposedPlan, Failure> {
+    let repository = open_repository(repository_path)?;
+    let snapshot = repository
+        .inspect(target, "auto")
+        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+    let plan = gitmonger::directory(&snapshot)
+        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+    let report = gitmonger::check(&plan, &snapshot);
+    Ok((plan, report))
+}
+
+fn plan_dependency(repository_path: &Path, target: &str) -> Result<ProposedPlan, Failure> {
+    let dependency = gitmonger::dependency(repository_path, target)
+        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
+    Ok((dependency.plan, dependency.report))
+}
+
+fn plan_churn(repository_path: &Path, target: &str) -> Result<ProposedPlan, Failure> {
+    let churn = gitmonger::churn(repository_path, target).map_err(|error| {
+        let code = error.code();
+        Failure::core(&code, error.exit_code(), error.to_string())
+    })?;
+    Ok((churn.plan, churn.report))
 }
 
 fn execute_import_todo(

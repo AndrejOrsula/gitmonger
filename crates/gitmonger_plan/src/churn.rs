@@ -158,6 +158,24 @@ fn seed_plan(analysis: &Analysis) -> Result<Plan, ChurnError> {
 fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, ChurnError> {
     validate_evidence_bounds(evidence)?;
     let seed = seed_plan(analysis)?;
+    let ordered_paths = evidence_inventory(analysis, evidence)?;
+    let mut index = BTreeMap::new();
+    for (position, path) in ordered_paths.iter().enumerate() {
+        index.insert(path.clone(), position);
+    }
+    let mut unions = joined_paths(analysis, evidence, &seed, &index, &ordered_paths)?;
+    let mut groups = path_groups(ordered_paths, &index, &mut unions)?;
+    let units = group_units(&seed, &mut groups)?;
+    let mut plan = seed;
+    plan.units = units;
+    Ok(plan)
+}
+
+/// Require the evidence to cover the endpoint paths exactly, in sorted order.
+fn evidence_inventory(
+    analysis: &Analysis,
+    evidence: &ChangedPaths,
+) -> Result<Vec<String>, ChurnError> {
     let mut paths = BTreeSet::new();
     for entry in &analysis.snapshot.changes {
         paths.insert(entry.path.clone());
@@ -173,14 +191,6 @@ fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, Chu
             "churn evidence path inventory does not match the endpoint snapshot",
         ));
     }
-    for path in &evidence.paths {
-        if !paths.contains(&path.path) {
-            return Err(resource(
-                "churn.coverage",
-                format!("churn evidence contains unknown path `{}`", path.path),
-            ));
-        }
-    }
     for pair in &evidence.cochanges {
         if !paths.contains(&pair.left) || !paths.contains(&pair.right) {
             return Err(resource(
@@ -192,31 +202,49 @@ fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, Chu
             ));
         }
     }
+    Ok(paths.into_iter().collect())
+}
 
-    let ordered_paths = paths.into_iter().collect::<Vec<_>>();
-    let mut index = BTreeMap::new();
-    for (position, path) in ordered_paths.iter().enumerate() {
-        index.insert(path.clone(), position);
-    }
+/// Join paths that renames, co-changes, origins and couples tie together.
+fn joined_paths(
+    analysis: &Analysis,
+    evidence: &ChangedPaths,
+    seed: &Plan,
+    index: &BTreeMap<String, usize>,
+    ordered_paths: &[String],
+) -> Result<UnionFind, ChurnError> {
     let mut unions = UnionFind::new(ordered_paths.len())?;
+    join_renames_and_cochanges(&mut unions, index, analysis, evidence)?;
+    join_shared_origins(&mut unions, index, &evidence.paths)?;
+    join_builtin_couples(&mut unions, index, ordered_paths)?;
+    join_explicit_couples(&mut unions, index, &seed.policy.couples)?;
+    for group in crate::structural::replacement_groups(&analysis.snapshot) {
+        union_paths(&mut unions, index, group)?;
+    }
+    Ok(unions)
+}
 
+fn join_renames_and_cochanges(
+    unions: &mut UnionFind,
+    index: &BTreeMap<String, usize>,
+    analysis: &Analysis,
+    evidence: &ChangedPaths,
+) -> Result<(), ChurnError> {
     for (old, new) in &analysis.snapshot.renames {
-        union_paths(&mut unions, &index, [old.as_str(), new.as_str()])?;
+        union_paths(unions, index, [old.as_str(), new.as_str()])?;
     }
     for pair in &evidence.cochanges {
-        union_paths(
-            &mut unions,
-            &index,
-            [pair.left.as_str(), pair.right.as_str()],
-        )?;
+        union_paths(unions, index, [pair.left.as_str(), pair.right.as_str()])?;
     }
-    join_shared_origins(&mut unions, &index, &evidence.paths)?;
-    join_builtin_couples(&mut unions, &index, &ordered_paths)?;
-    join_explicit_couples(&mut unions, &index, &seed.policy.couples)?;
-    for group in crate::structural::replacement_groups(&analysis.snapshot) {
-        union_paths(&mut unions, &index, group)?;
-    }
+    Ok(())
+}
 
+/// Collect each joined set of paths under its union root.
+fn path_groups(
+    ordered_paths: Vec<String>,
+    index: &BTreeMap<String, usize>,
+    unions: &mut UnionFind,
+) -> Result<BTreeMap<usize, Vec<String>>, ChurnError> {
     let mut groups = BTreeMap::<usize, Vec<String>>::new();
     for path in ordered_paths {
         let position = index
@@ -231,35 +259,37 @@ fn churn_units(analysis: &Analysis, evidence: &ChangedPaths) -> Result<Plan, Chu
             .map_err(|_| resource("churn.resources", "cannot reserve churn unit paths"))?;
         groups.entry(root).or_default().push(path);
     }
+    Ok(groups)
+}
 
-    let units = {
-        let messages = seed_messages(&seed);
-        let mut units = Vec::new();
-        units
-            .try_reserve(groups.len())
-            .map_err(|_| resource("churn.resources", "cannot reserve churn units"))?;
-        for paths in groups.values_mut() {
-            paths.sort_unstable();
-            let message = paths
-                .first()
-                .and_then(|path| messages.get(path.as_str()))
-                .map_or_else(
-                    || default_message(seed.policy.style, paths.first().map_or("", String::as_str)),
-                    |message| (*message).to_owned(),
-                );
-            units.push(Unit {
-                message,
-                body: None,
-                paths: std::mem::take(paths),
-                hunks: Vec::new(),
-            });
-        }
-        units.sort_by(|left, right| left.paths.first().cmp(&right.paths.first()));
-        units
-    };
-    let mut plan = seed;
-    plan.units = units;
-    Ok(plan)
+/// Turn path groups into units ordered by their first path.
+fn group_units(
+    seed: &Plan,
+    groups: &mut BTreeMap<usize, Vec<String>>,
+) -> Result<Vec<Unit>, ChurnError> {
+    let messages = seed_messages(seed);
+    let mut units = Vec::new();
+    units
+        .try_reserve(groups.len())
+        .map_err(|_| resource("churn.resources", "cannot reserve churn units"))?;
+    for paths in groups.values_mut() {
+        paths.sort_unstable();
+        let message = paths
+            .first()
+            .and_then(|path| messages.get(path.as_str()))
+            .map_or_else(
+                || default_message(seed.policy.style, paths.first().map_or("", String::as_str)),
+                |message| (*message).to_owned(),
+            );
+        units.push(Unit {
+            message,
+            body: None,
+            paths: std::mem::take(paths),
+            hunks: Vec::new(),
+        });
+    }
+    units.sort_by(|left, right| left.paths.first().cmp(&right.paths.first()));
+    Ok(units)
 }
 
 fn validate_evidence_bounds(evidence: &ChangedPaths) -> Result<(), ChurnError> {
