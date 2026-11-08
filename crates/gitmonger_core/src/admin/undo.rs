@@ -9,7 +9,19 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 /// Disposition when recovery touched neither the branch nor the work-tree.
-const UNTOUCHED: &str = "ref and working tree left untouched";
+/// Disposition when recovery leaves the ref alone. Undo has already checked
+/// out the backup tree by then, so the working tree is not where it started.
+fn untouched(completed: &Completed) -> String {
+    format!("ref left untouched; {}", not_moved_back(completed))
+}
+
+/// Working-tree disposition when recovery does not move it back to the run.
+fn not_moved_back(completed: &Completed) -> String {
+    format!(
+        "working tree not moved back from backup {}",
+        completed.backup.oid
+    )
+}
 /// Safe next step after a failed undo, matching the documented recovery.
 const RECOVERY_STEP: &str = "keep backup and run refs; inspect branch, HEAD, working copy and `gitmonger backups` before retrying";
 
@@ -227,7 +239,7 @@ pub(super) fn preserve_after_failed_publication<B: UndoBackend>(
 ) {
     let read = backend.ref_value(branch);
     if !names(&read, &completed.run.oid) {
-        report_recovery(error, &unowned_branch(branch, read), UNTOUCHED);
+        report_recovery(error, &unowned_branch(branch, read), &untouched(completed));
         return;
     }
     let work_tree = restore_working_tree(backend, completed);
@@ -243,7 +255,7 @@ pub(super) fn rollback_published_undo<B: UndoBackend>(
 ) {
     let read = backend.ref_value(branch);
     if !names(&read, &completed.backup.oid) {
-        report_recovery(error, &unowned_branch(branch, read), UNTOUCHED);
+        report_recovery(error, &unowned_branch(branch, read), &untouched(completed));
         return;
     }
     let restored = match backend.runner() {
@@ -264,11 +276,11 @@ pub(super) fn rollback_published_undo<B: UndoBackend>(
             "cannot restore branch {branch}: {failure}; branch last read as {}",
             completed.backup.oid
         );
-        report_recovery(error, &state, "working tree left untouched");
+        report_recovery(error, &state, &not_moved_back(completed));
         return;
     }
-    // Move the working tree back only with the branch, as
-    // preserve_after_failed_publication leaves both alone.
+    // Move the working tree back only with the branch: recovery that leaves
+    // the ref alone also leaves the backup tree checked out.
     let work_tree = restore_working_tree(backend, completed);
     let state = format!("branch {branch} restored to run {}", completed.run.oid);
     report_recovery(error, &state, &work_tree);
@@ -542,7 +554,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{FAILURE}; cannot restore branch {BRANCH}: injected restore failure; branch last read as backup; working tree left untouched; {STEP}"
+                "{FAILURE}; cannot restore branch {BRANCH}: injected restore failure; branch last read as backup; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_eq!(
@@ -563,7 +575,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{FAILURE}; cannot restore branch {BRANCH}: runner unavailable: injected runner failure; branch last read as backup; working tree left untouched; {STEP}"
+                "{FAILURE}; cannot restore branch {BRANCH}: runner unavailable: injected runner failure; branch last read as backup; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_eq!(
@@ -581,7 +593,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{FAILURE}; branch {BRANCH} now names external without confirmed ownership; ref and working tree left untouched; {STEP}"
+                "{FAILURE}; branch {BRANCH} now names external without confirmed ownership; ref left untouched; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_eq!(
@@ -599,7 +611,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{FAILURE}; branch {BRANCH} disappeared; ref and working tree left untouched; {STEP}"
+                "{FAILURE}; branch {BRANCH} disappeared; ref left untouched; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert!(backend.values.is_empty());
@@ -617,7 +629,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{FAILURE}; cannot inspect branch {BRANCH}: injected inspect failure; ref and working tree left untouched; {STEP}"
+                "{FAILURE}; cannot inspect branch {BRANCH}: injected inspect failure; ref left untouched; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_eq!(
@@ -668,7 +680,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{REJECTED}; branch {BRANCH} now names external without confirmed ownership; ref and working tree left untouched; {STEP}"
+                "{REJECTED}; branch {BRANCH} now names external without confirmed ownership; ref left untouched; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_untouched(&backend, Some("external"));
@@ -681,7 +693,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{REJECTED}; branch {BRANCH} disappeared; ref and working tree left untouched; {STEP}"
+                "{REJECTED}; branch {BRANCH} disappeared; ref left untouched; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_untouched(&backend, None);
@@ -697,7 +709,7 @@ mod tests {
         assert_eq!(
             error.message(),
             format!(
-                "{REJECTED}; cannot inspect branch {BRANCH}: injected inspect failure; ref and working tree left untouched; {STEP}"
+                "{REJECTED}; cannot inspect branch {BRANCH}: injected inspect failure; ref left untouched; working tree not moved back from backup backup; {STEP}"
             )
         );
         assert_untouched(&backend, Some("run"));

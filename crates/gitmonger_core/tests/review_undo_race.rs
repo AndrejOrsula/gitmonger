@@ -162,7 +162,7 @@ fn run_race_child(selection: &str) -> Result {
     }
     if !error
         .message()
-        .contains("ref and working tree left untouched")
+        .contains("ref left untouched; working tree not moved back from backup ")
     {
         return Err("raced undo lost its concurrent-state context".into());
     }

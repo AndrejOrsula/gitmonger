@@ -58,6 +58,9 @@ could notice.
 
 ### Fixed
 
+- Undo recovery that leaves a concurrently moved branch alone now reports
+  that the working tree was not moved back from the backup tree, instead of
+  claiming the working tree was untouched.
 - Interrupt handling no longer reads a poisoned section counter. An unknown
   count defers immediate exit so cleanup can finish.
 - Operation-lock acquisition, release and stale removal now share persistent
