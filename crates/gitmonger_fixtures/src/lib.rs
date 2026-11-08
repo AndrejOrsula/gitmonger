@@ -23,6 +23,7 @@ pub use git_repository::GitRepository;
 #[cfg(unix)]
 pub use host_tools::write_executable;
 pub use host_tools::{host_tool_available, skip_without_host_tool};
+pub use process::{GIT_LIMITS, Limits, capture};
 
 mod blob;
 mod edge_case;

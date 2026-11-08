@@ -15,15 +15,15 @@ use std::time::{Duration, Instant};
 
 /// Bounds on one captured subprocess.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Limits {
+pub struct Limits {
     /// Time allowed for the process to exit and close its output.
-    pub(crate) timeout: Duration,
+    pub timeout: Duration,
     /// Bytes kept from each of stdout and stderr.
-    pub(crate) max_output_bytes: u64,
+    pub max_output_bytes: u64,
 }
 
 /// Bounds for fixed Git commands; output covers the 100 MiB fixture blob.
-pub(crate) const GIT_LIMITS: Limits = Limits {
+pub const GIT_LIMITS: Limits = Limits {
     timeout: Duration::from_mins(5),
     max_output_bytes: 256 * 1024 * 1024,
 };
@@ -52,7 +52,7 @@ struct Drained {
 /// Returns an error with [`io::ErrorKind::TimedOut`] after the timeout, or
 /// another I/O error when a stream exceeds its limit or the process cannot be
 /// run. The process group has been killed in both limit cases.
-pub(crate) fn capture(command: &mut Command, limits: Limits, input: &[u8]) -> io::Result<Output> {
+pub fn capture(command: &mut Command, limits: Limits, input: &[u8]) -> io::Result<Output> {
     let deadline = Instant::now() + limits.timeout;
     isolate(command);
     let stdin = if input.is_empty() {

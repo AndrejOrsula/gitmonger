@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use gitmonger::{ApplyOptions, ApplyReport, GitBackend, Plan, Snapshot, VerifyOptions};
-use gitmonger_fixtures::GitRepository;
+use gitmonger_fixtures::{GIT_LIMITS, GitRepository, Limits};
 use serde::Serialize;
 use thiserror::Error as ThisError;
 
@@ -34,8 +34,9 @@ pub enum Error {
     /// The gitmonger read-only backend could not inspect the fixture.
     #[error("repository inspection failed: {0}")]
     Repository(String),
-    /// An external command could not be started.
-    #[error("cannot start {command}: {source}")]
+    /// An external command could not be run to completion within its
+    /// deadline and output cap, or could not be started.
+    #[error("cannot run {command}: {source}")]
     Spawn {
         /// Rendered command name and arguments.
         command: String,
@@ -615,11 +616,21 @@ fn isolated_git_command(repository: &GitRepository, isolated_global: &Path) -> C
     isolated_tool_command(repository, Path::new("git"), isolated_global)
 }
 
-fn checked_output(mut command: Command, rendered: &str) -> Result<Output, Error> {
-    let output = command.output().map_err(|source| Error::Spawn {
-        command: rendered.to_owned(),
-        source,
-    })?;
+fn checked_output(command: Command, rendered: &str) -> Result<Output, Error> {
+    checked_output_within(command, rendered, GIT_LIMITS)
+}
+
+/// Run `command` under `limits`, which kill it at the deadline or output cap.
+fn checked_output_within(
+    mut command: Command,
+    rendered: &str,
+    limits: Limits,
+) -> Result<Output, Error> {
+    let output =
+        gitmonger_fixtures::capture(&mut command, limits, b"").map_err(|source| Error::Spawn {
+            command: rendered.to_owned(),
+            source,
+        })?;
     if output.status.success() {
         return Ok(output);
     }
@@ -705,6 +716,39 @@ mod tests {
             return Err(message.into());
         }
         Ok(())
+    }
+
+    #[test]
+    fn checked_output_kills_a_command_at_its_deadline() -> TestResult {
+        let limits = Limits {
+            timeout: std::time::Duration::from_millis(200),
+            max_output_bytes: 1024,
+        };
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        match checked_output_within(command, "sleep 30", limits) {
+            Err(Error::Spawn { source, .. }) if source.kind() == io::ErrorKind::TimedOut => {}
+            other => return Err(format!("unexpected result: {other:?}").into()),
+        }
+        if started.elapsed() >= std::time::Duration::from_secs(10) {
+            return Err(format!("killed after {:?}", started.elapsed()).into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checked_output_refuses_output_over_its_cap() -> TestResult {
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(30),
+            max_output_bytes: 1024,
+        };
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 65536 /dev/zero"]);
+        match checked_output_within(command, "flood", limits) {
+            Err(Error::Spawn { command, .. }) if command == "flood" => Ok(()),
+            other => Err(format!("unexpected result: {other:?}").into()),
+        }
     }
 
     #[test]
