@@ -583,18 +583,27 @@ fn cargo_config_digest(path: &Path) -> Result<Option<String>, FingerprintError> 
         path: path.display().to_string(),
         reason,
     };
+    let absent = |error: &io::Error| {
+        matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
+    // Decide from the file type before opening: opening a FIFO for reading
+    // blocks until a writer appears.
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(error) if absent(&error) => return Ok(None),
+        Err(error) => return Err(failure(error.to_string())),
+    }
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error)
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            return Ok(None);
-        }
+        Err(error) if absent(&error) => return Ok(None),
         Err(error) => return Err(failure(error.to_string())),
     };
+    // The path may have been replaced between the check and the open. A
+    // FIFO put there in that window would still block the open above.
     let metadata = file
         .metadata()
         .map_err(|error| failure(error.to_string()))?;
@@ -1130,7 +1139,6 @@ mod tests {
     #[test]
     fn rejects_malformed_unknown_and_hash_mismatch() {
         assert!(decode(b"{", HASH, &host()).is_none());
-        assert!(decode(br#"{"version":1,"argv_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","date":0,"result":{},"evidence":[],"extra":true}"#, HASH, &host()).is_none());
 
         let entry = new(
             HASH.to_owned(),
@@ -1141,6 +1149,22 @@ mod tests {
         );
         let bytes = encode(&entry);
         assert!(bytes.is_ok());
+        assert!(
+            bytes
+                .as_deref()
+                .is_ok_and(|bytes| decode(bytes, HASH, &host()).is_some()),
+            "the unmodified entry is the control and must decode"
+        );
+
+        // One unknown field on an otherwise valid entry: only
+        // `deny_unknown_fields` can refuse it.
+        let mut unknown_field = serde_json::to_value(&entry).expect("entry serializes");
+        unknown_field
+            .as_object_mut()
+            .expect("serialized entry is a JSON object")
+            .insert("extra".to_owned(), serde_json::json!(true));
+        let unknown_field = serde_json::to_vec(&unknown_field).expect("entry with extra field");
+        assert!(decode(&unknown_field, HASH, &host()).is_none());
         assert!(
             bytes.ok().as_deref().is_some_and(|bytes| decode(
                 bytes,
@@ -1650,6 +1674,53 @@ mod tests {
         std::fs::write(root.path().join("file"), "").expect("plain file");
         let below_file = root.path().join("file").join("nested");
         assert_eq!(configs_below(root.path(), &below_file, None).len(), 1);
+    }
+
+    /// A FIFO at a configuration path is not a configuration file. Opening
+    /// one for reading blocks until a writer appears, so the digest must
+    /// decide from the file type before it opens anything.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_in_place_of_a_cargo_config_is_skipped_without_blocking() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        if gitmonger_fixtures::skip_without_host_tool(
+            "a_fifo_in_place_of_a_cargo_config_is_skipped_without_blocking",
+            &["mkfifo"],
+        ) {
+            return;
+        }
+        let root = tempfile::tempdir().expect("temporary directory");
+        let config_dir = root.path().join(".cargo");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        let fifo = config_dir.join("config.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        let (sender, receiver) = mpsc::channel();
+        let path = fifo.clone();
+        let reader = std::thread::spawn(move || {
+            let _ = sender.send(super::cargo_config_digest(&path));
+        });
+        let outcome = receiver.recv_timeout(Duration::from_secs(10));
+        if outcome.is_err() {
+            // Release a reader blocked in `open` so the thread can end.
+            // Opening a FIFO for reading and writing never blocks, whether
+            // or not a reader is waiting.
+            drop(
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fifo),
+            );
+        }
+        reader.join().expect("digest thread");
+        let digest = outcome.expect("digest of a FIFO path blocked for ten seconds");
+        assert!(matches!(digest, Ok(None)), "{digest:?}");
     }
 
     #[test]

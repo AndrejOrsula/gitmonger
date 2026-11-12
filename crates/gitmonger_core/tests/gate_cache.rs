@@ -515,10 +515,14 @@ counter.write_text(str(value + 1))
 
     #[test]
     fn a_cargo_config_path_override_disables_cache_reads_and_writes() {
-        if gitmonger_fixtures::skip_without_host_tool(
-            "a_cargo_config_path_override_disables_cache_reads_and_writes",
-            &["cargo", "python3"],
-        ) {
+        // Both tools are needed, and `skip_without_host_tool` treats its
+        // list as alternatives, so ask for each.
+        if ["cargo", "python3"].iter().any(|tool| {
+            gitmonger_fixtures::skip_without_host_tool(
+                "a_cargo_config_path_override_disables_cache_reads_and_writes",
+                &[tool],
+            )
+        }) {
             return;
         }
         let fixture = gitmonger_fixtures::blob_fixture().expect("68-unit fixture");

@@ -76,8 +76,9 @@ pub fn host_tool_available(program: &str) -> bool {
 
 /// Decide whether a test that needs a host tool must skip.
 ///
-/// Returns `false` when any of `programs` is found by
-/// [`host_tool_available`]. Otherwise prints
+/// `programs` lists alternatives, such as `python3` and `python`: a test
+/// that needs several tools calls this once for each. Returns `false` when
+/// any of `programs` is found by [`host_tool_available`]. Otherwise prints
 /// `skipping <test>: host tool not found on PATH: <programs>` to standard
 /// error and returns `true`, and the caller returns before asserting. The
 /// test then passes on a host without the tool and keeps every assertion on
