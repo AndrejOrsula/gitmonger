@@ -168,6 +168,8 @@ could notice.
 
 - `faster-hex` moves to 0.10.1, clearing the unsound AVX2 read advisory
   RUSTSEC-2026-0306.
+- `rustix` moves to 1.1.6, clearing the unsound extended-attribute advisory
+  RUSTSEC-2026-0486; no gitmonger crate calls the affected functions.
 
 ## 0.1.0 - 2026-09-20
 
