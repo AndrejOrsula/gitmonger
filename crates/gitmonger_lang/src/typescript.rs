@@ -377,19 +377,10 @@ fn append_dynamic_import(
         return Ok(());
     };
 
-    let literal = if arguments.kind() == "template_string" {
-        (!has_template_substitution(arguments)).then_some(arguments)
-    } else {
-        arguments.named_child(0)
-    };
-    let Some(literal) = literal else {
+    let Some(literal) = string_literal_argument(arguments) else {
         append_diagnostic(node, "dynamic import requires a string literal", output)?;
         return Ok(());
     };
-    if !matches!(literal.kind(), "string" | "template_string") {
-        append_diagnostic(node, "dynamic import requires a string literal", output)?;
-        return Ok(());
-    }
     append_literal_reference(literal, node, bytes, ReferenceKind::Import, output)
 }
 
@@ -402,18 +393,25 @@ fn append_require(
         append_diagnostic(node, "require has no argument", output)?;
         return Ok(());
     };
-    let literal = if arguments.kind() == "template_string" {
-        (!has_template_substitution(arguments)).then_some(arguments)
-    } else {
-        arguments.named_child(0)
-    };
-    let Some(literal) =
-        literal.filter(|candidate| matches!(candidate.kind(), "string" | "template_string"))
-    else {
+    let Some(literal) = string_literal_argument(arguments) else {
         append_diagnostic(node, "require requires a string literal", output)?;
         return Ok(());
     };
     append_literal_reference(literal, node, bytes, ReferenceKind::Import, output)
+}
+
+/// The module literal of a call's arguments: the tagged form passes the
+/// template itself, the call form its first argument. A template with a
+/// substitution names no fixed module in either form.
+fn string_literal_argument(arguments: Node<'_>) -> Option<Node<'_>> {
+    let candidate = if arguments.kind() == "template_string" {
+        arguments
+    } else {
+        arguments.named_child(0)?
+    };
+    (matches!(candidate.kind(), "string" | "template_string")
+        && !has_template_substitution(candidate))
+    .then_some(candidate)
 }
 
 fn has_template_substitution(node: Node<'_>) -> bool {
@@ -582,6 +580,35 @@ fn read_hex(chars: &mut impl Iterator<Item = char>, count: usize) -> Option<u32>
 #[cfg(test)]
 mod tests {
     use super::super::{Language, ReferenceKind, extract_deps};
+
+    #[test]
+    fn template_literals_with_substitutions_are_not_recorded_as_imports() {
+        let source = b"const a = require(`./x/${name}`);\nconst b = import(`./y/${name}`);\nconst c = require(`./plain`);\n";
+        let extraction = extract_deps("src/main.ts", source).expect("extraction succeeds");
+        let modules = extraction
+            .references
+            .iter()
+            .map(|reference| reference.module.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(modules, ["./plain"]);
+        let messages = extraction
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("require requires a string literal")),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("dynamic import requires a string literal")),
+            "{messages:?}"
+        );
+    }
 
     #[test]
     fn extracts_typescript_imports_symbols_and_gaps() {

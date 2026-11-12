@@ -58,6 +58,31 @@ could notice.
 
 ### Fixed
 
+- TypeScript extraction no longer records `` require(`./x/${y}`) `` or
+  `` import(`./a/${name}`) `` as an import of the literal template text; a
+  template with a substitution now gives the "requires a string literal"
+  diagnostic in the call form as it did in the tagged form.
+- `verify` reports "reparent output has no split-prefix head" once instead of
+  twice when the output is shorter than the split prefix.
+- Ordering no longer refuses a dependency graph that holds exactly the edge
+  limit when a further dependency repeats an existing edge.
+- The churn refusal for a co-change pair with more commits than the history
+  bound now names that bound and the pair, not the observation limit.
+- Todo import no longer leaves a leading line break in the body of a commit
+  message whose lines end in CRLF.
+- Churn statistics no longer count the co-change observation that hit the
+  distinct-pair limit and was not retained.
+- Gated `verify` now fails when the reparent receipt lookup fails, instead of
+  labelling descendant commits as unit stages.
+- The gate fingerprint no longer blocks on a FIFO at a Cargo configuration
+  path (`.cargo/config.toml` or `.cargo/config`): the file type is checked
+  before the file is opened, and anything but a regular file is skipped.
+  `docs/commands.md` now states that Git subprocesses are bounded in output
+  but have no deadline.
+- `backups --prune` now keeps the newest `--keep` completed backup/run pairs
+  per branch as well as the newest `--keep` slots. Run-only slots left by
+  failed applies could push the only completed pair out of retention, after
+  which `undo` reported `repo.undo_no_completed_backup`.
 - Undo recovery that leaves a concurrently moved branch alone now reports
   that the working tree was not moved back from the backup tree, instead of
   claiming the working tree was untouched.

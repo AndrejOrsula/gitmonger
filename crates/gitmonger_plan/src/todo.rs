@@ -639,7 +639,11 @@ fn split_source_message(message: &str) -> SourceMessage {
             body: None,
         };
     };
-    let body = body.strip_prefix('\n').unwrap_or(body);
+    // The blank separator line ends in LF or, in a CRLF message, CRLF.
+    let body = body
+        .strip_prefix("\r\n")
+        .or_else(|| body.strip_prefix('\n'))
+        .unwrap_or(body);
     SourceMessage {
         subject: subject.trim_end_matches('\r').to_owned(),
         body: (!body.is_empty()).then(|| body.to_owned()),
@@ -702,6 +706,17 @@ mod tests {
     use gitmonger_core::Unit;
     use gitmonger_fixtures::ranges::range_fixture;
     use gitmonger_vcs::{RangeInput, RangeSource, Signature};
+
+    #[test]
+    fn source_message_with_crlf_separator_has_no_leading_line_break() {
+        let crlf = super::split_source_message("subject\r\n\r\nbody\r\nmore\r\n");
+        assert_eq!(crlf.subject, "subject");
+        assert_eq!(crlf.body.as_deref(), Some("body\r\nmore"));
+
+        let lf = super::split_source_message("subject\n\nbody\n");
+        assert_eq!(lf.subject, "subject");
+        assert_eq!(lf.body.as_deref(), Some("body"));
+    }
 
     fn range() -> RangeInput {
         RangeInput {

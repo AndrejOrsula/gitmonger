@@ -762,11 +762,18 @@ mod tests {
 
     #[test]
     fn enum_and_hunk_shape_errors_are_schema_errors() {
-        let bad_enum = parse(
-            "[meta]\ntarget = \"target\"\ntimestamps = \"later\"\n\nunit = []\n",
-            PlanFormat::Toml,
-        )
-        .expect_err("unknown enum value fails schema conversion");
+        // The enum value is the only difference between the two plans, so
+        // the refusal cannot come from another part of the text.
+        let with_timestamps = |value: &str| {
+            format!(
+                "[meta]\ntarget = \"target\"\ntimestamps = \"{value}\"\n\n[[unit]]\nmessage = \"m\"\npaths = [\"a\"]\n"
+            )
+        };
+        let known = parse(&with_timestamps("preserve"), PlanFormat::Toml)
+            .expect("a known enum value parses");
+        assert_eq!(known.meta.timestamps, Timestamps::Preserve);
+        let bad_enum = parse(&with_timestamps("later"), PlanFormat::Toml)
+            .expect_err("unknown enum value fails schema conversion");
         assert!(bad_enum.is_schema());
 
         let bad_hunk = parse(

@@ -731,7 +731,8 @@ mod tests {
         assert!(exports_name("imported_alias"));
         assert!(exports_name("another"));
         assert!(exports_name("dormant"));
-        assert!(!exports_name("nested"));
+        // `globals().update` inside a function body binds nothing statically.
+        assert!(!exports_name("Unused"));
         let relative = crate::python_module_scope_exports(b"from . import Child as Alias\n")
             .expect("relative child import")
             .expect("static relative import");
