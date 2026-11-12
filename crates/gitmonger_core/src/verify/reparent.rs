@@ -252,13 +252,8 @@ pub(super) fn audit_reparent_outputs<B: VcsBackend>(
                 ),
             ));
         }
-        None if split_count != 0 => findings.push(super::support::finding(
-            "verify.reparent",
-            Severity::Error,
-            None,
-            None,
-            "reparent output has no split-prefix head".to_owned(),
-        )),
+        // A missing split-prefix head is reported by
+        // `compare_reparent_suffix`, which needs that commit as well.
         _ => {}
     }
     compare_reparent_suffix(

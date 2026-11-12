@@ -210,16 +210,14 @@ fn unit_edges(
                 } else {
                     (*prerequisite, *consumer)
                 };
-                if edges.len() >= MAX_ORDER_GRAPH_EDGES {
-                    const _: () = assert!(
-                        MAX_ORDER_GRAPH_EDGES == 1_000_000,
-                        "the message below spells the edge limit as one million"
-                    );
-                    return Err(OrderError::new(
-                        "order.resources",
-                        "dependency graph exceeds one million edges",
-                    ));
-                }
+                let edge = OrderEdge {
+                    before,
+                    after,
+                    consumer: dependency.consumer.clone(),
+                    prerequisite: dependency.prerequisite.clone(),
+                    deletion: dependency.deletion,
+                };
+                ensure_edge_capacity(&edges, &edge, MAX_ORDER_GRAPH_EDGES)?;
                 path_bytes = path_bytes
                     .checked_add(dependency.consumer.len())
                     .and_then(|bytes| bytes.checked_add(dependency.prerequisite.len()))
@@ -230,17 +228,31 @@ fn unit_edges(
                         BinarySize(MAX_ORDER_EDGE_PATH_BYTES)
                     )));
                 }
-                edges.insert(OrderEdge {
-                    before,
-                    after,
-                    consumer: dependency.consumer.clone(),
-                    prerequisite: dependency.prerequisite.clone(),
-                    deletion: dependency.deletion,
-                });
+                edges.insert(edge);
             }
         }
     }
     Ok(edges)
+}
+
+/// Refuse an edge that would grow the graph beyond `limit` edges. An edge
+/// already in the graph does not grow it.
+fn ensure_edge_capacity(
+    edges: &BTreeSet<OrderEdge>,
+    edge: &OrderEdge,
+    limit: usize,
+) -> Result<(), OrderError> {
+    if edges.len() >= limit && !edges.contains(edge) {
+        const _: () = assert!(
+            MAX_ORDER_GRAPH_EDGES == 1_000_000,
+            "the message below spells the edge limit as one million"
+        );
+        return Err(OrderError::new(
+            "order.resources",
+            "dependency graph exceeds one million edges",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -306,5 +318,30 @@ impl Owners {
             }
         }
         owners
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::{OrderEdge, ensure_edge_capacity};
+
+    #[test]
+    fn a_graph_at_the_edge_limit_accepts_a_duplicate_edge() {
+        let edge = |after| OrderEdge {
+            before: 1,
+            after,
+            consumer: "consumer".to_owned(),
+            prerequisite: "prerequisite".to_owned(),
+            deletion: false,
+        };
+        let edges = BTreeSet::from([edge(2)]);
+        // A duplicate does not grow the graph, so exactly the limit stays
+        // valid, as `graph::validate_size` accepts it.
+        assert!(ensure_edge_capacity(&edges, &edge(2), 1).is_ok());
+        let error = ensure_edge_capacity(&edges, &edge(3), 1).expect_err("a new edge exceeds");
+        assert_eq!(error.code(), "order.resources");
+        assert!(ensure_edge_capacity(&edges, &edge(3), 2).is_ok());
     }
 }

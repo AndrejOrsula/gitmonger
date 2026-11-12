@@ -857,8 +857,6 @@ fn repeated_cochanges(
                     });
                     break 'commits;
                 }
-                observation_count = next_observation_count;
-                oid_text_byte_count = next_oid_text_byte_count;
                 let left = left.clone();
                 let right = right.clone();
                 let key = (left, right);
@@ -886,6 +884,10 @@ fn repeated_cochanges(
                         "co-change path text",
                     )?;
                 }
+                // Count the observation only once it is certain to be
+                // retained, so the statistics match the evidence.
+                observation_count = next_observation_count;
+                oid_text_byte_count = next_oid_text_byte_count;
                 let commits = candidates.entry(key).or_default();
                 commits.try_reserve(1).map_err(|_| {
                     resource(
@@ -1586,6 +1588,16 @@ mod tests {
                 .iter()
                 .any(|warning| warning.code == "churn.cochange_limit"),
             "co-change pair warning is missing",
+        )?;
+        // Only the retained observation counts: the pair that hit the limit
+        // was not recorded.
+        ensure(
+            result.observation_count == 1,
+            "statistics count an observation that was not retained",
+        )?;
+        ensure(
+            result.oid_text_byte_count == "one".len(),
+            "statistics count commit-id text that was not retained",
         )?;
         Ok(())
     }

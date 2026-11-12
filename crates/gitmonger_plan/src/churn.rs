@@ -419,7 +419,8 @@ fn validate_cochange_evidence(
             return Err(resource(
                 "churn.resources",
                 format!(
-                    "co-change observations exceed bounded limit of {MAX_COCHANGE_OBSERVATIONS}"
+                    "co-change commits for `{}` and `{}` exceed bounded limit of {MAX_HISTORY_COMMITS}",
+                    pair.left, pair.right
                 ),
             ));
         }
@@ -770,6 +771,55 @@ mod tests {
     use gitmonger_fixtures::GitRepository;
 
     use super::{churn, seed_messages};
+
+    #[test]
+    fn oversized_cochange_pair_names_the_limit_it_exceeds() {
+        use gitmonger_vcs::churn::{
+            ChangedPaths, ChurnBounds, ChurnStats, CoChange, MAX_HISTORY_COMMITS,
+        };
+
+        let evidence = ChangedPaths {
+            base: String::new(),
+            target: String::new(),
+            paths: Vec::new(),
+            history: Vec::new(),
+            cochanges: vec![CoChange {
+                left: "a".to_owned(),
+                right: "b".to_owned(),
+                commits: vec!["commit".to_owned(); MAX_HISTORY_COMMITS + 1],
+            }],
+            warnings: Vec::new(),
+            bounds: ChurnBounds::default(),
+            stats: ChurnStats {
+                changed_path_count: 0,
+                historical_commit_count: 0,
+                historical_commit_examined_count: 0,
+                cochange_pair_count: 0,
+                repeated_cochange_pair_count: 0,
+                cochange_observation_count: 0,
+                cochange_oid_text_byte_count: 0,
+                blame_history_byte_count: 0,
+                blamed_path_count: 0,
+                base_origin_count: 0,
+                source_byte_count: 0,
+                history_tree_byte_count: 0,
+                history_tree_visit_count: 0,
+                path_text_byte_count: 0,
+            },
+        };
+        let mut path_text_bytes = 0;
+        let error = super::validate_cochange_evidence(
+            &evidence,
+            &std::collections::BTreeMap::new(),
+            &mut path_text_bytes,
+        )
+        .expect_err("a pair with more commits than the history bound is refused");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("limit of {MAX_HISTORY_COMMITS}")),
+            "{message}"
+        );
+    }
 
     fn ensure(condition: bool, message: &str) -> Result<(), Box<dyn StdError>> {
         if condition {

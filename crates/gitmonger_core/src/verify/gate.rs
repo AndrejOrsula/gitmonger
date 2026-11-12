@@ -53,9 +53,7 @@ pub(super) fn gate_commits<B: VcsBackend>(
         &report.head,
         &report.base,
         0,
-    )
-    .ok()
-    .flatten()
+    )?
     .and_then(|receipt| receipt.plan)
     .map(|plan| plan.units.len());
     commits.push(GateCommit {

@@ -302,6 +302,80 @@ mod tests {
     }
 
     #[test]
+    fn gate_commits_reports_a_failed_reparent_receipt_lookup() {
+        // `ChainBackend` cannot list references, so the receipt lookup fails.
+        // Labelling the commits as unit stages regardless would hide that.
+        let (backend, head) = linear_chain(1);
+        let report = VerifyReport {
+            gate: None,
+            findings: Vec::new(),
+            summary: Summary {
+                units: 0,
+                paths: 0,
+                assigned: 0,
+            },
+            base: "base".to_owned(),
+            head: head.oid.clone(),
+            against: head.oid,
+            tree: "tree".to_owned(),
+            commits: Vec::new(),
+            matches: true,
+        };
+        let error = super::gate::gate_commits(&backend, &report)
+            .expect_err("a failed receipt lookup must not be ignored");
+        assert_eq!(error.code(), "repo.unsupported");
+    }
+
+    #[test]
+    fn reparent_output_without_a_split_head_is_reported_once() {
+        // The output range is empty although the captured plan has one
+        // split unit, so no commit can be the split-prefix head.
+        let (backend, base) = linear_chain(1);
+        let snapshot = gitmonger_vcs::Snapshot {
+            head: None,
+            branch: None,
+            target: "target".to_owned(),
+            base: "base".to_owned(),
+            range: None,
+            descendants: None,
+            target_tree: "tree".to_owned(),
+            base_tree: "tree".to_owned(),
+            parent_count: 1,
+            target_parent: None,
+            dirty: false,
+            changes: Vec::new(),
+            renames: Vec::new(),
+            subjects: Vec::new(),
+        };
+        let inputs = super::VerifyInputs {
+            base,
+            head_oid: "head".to_owned(),
+            head_tree: "tree".to_owned(),
+            against_oid: "against".to_owned(),
+            against_tree: "tree".to_owned(),
+            records: Vec::new(),
+            retained_commit_bytes: 0,
+            snapshot: snapshot.clone(),
+        };
+        let mut findings = Vec::new();
+        let audited = super::reparent::audit_reparent_outputs(
+            &backend,
+            &inputs,
+            &snapshot,
+            1,
+            &super::SourceSuffix { oids: Vec::new() },
+            &VerifyOptions::default(),
+            &mut findings,
+        );
+        assert!(audited.is_ok(), "audit of an empty output failed");
+        let missing_head = findings
+            .iter()
+            .filter(|finding| finding.message == "reparent output has no split-prefix head")
+            .count();
+        assert_eq!(missing_head, 1, "{findings:?}");
+    }
+
+    #[test]
     fn linear_range_enforces_the_combined_output_commit_limit() {
         let (backend, head) = linear_chain(MAX_OUTPUT_COMMITS);
         let bounded = linear_range(&backend, "base..head", "base", head, 0)
