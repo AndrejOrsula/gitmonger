@@ -487,10 +487,13 @@ mod tests {
             Err(error) => panic!("multi-hunk diff failed: {error}"),
         };
         assert_eq!(hunks.records.len(), 3);
-        let out_of_order = hunks.reconstruct(&set(&[3, 1]));
-        let in_order = hunks.reconstruct(&set(&[1, 3]));
-        assert_eq!(out_of_order, in_order);
-        assert_eq!(out_of_order, Ok(b"A\nb\nc\nd\nE\nf\n".to_vec()));
+        // A selection is a set, so it has no order to get wrong; what can go
+        // wrong is which hunks a subset applies.
+        let reconstruct = |indices: &[usize]| hunks.reconstruct(&set(indices));
+        assert_eq!(reconstruct(&[1]), Ok(b"A\nb\nc\nd\ne\nf\n".to_vec()));
+        assert_eq!(reconstruct(&[3]), Ok(b"a\nb\nc\nd\nE\nf\n".to_vec()));
+        assert_eq!(reconstruct(&[3, 1]), Ok(b"A\nb\nc\nd\nE\nf\n".to_vec()));
+        assert_eq!(reconstruct(&[2, 3]), Ok(b"a\nb\nC\nd\nE\nf\n".to_vec()));
     }
 
     #[test]

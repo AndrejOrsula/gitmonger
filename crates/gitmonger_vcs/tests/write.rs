@@ -176,11 +176,28 @@ fn unsigned_overlay_and_persistent_writes_match_target_tree() {
             .oid;
         assert_eq!(memory.read_blob(&changed_blob)?, b"target\n");
 
+        // The full selection rebuilds the fixture's existing target tree, so
+        // finding that tree proves nothing. A partial selection gives a tree
+        // no commit holds: absent after the memory build, present after the
+        // persistent one.
+        let partial = ["added.txt".to_owned()];
+        let exists = |tree: &str| {
+            repository
+                .git(&["cat-file", "-e", &format!("{tree}^{{tree}}")])
+                .is_ok()
+        };
+        let memory_partial = memory.build_tree(&base_tree, &target_tree, &partial)?;
+        assert!(!exists(&memory_partial), "memory storage wrote a tree");
+
         let mut persistent = Writer::open(repository.path(), Storage::Persistent)?;
         let persistent_tree = persistent.build_tree(&base_tree, &target_tree, &paths)?;
         assert_eq!(persistent_tree, target_tree);
-        let persisted = repository.git(&["cat-file", "-e", &format!("{persistent_tree}^{{tree}}")]);
-        assert!(persisted.is_ok(), "{persisted:?}");
+        let persistent_partial = persistent.build_tree(&base_tree, &target_tree, &partial)?;
+        assert_eq!(persistent_partial, memory_partial);
+        assert!(
+            exists(&persistent_partial),
+            "persistent storage did not write the tree"
+        );
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");

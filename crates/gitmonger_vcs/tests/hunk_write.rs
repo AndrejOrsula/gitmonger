@@ -150,8 +150,12 @@ fn memory_and_persistent_hunk_trees_match_hash_oracle_without_refs_or_index_writ
         let original_head = repository.head_oid()?;
         let original_index = fs::read(repository.path().join(".git/index"))?;
 
+        // The Git oracle writes its tree and blobs, so it runs in a twin of
+        // the fixture: the repository under test must receive the expected
+        // objects from the persistent writer alone.
+        let (oracle_repository, _, _) = fixture_with_hunk_changes()?;
         let expected = oracle_tree(
-            &repository,
+            &oracle_repository,
             &base_tree,
             &[
                 ("added.txt", 0o100_644, b"target addition\n"),
@@ -159,19 +163,23 @@ fn memory_and_persistent_hunk_trees_match_hash_oracle_without_refs_or_index_writ
             ],
             &[],
         )?;
+        let object = format!("{expected}^{{tree}}");
 
         let mut memory = Writer::open(repository.path(), Storage::Memory)?;
         let memory_tree = memory.build_tree_with_hunks(&base_tree, &target_tree, &paths, &hunks)?;
         assert_eq!(memory_tree, expected);
-        let (_, memory_blob) = tree_entry(&repository, &memory_tree, "src/lib.rs")?
+        let (_, memory_blob) = tree_entry(&oracle_repository, &expected, "src/lib.rs")?
             .ok_or("memory hunk blob missing")?;
         assert_eq!(memory.read_blob(&memory_blob)?, first);
+        assert!(
+            repository.git(&["cat-file", "-e", &object]).is_err(),
+            "the expected tree exists before the persistent write"
+        );
 
         let mut persistent = Writer::open(repository.path(), Storage::Persistent)?;
         let persistent_tree =
             persistent.build_tree_with_hunks(&base_tree, &target_tree, &paths, &hunks)?;
         assert_eq!(persistent_tree, expected);
-        let object = format!("{persistent_tree}^{{tree}}");
         repository.git(&["cat-file", "-e", &object])?;
         assert_eq!(repository.head_oid()?, original_head);
         assert_eq!(
