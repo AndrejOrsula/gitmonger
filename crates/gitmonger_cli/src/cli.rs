@@ -209,7 +209,7 @@ pub enum Command {
         /// Preview or remove old backup and run refs.
         #[arg(long)]
         prune: bool,
-        /// Number of newest slots to keep per branch.
+        /// Number of newest slots, and of newest completed backup/run pairs, to keep per branch.
         #[arg(long, default_value_t = 3)]
         keep: usize,
         /// Remove the selected refs.

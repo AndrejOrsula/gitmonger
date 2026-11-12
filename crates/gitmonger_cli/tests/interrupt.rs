@@ -85,6 +85,14 @@ paths = ["src/second.rs"]
             .current_dir(repository)
             .args(args)
             .output()?;
+        if !output.status.success() {
+            return Err(format!(
+                "git {args:?} failed with {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+            .into());
+        }
         Ok(String::from_utf8(output.stdout)?)
     }
 

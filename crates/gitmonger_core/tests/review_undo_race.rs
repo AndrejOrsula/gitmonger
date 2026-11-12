@@ -122,11 +122,14 @@ fn run_wrapped_child(test_name: &str, target: &str) -> Result {
         .env(REAL_GIT_ENV, real_git)
         .env("PATH", path)
         .output()?;
-    if output.status.success() {
+    // A filter that matches nothing also exits 0, so require the line that
+    // shows the named test ran.
+    let ran = format!("test {test_name} ... ok");
+    if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&ran) {
         return Ok(());
     }
     Err(format!(
-        "wrapped undo child failed with {}\nstdout:\n{}\nstderr:\n{}",
+        "wrapped undo child failed or did not run with {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),

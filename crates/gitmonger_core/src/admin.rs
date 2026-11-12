@@ -50,7 +50,7 @@ mod tests {
         SignMode, Signature, Snapshot, Storage, TreeEntry, VcsBackend, Writer,
     };
 
-    use super::prune::selected_ref_index;
+    use super::prune::{select_prune, selected_ref_index};
     use super::{
         BackupKind, SlotRef, append_orphan_findings, group_slots, orphan_count, parse_slot_ref,
     };
@@ -228,6 +228,52 @@ mod tests {
         );
         assert_eq!(orphan_count(&group_slots(&entries[1..2])), 1);
         assert_eq!(orphan_count(&group_slots(&[])), 0);
+    }
+
+    #[test]
+    fn prune_retention_spares_completed_pairs_behind_failed_runs() {
+        let slot = |slot, kind| SlotRef {
+            name: format!("refs/gitmonger/{kind:?}/main/{slot}"),
+            oid: "abc".to_owned(),
+            branch: "main".to_owned(),
+            slot,
+            kind,
+        };
+        let select = |entries: &[SlotRef], keep| {
+            let valid = entries.iter().map(|entry| entry.name.clone()).collect();
+            select_prune(&group_slots(entries), keep, &valid)
+        };
+
+        // One completed apply followed by three failed ones: the only pair
+        // that `undo` can restore is older than the newest three slots.
+        let failed_after_completed = [
+            slot(1, BackupKind::Backup),
+            slot(1, BackupKind::Run),
+            slot(2, BackupKind::Run),
+            slot(3, BackupKind::Run),
+            slot(4, BackupKind::Run),
+        ];
+        assert_eq!(select(&failed_after_completed, 3), Vec::<String>::new());
+
+        // Retention still prunes: the newest slot and the newest completed
+        // pair stay, the older pair and the older failed run go.
+        let mixed = [
+            slot(1, BackupKind::Backup),
+            slot(1, BackupKind::Run),
+            slot(2, BackupKind::Backup),
+            slot(2, BackupKind::Run),
+            slot(3, BackupKind::Run),
+            slot(4, BackupKind::Run),
+        ];
+        assert_eq!(
+            select(&mixed, 1),
+            [
+                "refs/gitmonger/Backup/main/1",
+                "refs/gitmonger/Run/main/1",
+                "refs/gitmonger/Run/main/3",
+            ]
+        );
+        assert_eq!(select(&mixed, 0).len(), mixed.len());
     }
 
     #[test]

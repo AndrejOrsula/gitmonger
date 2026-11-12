@@ -152,7 +152,7 @@ restore that backup.
 | `apply <plan>` | Preview the split; `--apply` publishes it after verification. |
 | `verify <base>..<head> --against <commit>` | Audit a series' tree, changed-path coverage, signatures and saved-plan drift; an explicit gate is optional. `--allow-unsigned` warns on unsigned commits. |
 | `undo` | Preview restoration of the newest completed run. |
-| `backups [--prune] [--keep N]` | List recovery refs or preview pruning; `--prune --apply` deletes. Default retention is three slots per branch. |
+| `backups [--prune] [--keep N]` | List recovery refs or preview pruning; `--prune --apply` deletes. Default retention is three slots and three completed pairs per branch. |
 | `unlock` | Inspect the operation lock; `--apply` removes it only when its owner has provably exited. |
 
 ### Optional integrations
@@ -483,15 +483,29 @@ is part of the fingerprint, so notes recorded with another value are misses.
 On Unix, `SIGINT`, `SIGTERM` and `SIGHUP` are managed. A signal during the last gate still
 fails the session, so the series is not published. A second signal, or a first one outside
 those phases, exits at once like the default action and can leave the
-recovery state described below. `gate.restored == true` means the gate checkout
+recovery state described below.
+
+Git subprocesses are bounded in output, not in time. Gitmonger sets no
+deadline on a Git call, because a signer prompt or a large repository can
+take a legitimate human-scale time, so a call that waits, such as
+`git commit-tree -S` on a signer that prompts, waits until it finishes. Each
+Git call runs in its own process group and an interrupt does not stop it: the
+signal ends gitmonger as described above, and a Git process that is still
+waiting can outlive it. End such a process by its process id, then inspect
+the recovery state.
+
+`gate.restored == true` means the gate checkout
 was restored; it does not mean undo ran or was applied. Successful
 `undo --apply` instead reports `applied == true` in its undo result.
 
 Undo requires a clean working copy, a completed run with matching backup and
 provenance, and a branch still naming that run. Inspect its preview before
 `undo --apply`. `backups --prune` previews; `backups --prune --apply` deletes
-selected refs. `backups --apply` alone is a usage error; `--keep 0` selects all
-matching slots.
+selected refs. Per branch, pruning keeps the newest `--keep` slots and also the
+newest `--keep` completed backup/run pairs, so run-only slots left by failed
+applies cannot push the pair that `undo` restores out of retention.
+`backups --apply` alone is a usage error; `--keep 0` selects all matching
+slots.
 
 Administrative refs are read at most 4,096 per prefix, symbolic refs
 included. `undo` and `backups` read `refs/gitmonger/backup/`,
