@@ -6,7 +6,7 @@ use crate::{absorb, links};
 
 /// Run development commands, including schema regeneration, drift and link
 /// checks.
-#[must_use]
+#[must_use = "return the development command's exit status to the caller"]
 pub fn run() -> ExitCode {
     run_with(std::env::args_os().skip(1))
 }
@@ -15,7 +15,7 @@ pub fn run() -> ExitCode {
 ///
 /// A missing or unknown subcommand prints every usage line and fails, so a CI
 /// step with a typo cannot pass.
-#[must_use]
+#[must_use = "check the exit status or return it to the caller"]
 pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     const SCHEMA_USAGE: &str = "Usage: cargo dev schema [--check]";
     const ABSORB_USAGE: &str = "Usage: cargo dev absorb-smoke [EXECUTABLE]";

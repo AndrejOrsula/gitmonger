@@ -9,8 +9,8 @@ use thiserror::Error as ThisError;
 use crate::limits::{
     MAX_DESCENDANT_COMMITS, MAX_DESCENDANT_OBJECT_BYTES, MAX_INSPECT_OBJECT_BYTES,
     MAX_RANGE_COMMITS, MAX_RANGE_IDENTITY_BYTES, MAX_RANGE_MESSAGE_BYTES,
-    MAX_RANGE_MESSAGE_TOTAL_BYTES, MAX_SAMPLED_SUBJECT_BYTES, MAX_SAMPLED_SUBJECTS, MAX_TAG_DEPTH,
-    TREE_DIFF_BOUNDS,
+    MAX_RANGE_MESSAGE_TOTAL_BYTES, MAX_RENAME_COMPARISONS, MAX_SAMPLED_SUBJECT_BYTES,
+    MAX_SAMPLED_SUBJECTS, MAX_TAG_DEPTH, TREE_DIFF_BOUNDS,
 };
 use crate::revision::check_revision_cost;
 
@@ -19,6 +19,53 @@ struct TreeChanges {
     entries: Vec<ChangedEntry>,
     renames: Vec<(String, String)>,
 }
+
+#[derive(Default)]
+struct ExactTreeChanges {
+    entries: Vec<ChangedEntry>,
+    renames: Vec<(String, String)>,
+    sources: Vec<SimilarityCandidate>,
+    destinations: Vec<SimilarityCandidate>,
+    path_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct SimilarityCandidate {
+    oid: gix::ObjectId,
+    mode: gix::object::tree::EntryMode,
+    entry_index: usize,
+    relation: Option<gix::diff::tree::visit::Relation>,
+}
+
+impl SimilarityCandidate {
+    fn accepts_rename(self) -> bool {
+        self.oid != gix::ObjectId::empty_blob(self.oid.kind())
+            || matches!(
+                self.relation,
+                Some(gix::diff::tree::visit::Relation::ChildOfParent(_))
+            )
+    }
+}
+
+#[derive(Default)]
+struct DirectoryCandidates {
+    parents: Vec<DirectoryCandidate>,
+    tree_ids: std::collections::HashMap<gix::ObjectId, usize>,
+}
+
+struct DirectoryCandidate {
+    oid: gix::ObjectId,
+    path: Vec<u8>,
+    relation_id: gix::diff::tree::visit::ChangeId,
+}
+
+struct ExactDirectoryRename {
+    source: String,
+    destination: String,
+}
+
+type DirectoryMoves =
+    std::collections::HashMap<gix::diff::tree::visit::ChangeId, ExactDirectoryRename>;
 
 /// A read-only Git repository backend.
 #[derive(Debug)]
@@ -699,105 +746,16 @@ impl GitBackend {
             .map_err(|source| Error::Diff {
                 message: format!("could not prepare the tree comparison: {source}"),
             })?;
-        // Larger blobs are treated as binary, so they pair as renames only by
-        // identity and are never loaded for similarity.
-        let threshold = &mut cache.filter.options.large_file_threshold_bytes;
-        if *threshold == 0 || *threshold > bounds.object_bytes {
-            *threshold = bounds.object_bytes;
-        }
-        // Rename tracking buffers every addition and deletion with its path
-        // before any callback runs, so a first pass without it bounds the
-        // changed path text before that buffer exists.
-        // Both passes use the same counters: otherwise the nominal total
-        // budget could be spent once during the preflight and again while
-        // retaining the final changes.
+        // Bound all changed paths before retaining rename candidates. Charge
+        // both walks against the same object-read and tree-entry budgets.
         let objects = BoundedObjects::new(&self.repository.objects, bounds);
-        let mut base_buffer = Vec::new();
-        let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
-        let mut target_buffer = Vec::new();
-        let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
-        let mut path_bytes = 0_usize;
-        let mut exceeded = false;
-        let outcome = gix::diff::tree_with_rewrites(
-            base_tree,
-            target_tree,
-            &mut cache,
-            &mut gix::diff::tree::State::default(),
-            &objects,
-            |change| {
-                if let Some(bytes) = path_bytes
-                    .checked_add(change.location().len())
-                    .filter(|bytes| *bytes <= bounds.path_bytes)
-                {
-                    path_bytes = bytes;
-                    Ok(std::ops::ControlFlow::Continue(()))
-                } else {
-                    exceeded = true;
-                    Ok(std::ops::ControlFlow::Break(()))
-                }
-            },
-            gix::diff::Options::default().into(),
-        );
+        let mut changes = collect_tree_changes(base_tree_id, target_tree_id, &mut cache, &objects)?;
+        let scored = append_bounded_similarity_renames(&mut changes, &objects, &mut cache);
         if let Some(message) = objects.exhausted.take() {
             return Err(Error::Resources { message });
         }
-        if exceeded {
-            return Err(path_text_exceeded("changed paths", bounds));
-        }
-        outcome.map_err(|source| Error::Diff {
-            message: format!("could not compare base and target trees: {source}"),
-        })?;
-
-        let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
-        let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
-        let options =
-            gix::diff::Options::default().with_rewrites(Some(gix::diff::Rewrites::default()));
-
-        let mut entries = Vec::new();
-        let mut renames = Vec::new();
-        let mut path_bytes = 0_usize;
-        let mut failure = None;
-        let outcome = gix::diff::tree_with_rewrites(
-            base_tree,
-            target_tree,
-            &mut cache,
-            &mut gix::diff::tree::State::default(),
-            &objects,
-            |change| {
-                let retained = append_tree_change(change.into_owned(), &mut entries, &mut renames)
-                    .and_then(|added| {
-                        path_bytes = path_bytes
-                            .checked_add(added)
-                            .filter(|bytes| *bytes <= bounds.path_bytes)
-                            .ok_or_else(|| {
-                                path_text_exceeded("retained changes and renames", bounds)
-                            })?;
-                        Ok(())
-                    });
-                Ok(match retained {
-                    Ok(()) => std::ops::ControlFlow::Continue(()),
-                    Err(error) => {
-                        failure = Some(error);
-                        std::ops::ControlFlow::Break(())
-                    }
-                })
-            },
-            options.into(),
-        );
-        if let Some(message) = objects.exhausted.take() {
-            return Err(Error::Resources { message });
-        }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        outcome.map_err(|source| Error::Diff {
-            message: format!("could not compare base and target trees: {source}"),
-        })?;
-
-        entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        renames.sort_unstable();
-        renames.dedup();
-        Ok(TreeChanges { entries, renames })
+        scored?;
+        Ok(finish_tree_changes(changes.entries, changes.renames))
     }
 
     fn subjects(&self, target_id: gix::ObjectId) -> Result<Vec<String>, Error> {
@@ -897,6 +855,647 @@ fn path_text_exceeded(text: &str, bounds: TreeDiffBounds) -> Error {
     Error::Resources {
         message: format!("{text} exceed {} bytes of path text", bounds.path_bytes),
     }
+}
+
+fn can_score_renames(sources: usize, destinations: usize) -> bool {
+    (1..=MAX_RENAME_COMPARISONS).contains(&sources.saturating_mul(destinations))
+}
+
+fn finish_tree_changes(
+    mut entries: Vec<ChangedEntry>,
+    mut renames: Vec<(String, String)>,
+) -> TreeChanges {
+    entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    renames.sort_unstable();
+    renames.dedup();
+    TreeChanges { entries, renames }
+}
+
+#[derive(Clone, Copy)]
+struct RenameBlob<'a> {
+    oid: gix::ObjectId,
+    mode: gix::object::tree::EntryMode,
+    path: &'a str,
+}
+
+fn append_bounded_similarity_renames(
+    changes: &mut ExactTreeChanges,
+    objects: &BoundedObjects<'_>,
+    cache: &mut gix::diff::blob::Platform,
+) -> Result<(), Error> {
+    if changes.sources.is_empty() || changes.destinations.is_empty() {
+        return Ok(());
+    }
+
+    let mut sources = bounded_rename_blobs(&changes.sources, &changes.entries, objects)?;
+    let destinations = bounded_rename_blobs(&changes.destinations, &changes.entries, objects)?;
+    for destination in destinations {
+        let Some(source) = best_rename_source(&sources, destination, cache, objects)? else {
+            continue;
+        };
+        retain_rename(
+            &mut changes.renames,
+            &mut changes.path_bytes,
+            source.path,
+            destination.path,
+            objects.bounds,
+        )?;
+        sources.retain(|candidate| candidate.path != source.path);
+    }
+    Ok(())
+}
+
+fn retain_rename(
+    renames: &mut Vec<(String, String)>,
+    path_bytes: &mut usize,
+    source: &str,
+    destination: &str,
+    bounds: TreeDiffBounds,
+) -> Result<(), Error> {
+    let total = path_bytes
+        .checked_add(source.len())
+        .and_then(|bytes| bytes.checked_add(destination.len()))
+        .filter(|bytes| *bytes <= bounds.path_bytes)
+        .ok_or_else(|| path_text_exceeded("retained changes and renames", bounds))?;
+    renames.try_reserve(1).map_err(|error| Error::Resources {
+        message: format!("cannot allocate base-to-target renames: {error}"),
+    })?;
+    renames.push((source.to_owned(), destination.to_owned()));
+    *path_bytes = total;
+    Ok(())
+}
+
+fn candidate_path<'a>(
+    entries: &'a [ChangedEntry],
+    candidate: &SimilarityCandidate,
+) -> Result<&'a str, Error> {
+    entries
+        .get(candidate.entry_index)
+        .map(|entry| entry.path.as_str())
+        .ok_or_else(|| Error::Diff {
+            message: format!(
+                "missing changed path for rename candidate `{}`",
+                candidate.oid
+            ),
+        })
+}
+
+fn bounded_rename_blobs<'a>(
+    candidates: &[SimilarityCandidate],
+    entries: &'a [ChangedEntry],
+    objects: &BoundedObjects<'_>,
+) -> Result<Vec<RenameBlob<'a>>, Error> {
+    let mut blobs = Vec::new();
+    blobs
+        .try_reserve(candidates.len())
+        .map_err(|error| Error::Resources {
+            message: format!("cannot allocate rename candidates: {error}"),
+        })?;
+    for candidate in candidates {
+        let oid = candidate.oid;
+        let header = gix::objs::FindHeader::try_header(objects, &oid)
+            .map_err(|error| Error::Diff {
+                message: format!("could not read blob header `{oid}` for rename scoring: {error}"),
+            })?
+            .ok_or_else(|| Error::Diff {
+                message: format!("could not find blob `{oid}` for rename scoring"),
+            })?;
+        if header.kind != gix::objs::Kind::Blob {
+            return Err(Error::Diff {
+                message: format!("expected blob `{oid}` for rename scoring"),
+            });
+        }
+        if header.size <= objects.bounds.object_bytes {
+            blobs.push(RenameBlob {
+                oid,
+                mode: candidate.mode,
+                path: candidate_path(entries, candidate)?,
+            });
+        }
+    }
+    blobs.sort_unstable_by_key(|blob| (blob.oid, blob.path));
+    Ok(blobs)
+}
+
+fn best_rename_source<'a>(
+    sources: &[RenameBlob<'a>],
+    destination: RenameBlob<'_>,
+    cache: &mut gix::diff::blob::Platform,
+    objects: &BoundedObjects<'_>,
+) -> Result<Option<RenameBlob<'a>>, Error> {
+    let mut best: Option<((f32, bool), RenameBlob<'a>)> = None;
+    for &source in sources {
+        let Some(score) =
+            similarity_score(cache, objects, source, destination)?.filter(|score| *score >= 0.5)
+        else {
+            continue;
+        };
+        let same_name =
+            git_basename(source.path.as_bytes()) == git_basename(destination.path.as_bytes());
+        let rank = (score, same_name);
+        if best.is_none_or(|(best_rank, _)| rank > best_rank) {
+            best = Some((rank, source));
+        }
+    }
+    Ok(best.map(|(_, source)| source))
+}
+
+fn similarity_score(
+    cache: &mut gix::diff::blob::Platform,
+    objects: &BoundedObjects<'_>,
+    source: RenameBlob<'_>,
+    destination: RenameBlob<'_>,
+) -> Result<Option<f32>, Error> {
+    use gix::diff::blob::{
+        ResourceKind,
+        platform::prepare_diff::{Operation, TextChange},
+    };
+
+    for (blob, side) in [
+        (source, ResourceKind::OldOrSource),
+        (destination, ResourceKind::NewOrDestination),
+    ] {
+        cache
+            .set_resource(
+                Some(blob.oid),
+                blob.mode.kind(),
+                gix::bstr::BStr::new(blob.path),
+                side,
+                objects,
+            )
+            .map_err(|error| Error::Diff {
+                message: format!(
+                    "could not prepare `{}` for rename scoring: {error}",
+                    blob.path
+                ),
+            })?;
+    }
+    let prepared = cache.prepare_diff().map_err(|error| Error::Diff {
+        message: format!("could not compare rename candidates: {error}"),
+    })?;
+    match prepared.operation {
+        Operation::SourceOrDestinationIsBinary => Ok(None),
+        Operation::ExternalCommand { .. } => Err(Error::Diff {
+            message: "external diff is unsupported for rename scoring".to_owned(),
+        }),
+        Operation::InternalDiff {
+            algorithm,
+            change: TextChange::Modification(pair),
+        } => crate::diff::line_similarity(
+            pair.before().as_slice(),
+            pair.after().as_slice(),
+            algorithm,
+        )
+        .map(Some)
+        .map_err(|message| Error::Resources { message }),
+        Operation::NeitherExists | Operation::InternalDiff { .. } => Err(Error::Diff {
+            message: "missing source or destination blob for rename scoring".to_owned(),
+        }),
+    }
+}
+
+fn visit_raw_changes<'a>(
+    base_tree: gix::objs::TreeRefIter<'a>,
+    target_tree: gix::objs::TreeRefIter<'a>,
+    cache: &mut gix::diff::blob::Platform,
+    objects: &BoundedObjects<'_>,
+    mut visit: impl FnMut(gix::diff::tree_with_rewrites::ChangeRef<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut failure = None;
+    let outcome = gix::diff::tree_with_rewrites(
+        base_tree,
+        target_tree,
+        cache,
+        &mut gix::diff::tree::State::default(),
+        objects,
+        |change| {
+            Ok(match visit(change) {
+                Ok(()) => std::ops::ControlFlow::Continue(()),
+                Err(error) => {
+                    failure = Some(error);
+                    std::ops::ControlFlow::Break(())
+                }
+            })
+        },
+        gix::diff::Options::default().into(),
+    );
+    if let Some(message) = objects.exhausted.take() {
+        return Err(Error::Resources { message });
+    }
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    outcome.map(|_| ()).map_err(|source| Error::Diff {
+        message: format!("could not compare base and target trees: {source}"),
+    })
+}
+
+impl DirectoryCandidates {
+    fn record(
+        &mut self,
+        change: &gix::diff::tree_with_rewrites::ChangeRef<'_>,
+    ) -> Result<(), Error> {
+        use gix::diff::tree::visit::Relation;
+        let (mode, oid) = change.entry_mode_and_id();
+        if !mode.is_tree() {
+            return Ok(());
+        }
+        let Some(relation) = change.relation() else {
+            return Ok(());
+        };
+        self.tree_ids
+            .try_reserve(1)
+            .map_err(|error| Error::Resources {
+                message: format!("cannot allocate directory identities: {error}"),
+            })?;
+        *self.tree_ids.entry(oid.to_owned()).or_default() += 1;
+        if let Relation::Parent(relation_id) = relation {
+            self.parents
+                .try_reserve(1)
+                .map_err(|error| Error::Resources {
+                    message: format!("cannot allocate exact directory candidates: {error}"),
+                })?;
+            let location = change.location();
+            let mut path = Vec::new();
+            path.try_reserve(location.len())
+                .map_err(|error| Error::Resources {
+                    message: format!("cannot allocate exact directory path: {error}"),
+                })?;
+            path.extend_from_slice(location);
+            self.parents.push(DirectoryCandidate {
+                oid: oid.to_owned(),
+                path,
+                relation_id,
+            });
+        }
+        Ok(())
+    }
+
+    /// An exact tree match consumes one occurrence on either side. The v1
+    /// limit counts the unpaired directories, including nested ones.
+    fn unmatched_against(&self, other: &Self) -> usize {
+        self.tree_ids
+            .iter()
+            .map(|(oid, count)| {
+                count.saturating_sub(other.tree_ids.get(oid).copied().unwrap_or_default())
+            })
+            .sum()
+    }
+}
+
+fn git_basename(path: &[u8]) -> &[u8] {
+    path.rsplit(|byte| *byte == b'/').next().unwrap_or(path)
+}
+
+type ExactKey<'a> = (
+    gix::ObjectId,
+    gix::object::tree::EntryKind,
+    Option<&'a [u8]>,
+    &'a [u8],
+);
+
+/// Available sources for a tree or leaf rename. The preflight bounds the
+/// number and total path bytes of inputs. Both keys borrow the same path.
+struct ExactSources<'a, T> {
+    available: std::collections::BTreeMap<ExactKey<'a>, (&'a [u8], T)>,
+}
+
+impl<'a, T: Copy> ExactSources<'a, T> {
+    fn new() -> Self {
+        Self {
+            available: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        oid: gix::ObjectId,
+        kind: gix::object::tree::EntryKind,
+        path: &'a [u8],
+        value: T,
+    ) {
+        let kind = compatible_rename_kind(kind);
+        for name in [None, Some(git_basename(path))] {
+            self.available
+                .insert((oid, kind, name, path), (path, value));
+        }
+    }
+
+    fn take_exact(
+        &mut self,
+        oid: gix::ObjectId,
+        kind: gix::object::tree::EntryKind,
+        expected: &[u8],
+    ) -> Option<T> {
+        let kind = compatible_rename_kind(kind);
+        let (path, value) = self.available.get(&(oid, kind, None, expected)).copied()?;
+        self.available.remove(&(oid, kind, None, path));
+        self.available
+            .remove(&(oid, kind, Some(git_basename(path)), path));
+        Some(value)
+    }
+
+    fn take(
+        &mut self,
+        oid: gix::ObjectId,
+        kind: gix::object::tree::EntryKind,
+        destination: &[u8],
+    ) -> Option<T> {
+        let kind = compatible_rename_kind(kind);
+        let find = |name| {
+            self.available
+                .range((oid, kind, name, &[][..])..)
+                .next()
+                .filter(|((id, candidate_kind, basename, _), _)| {
+                    (*id, *candidate_kind, *basename) == (oid, kind, name)
+                })
+                .map(|(_, (path, _))| *path)
+        };
+        let selected = find(Some(git_basename(destination))).or_else(|| find(None))?;
+        self.take_exact(oid, kind, selected)
+    }
+}
+
+fn compatible_rename_kind(kind: gix::object::tree::EntryKind) -> gix::object::tree::EntryKind {
+    use gix::object::tree::EntryKind;
+    match kind {
+        EntryKind::BlobExecutable => EntryKind::Blob,
+        other => other,
+    }
+}
+
+fn pair_exact_directories(
+    sources: &[DirectoryCandidate],
+    destinations: &mut [DirectoryCandidate],
+) -> Result<DirectoryMoves, Error> {
+    let kind = gix::object::tree::EntryKind::Tree;
+    let mut available = ExactSources::new();
+    for source in sources {
+        available.insert(source.oid, kind, &source.path, source);
+    }
+    destinations.sort_unstable_by(|left, right| {
+        left.oid
+            .cmp(&right.oid)
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    let mut moves = DirectoryMoves::new();
+    moves
+        .try_reserve(sources.len().min(destinations.len()))
+        .map_err(|error| Error::Resources {
+            message: format!("cannot allocate exact directory matches: {error}"),
+        })?;
+    for destination in destinations {
+        if let Some(source) = available.take(destination.oid, kind, &destination.path) {
+            moves.insert(
+                destination.relation_id,
+                ExactDirectoryRename {
+                    source: path_string(&source.path)?,
+                    destination: path_string(&destination.path)?,
+                },
+            );
+        }
+    }
+    Ok(moves)
+}
+
+fn collect_tree_changes(
+    base_tree_id: gix::ObjectId,
+    target_tree_id: gix::ObjectId,
+    cache: &mut gix::diff::blob::Platform,
+    objects: &BoundedObjects<'_>,
+) -> Result<ExactTreeChanges, Error> {
+    let bounds = objects.bounds;
+    let mut base_buffer = Vec::new();
+    let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
+    let mut target_buffer = Vec::new();
+    let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
+    let mut path_bytes = 0usize;
+    visit_raw_changes(base_tree, target_tree, cache, objects, |change| {
+        path_bytes = path_bytes
+            .checked_add(change.location().len())
+            .filter(|bytes| *bytes <= bounds.path_bytes)
+            .ok_or_else(|| path_text_exceeded("changed paths", bounds))?;
+        Ok(())
+    })?;
+
+    let base_tree = objects.root_tree(base_tree_id, "base", &mut base_buffer)?;
+    let target_tree = objects.root_tree(target_tree_id, "target", &mut target_buffer)?;
+    collect_exact_tree_changes(base_tree, target_tree, cache, objects, bounds)
+}
+
+fn collect_exact_tree_changes<'a>(
+    base_tree: gix::objs::TreeRefIter<'a>,
+    target_tree: gix::objs::TreeRefIter<'a>,
+    cache: &mut gix::diff::blob::Platform,
+    objects: &BoundedObjects<'_>,
+    bounds: TreeDiffBounds,
+) -> Result<ExactTreeChanges, Error> {
+    let mut changes = ExactTreeChanges::default();
+    let mut old_dirs = DirectoryCandidates::default();
+    let mut new_dirs = DirectoryCandidates::default();
+    visit_raw_changes(base_tree, target_tree, cache, objects, |change| {
+        use gix::diff::tree_with_rewrites::ChangeRef;
+        match change {
+            ChangeRef::Addition { .. } => new_dirs.record(&change)?,
+            ChangeRef::Deletion { .. } => old_dirs.record(&change)?,
+            _ => {}
+        }
+        changes.retain_change(change, bounds)
+    })?;
+    let directories = pair_exact_directories(&old_dirs.parents, &mut new_dirs.parents)?;
+    match_exact_leaves(&mut changes, &directories, bounds)?;
+    changes.retain_similarity_candidates(
+        old_dirs.unmatched_against(&new_dirs),
+        new_dirs.unmatched_against(&old_dirs),
+    );
+    Ok(changes)
+}
+
+impl ExactTreeChanges {
+    fn retain_similarity_candidates(&mut self, old_dirs: usize, new_dirs: usize) {
+        if can_score_renames(
+            self.sources.len().saturating_add(old_dirs),
+            self.destinations.len().saturating_add(new_dirs),
+        ) {
+            self.sources.retain(|candidate| candidate.mode.is_blob());
+            self.destinations
+                .retain(|candidate| candidate.mode.is_blob() && candidate.accepts_rename());
+        } else {
+            self.sources.clear();
+            self.destinations.clear();
+        }
+    }
+
+    fn retain_change(
+        &mut self,
+        change: gix::diff::tree_with_rewrites::ChangeRef<'_>,
+        bounds: TreeDiffBounds,
+    ) -> Result<(), Error> {
+        use gix::diff::tree_with_rewrites::ChangeRef;
+        let (mode, oid) = change.entry_mode_and_id();
+        let candidates = match &change {
+            ChangeRef::Deletion { .. } if !mode.is_tree() => Some(&mut self.sources),
+            ChangeRef::Addition { .. } if !mode.is_tree() => Some(&mut self.destinations),
+            _ => None,
+        };
+        if let Some(candidates) = candidates {
+            candidates
+                .try_reserve(1)
+                .map_err(|error| Error::Resources {
+                    message: format!("cannot allocate rename candidates: {error}"),
+                })?;
+            candidates.push(SimilarityCandidate {
+                oid: oid.to_owned(),
+                mode,
+                entry_index: self.entries.len(),
+                relation: change.relation(),
+            });
+        }
+        let added = append_tree_change(change.into_owned(), &mut self.entries, &mut self.renames)?;
+        self.path_bytes = self
+            .path_bytes
+            .checked_add(added)
+            .filter(|bytes| *bytes <= bounds.path_bytes)
+            .ok_or_else(|| path_text_exceeded("retained changes and renames", bounds))?;
+        Ok(())
+    }
+}
+
+/// Consult a parent only when it appeared in this same raw tree walk.
+fn source_in_moved_directory<T: Copy>(
+    available: &mut ExactSources<'_, T>,
+    directories: &DirectoryMoves,
+    destination: SimilarityCandidate,
+    path: &str,
+    scratch: &mut String,
+) -> Result<Option<T>, Error> {
+    use gix::diff::tree::visit::Relation;
+    let Some(Relation::ChildOfParent(id)) = destination.relation else {
+        return Ok(None);
+    };
+    let Some(directory) = directories.get(&id) else {
+        return Ok(None);
+    };
+    let Some(suffix) = path
+        .strip_prefix(&directory.destination)
+        .filter(|suffix| suffix.starts_with('/'))
+    else {
+        return Err(Error::Diff {
+            message: format!("changed path `{path}` lies outside its directory"),
+        });
+    };
+    scratch.clear();
+    scratch
+        .try_reserve(directory.source.len().saturating_add(suffix.len()))
+        .map_err(|error| Error::Resources {
+            message: format!("cannot allocate exact source path: {error}"),
+        })?;
+    scratch.push_str(&directory.source);
+    scratch.push_str(suffix);
+    Ok(available.take_exact(destination.oid, destination.mode.kind(), scratch.as_bytes()))
+}
+
+type IndexedPath<'a> = (usize, &'a str);
+
+fn exact_leaf_sources<'a>(
+    entries: &'a [ChangedEntry],
+    sources: &[SimilarityCandidate],
+) -> Result<ExactSources<'a, IndexedPath<'a>>, Error> {
+    let mut available = ExactSources::new();
+    for source in sources {
+        let path = candidate_path(entries, source)?;
+        available.insert(
+            source.oid,
+            source.mode.kind(),
+            path.as_bytes(),
+            (source.entry_index, path),
+        );
+    }
+    Ok(available)
+}
+
+/// Reserve every matching relative path before offering the remaining
+/// destinations to the ordinary object-ID matcher.
+fn reserve_directory_leaves<'a>(
+    available: &mut ExactSources<'a, IndexedPath<'a>>,
+    directories: &DirectoryMoves,
+    entries: &'a [ChangedEntry],
+    destinations: &[SimilarityCandidate],
+    mut record: impl FnMut(IndexedPath<'a>, SimilarityCandidate, &'a str) -> Result<(), Error>,
+) -> Result<Vec<(SimilarityCandidate, &'a str)>, Error> {
+    let mut pending = Vec::new();
+    pending
+        .try_reserve(destinations.len())
+        .map_err(|error| Error::Resources {
+            message: format!("cannot allocate remaining rename destinations: {error}"),
+        })?;
+    let mut scratch = String::new();
+    for &destination in destinations {
+        let path = candidate_path(entries, &destination)?;
+        if let Some(source) =
+            source_in_moved_directory(available, directories, destination, path, &mut scratch)?
+        {
+            record(source, destination, path)?;
+        } else if destination.accepts_rename() {
+            pending.push((destination, path));
+        }
+    }
+    pending.sort_unstable_by_key(|(destination, path)| (destination.oid, *path));
+    Ok(pending)
+}
+
+fn match_exact_leaves(
+    changes: &mut ExactTreeChanges,
+    directories: &DirectoryMoves,
+    bounds: TreeDiffBounds,
+) -> Result<(), Error> {
+    let max_pairs = changes.sources.len().min(changes.destinations.len());
+    if max_pairs == 0 {
+        return Ok(());
+    }
+    let mut available = exact_leaf_sources(&changes.entries, &changes.sources)?;
+    let mut matched = std::collections::HashSet::new();
+    matched
+        .try_reserve(max_pairs.saturating_mul(2))
+        .map_err(|error| Error::Resources {
+            message: format!("cannot allocate exact rename matches: {error}"),
+        })?;
+    let mut record = |(source_index, source_path): IndexedPath<'_>,
+                      destination: SimilarityCandidate,
+                      path: &str|
+     -> Result<(), Error> {
+        retain_rename(
+            &mut changes.renames,
+            &mut changes.path_bytes,
+            source_path,
+            path,
+            bounds,
+        )?;
+        matched.insert(source_index);
+        matched.insert(destination.entry_index);
+        Ok(())
+    };
+    let pending = reserve_directory_leaves(
+        &mut available,
+        directories,
+        &changes.entries,
+        &changes.destinations,
+        &mut record,
+    )?;
+    for (destination, path) in pending {
+        if let Some(source) =
+            available.take(destination.oid, destination.mode.kind(), path.as_bytes())
+        {
+            record(source, destination, path)?;
+        }
+    }
+    changes
+        .sources
+        .retain(|candidate| !matched.contains(&candidate.entry_index));
+    changes
+        .destinations
+        .retain(|candidate| !matched.contains(&candidate.entry_index));
+    Ok(())
 }
 
 /// Retain one tree change and return the bytes of path text it added.
@@ -1319,7 +1918,8 @@ mod tests {
 
     use super::{
         GitBackend, MAX_RANGE_MESSAGE_TOTAL_BYTES, RangeSyntax, TREE_DIFF_BOUNDS, TreeChanges,
-        TreeDiffBounds, account_range_identity, append_tree_change, parse_range, range_syntax,
+        TreeDiffBounds, account_range_identity, append_tree_change, can_score_renames, parse_range,
+        range_syntax,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1419,12 +2019,25 @@ mod tests {
         Ok(())
     }
 
+    fn commit_trees(
+        repository: &GitRepository,
+        base: &str,
+        target: &str,
+    ) -> Result<(gix::ObjectId, gix::ObjectId), Box<dyn std::error::Error>> {
+        let tree = |revision: &str| -> Result<gix::ObjectId, Box<dyn std::error::Error>> {
+            Ok(gix::ObjectId::from_hex(
+                repository.tree_oid(revision)?.as_bytes(),
+            )?)
+        };
+        Ok((tree(base)?, tree(target)?))
+    }
+
     /// A flat rename with an edit, an identical rename and a modification.
     fn renamed_trees()
     -> Result<(GitRepository, gix::ObjectId, gix::ObjectId), Box<dyn std::error::Error>> {
         let repository = GitRepository::new()?;
         let mut lines = String::new();
-        for line in 0..40 {
+        for line in 0..2_000 {
             writeln!(lines, "line {line}")?;
         }
         repository.write_file("old.txt", lines.as_bytes())?;
@@ -1439,11 +2052,7 @@ mod tests {
         repository.write_file("kept.txt", b"after\n")?;
         repository.add_all()?;
         let target = repository.commit_at("target", 1_700_000_001)?;
-        let tree = |commit: &str| -> Result<gix::ObjectId, Box<dyn std::error::Error>> {
-            let id = repository.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
-            Ok(gix::ObjectId::from_hex(id.trim().as_bytes())?)
-        };
-        let (base, target) = (tree(&base)?, tree(&target)?);
+        let (base, target) = commit_trees(&repository, &base, &target)?;
         Ok((repository, base, target))
     }
 
@@ -1496,6 +2105,112 @@ mod tests {
     }
 
     #[test]
+    fn unmatched_directories_count_toward_the_saved_rename_limit() -> TestResult {
+        let repository = GitRepository::new()?;
+        let nested = "group/".repeat(30);
+        let before = format!("before/{nested}report");
+        let after = format!("after/{nested}report");
+        repository.write_file(&before, b"one\ntwo\nthree\nbefore\n")?;
+        repository.add_all()?;
+        repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file(&before)?;
+        repository.write_file(&after, b"one\ntwo\nthree\nafter\n")?;
+        repository.add_all()?;
+        repository.commit_at("changed", 1_700_000_001)?;
+
+        // Each side has one file and 31 unmatched directories. The v1
+        // comparison limit skips all 32 * 32 possible pairings.
+        let snapshot = GitBackend::open(repository.path())?.inspect("HEAD", "auto")?;
+        assert_eq!(snapshot.changes.len(), 2);
+        assert_eq!(snapshot.renames, []);
+        Ok(())
+    }
+
+    #[test]
+    fn only_empty_children_of_moved_directories_are_rename_destinations() -> TestResult {
+        let repository = GitRepository::new()?;
+        repository.write_file("root-old", b"")?;
+        repository.write_file("before/empty", b"")?;
+        repository.write_file("before/anchor", b"old\n")?;
+        repository.add_all()?;
+        repository.commit_at("base", 1_700_000_000)?;
+        for path in ["root-old", "before/empty", "before/anchor"] {
+            repository.remove_file(path)?;
+        }
+        repository.write_file("root-new", b"")?;
+        repository.write_file("after/empty", b"")?;
+        repository.write_file("after/anchor", b"new\n")?;
+        repository.add_all()?;
+        repository.commit_at("changed", 1_700_000_001)?;
+
+        let snapshot = GitBackend::open(repository.path())?.inspect("HEAD", "auto")?;
+        assert_eq!(snapshot.changes.len(), 6);
+        assert_eq!(
+            snapshot.renames,
+            [("before/empty".into(), "after/empty".into())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_blob_prefers_the_same_basename_after_one_hundred_sources() -> TestResult {
+        let repository = GitRepository::new()?;
+        for number in 0..100 {
+            repository.write_file(format!("a/{number:03}"), b"same\n")?;
+        }
+        repository.write_file("z/chosen", b"same\n")?;
+        repository.add_all()?;
+        repository.commit_at("base", 1_700_000_000)?;
+        for number in 0..100 {
+            repository.remove_file(format!("a/{number:03}"))?;
+        }
+        repository.remove_file("z/chosen")?;
+        repository.write_file("chosen", b"same\n")?;
+        repository.add_all()?;
+        repository.commit_at("changed", 1_700_000_001)?;
+
+        let snapshot = GitBackend::open(repository.path())?.inspect("HEAD", "auto")?;
+        assert_eq!(snapshot.changes.len(), 102);
+        assert_eq!(snapshot.renames, [("z/chosen".into(), "chosen".into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_directory_moves_keep_duplicate_file_ids_with_their_directory() -> TestResult {
+        let repository = GitRepository::new()?;
+        repository.write_file("A/a.txt", b"A anchor\n")?;
+        repository.write_file("A/x.txt", b"duplicate\n")?;
+        repository.write_file("B/b.txt", b"B anchor\n")?;
+        repository.write_file("B/x.txt", b"duplicate\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+
+        for path in ["A/a.txt", "A/x.txt", "B/b.txt", "B/x.txt"] {
+            repository.remove_file(path)?;
+        }
+        repository.write_file("z/a.txt", b"A anchor\n")?;
+        repository.write_file("z/x.txt", b"duplicate\n")?;
+        repository.write_file("a/b.txt", b"B anchor\n")?;
+        repository.write_file("a/x.txt", b"duplicate\n")?;
+        repository.add_all()?;
+        let target = repository.commit_at("target", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base, &target)?;
+        let backend = GitBackend::open(repository.path())?;
+        let changes = backend.tree_changes(base, target, TREE_DIFF_BOUNDS)?;
+
+        assert_eq!(
+            changes.renames,
+            [
+                ("A/a.txt".to_owned(), "z/a.txt".to_owned()),
+                ("A/x.txt".to_owned(), "z/x.txt".to_owned()),
+                ("B/b.txt".to_owned(), "a/b.txt".to_owned()),
+                ("B/x.txt".to_owned(), "a/x.txt".to_owned()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn blobs_over_the_object_bound_pair_as_renames_only_when_identical() -> TestResult {
         let bounds = TreeDiffBounds {
             object_bytes: 200,
@@ -1507,6 +2222,368 @@ mod tests {
             [("same-old.txt".to_owned(), "same-new.txt".to_owned())]
         );
         assert_eq!(changes.entries.len(), 5);
+        Ok(())
+    }
+
+    #[test]
+    fn edited_renames_include_the_object_bound_and_prefer_equal_score_basenames() -> TestResult {
+        let repository = GitRepository::new()?;
+        let common = "a".repeat(63);
+        let old = format!("{common}\n{}\n", "x".repeat(63));
+        let new = format!("{common}\n{}\n", "y".repeat(63));
+        let sources = ["A/alpha", "B/unused", "C/preferred"];
+        for path in sources {
+            repository.write_file(path, old.as_bytes())?;
+        }
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        for path in sources {
+            repository.remove_file(path)?;
+        }
+        for path in ["new/first", "new/preferred"] {
+            repository.write_file(path, new.as_bytes())?;
+        }
+        repository.add_all()?;
+        let target = repository.commit_at("changed", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base, &target)?;
+        let bounds = TreeDiffBounds {
+            object_bytes: u64::try_from(old.len())?,
+            ..TREE_DIFF_BOUNDS
+        };
+        let changes = GitBackend::open(repository.path())?.tree_changes(base, target, bounds)?;
+
+        assert_eq!(changes.entries.len(), 5);
+        assert_eq!(
+            changes.renames,
+            [
+                ("A/alpha".into(), "new/first".into()),
+                ("C/preferred".into(), "new/preferred".into()),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_source_cannot_be_reused_for_multiple_edited_destinations() -> TestResult {
+        let repository = GitRepository::new()?;
+        let old = b"first line\nsecond line\nthird line\n";
+        let new = b"first line\nsecond line\nchanged line\n";
+        repository.write_file("old.txt", old)?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        for path in ["new-a.txt", "new-b.txt"] {
+            repository.write_file(path, new)?;
+        }
+        repository.add_all()?;
+        let target = repository.commit_at("changed", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base, &target)?;
+        let changes =
+            GitBackend::open(repository.path())?.tree_changes(base, target, TREE_DIFF_BOUNDS)?;
+
+        assert_eq!(changes.entries.len(), 3);
+        assert_eq!(changes.renames, [("old.txt".into(), "new-a.txt".into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn changed_paths_fit_the_exact_path_text_budget() -> TestResult {
+        let repository = GitRepository::new()?;
+        repository.write_file("old.txt", b"old\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        repository.write_file("new.txt", b"new\n")?;
+        repository.add_all()?;
+        let target = repository.commit_at("changed", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base, &target)?;
+        let bounds = TreeDiffBounds {
+            path_bytes: "old.txt".len() + "new.txt".len(),
+            ..TREE_DIFF_BOUNDS
+        };
+        let changes = GitBackend::open(repository.path())?.tree_changes(base, target, bounds)?;
+
+        assert_eq!(changes.entries.len(), 2);
+        assert_eq!(changes.renames, []);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_rename_pairs_large_blobs_without_reading_them() -> TestResult {
+        let repository = GitRepository::new()?;
+        let contents = [b'x'; 256];
+        repository.write_file("old.txt", &contents)?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.rename("old.txt", "new.txt")?;
+        repository.add_all()?;
+        let target = repository.commit_at("changed", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base, &target)?;
+        let bounds = TreeDiffBounds {
+            object_bytes: 128,
+            ..TREE_DIFF_BOUNDS
+        };
+        let changes = GitBackend::open(repository.path())?.tree_changes(base, target, bounds)?;
+
+        assert_eq!(changes.entries.len(), 2);
+        assert_eq!(changes.renames, [("old.txt".into(), "new.txt".into())]);
+        Ok(())
+    }
+
+    #[test]
+    fn gitlink_destination_is_not_loaded_as_a_similarity_blob() -> TestResult {
+        let repository = GitRepository::new()?;
+        repository.write_file("old.txt", b"removed blob\n")?;
+        repository.add_all()?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        repository.add_all()?;
+        repository.stage_gitlink("submodule", &base)?;
+        let target = repository.commit_at("changed", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base, &target)?;
+        let changes =
+            GitBackend::open(repository.path())?.tree_changes(base, target, TREE_DIFF_BOUNDS)?;
+
+        assert_eq!(changes.entries.len(), 2);
+        assert_eq!(changes.renames, []);
+        Ok(())
+    }
+
+    #[test]
+    fn one_sided_missing_blob_is_not_loaded_for_similarity() -> TestResult {
+        let repository = GitRepository::new()?;
+        let missing_commit = "1111111111111111111111111111111111111111";
+        repository.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{missing_commit},old/submodule"),
+        ])?;
+        let base = repository.commit_at("base", 1_700_000_000)?;
+        repository.git(&["update-index", "--force-remove", "old/submodule"])?;
+        let missing_blob = "2222222222222222222222222222222222222222";
+        repository.git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{missing_blob},new.txt"),
+        ])?;
+        let base = gix::ObjectId::from_hex(repository.tree_oid(&base)?.as_bytes())?;
+        let target = gix::ObjectId::from_hex(
+            repository
+                .git(&["write-tree", "--missing-ok"])?
+                .trim()
+                .as_bytes(),
+        )?;
+        let changes =
+            GitBackend::open(repository.path())?.tree_changes(base, target, TREE_DIFF_BOUNDS)?;
+
+        assert_eq!(changes.entries.len(), 2);
+        assert_eq!(changes.renames, []);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_similarity_keeps_small_renames_and_skips_large_blob_reads() -> TestResult {
+        let repository = GitRepository::new()?;
+        let mut large = String::new();
+        let mut small = String::new();
+        for line in 0..1_000 {
+            writeln!(large, "large line {line}")?;
+        }
+        for line in 0..12 {
+            writeln!(small, "small line {line}")?;
+        }
+        let large_old = large.replace("large line 3\n", "older large line\n");
+        let large_edited = large.replace("large line 7\n", "edited large line\n");
+        let small_edited = small.replace("small line 7\n", "edited small\n");
+        repository.write_file("large-identical-old.txt", large.as_bytes())?;
+        repository.write_file("large-edited-old.txt", large_old.as_bytes())?;
+        repository.write_file("small-old.txt", small.as_bytes())?;
+        repository.add_all()?;
+        let base_commit = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("large-identical-old.txt")?;
+        repository.remove_file("large-edited-old.txt")?;
+        repository.remove_file("small-old.txt")?;
+        repository.write_file("large-identical-new.txt", large.as_bytes())?;
+        repository.write_file("large-edited-new.txt", large_edited.as_bytes())?;
+        repository.write_file("small-new.txt", small_edited.as_bytes())?;
+        repository.add_all()?;
+        let target_commit = repository.commit_at("target", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base_commit, &target_commit)?;
+        let backend = GitBackend::open(repository.path())?;
+        let tree_size = |id| -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(backend.repository.find_header(id)?.size())
+        };
+        let small_blob_size =
+            |commit: &str, path: &str| -> Result<u64, Box<dyn std::error::Error>> {
+                let id = repository.git(&["rev-parse", &format!("{commit}:{path}")])?;
+                let id = gix::ObjectId::from_hex(id.trim().as_bytes())?;
+                Ok(backend.repository.find_header(id)?.size())
+            };
+        let changed_paths = [
+            "large-identical-old.txt",
+            "large-edited-old.txt",
+            "small-old.txt",
+            "large-identical-new.txt",
+            "large-edited-new.txt",
+            "small-new.txt",
+        ];
+        let retained_path_bytes = changed_paths.iter().map(|path| path.len()).sum::<usize>()
+            + "large-identical-old.txt".len()
+            + "large-identical-new.txt".len()
+            + "small-old.txt".len()
+            + "small-new.txt".len();
+        let total_bytes = 8 * (tree_size(base)? + tree_size(target)?)
+            + small_blob_size(&base_commit, "small-old.txt")?
+            + small_blob_size(&target_commit, "small-new.txt")?;
+        let bounds = TreeDiffBounds {
+            object_bytes: 200,
+            path_bytes: retained_path_bytes,
+            // Allow tree reads for both comparisons and attribute lookups,
+            // plus the two in-bound blobs. An oversized blob read exceeds it.
+            total_bytes,
+            ..TREE_DIFF_BOUNDS
+        };
+        assert!(small_blob_size(&base_commit, "large-identical-old.txt")? > total_bytes);
+        assert!(small_blob_size(&target_commit, "large-edited-new.txt")? > total_bytes);
+
+        let changes = backend.tree_changes(base, target, bounds)?;
+        assert_eq!(
+            changes.renames,
+            [
+                (
+                    "large-identical-old.txt".to_owned(),
+                    "large-identical-new.txt".to_owned()
+                ),
+                ("small-old.txt".to_owned(), "small-new.txt".to_owned()),
+            ]
+        );
+        assert_eq!(changes.entries.len(), 6);
+
+        let error = backend
+            .tree_changes(
+                base,
+                target,
+                TreeDiffBounds {
+                    path_bytes: retained_path_bytes - 1,
+                    ..bounds
+                },
+            )
+            .expect_err("the mixed exact and fuzzy renames repeat retained paths");
+        assert_eq!(error.code(), "repo.resources");
+        Ok(())
+    }
+
+    #[test]
+    fn reordered_lines_do_not_meet_saved_plan_rename_similarity() -> TestResult {
+        let repository = GitRepository::new()?;
+        let mut before = String::new();
+        let mut after = String::new();
+        for line in 0..8 {
+            writeln!(before, "stable line {line}")?;
+            writeln!(after, "stable line {}", 7 - line)?;
+        }
+        repository.write_file("old.txt", before.as_bytes())?;
+        repository.add_all()?;
+        let base_commit = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        repository.write_file("new.txt", after.as_bytes())?;
+        repository.add_all()?;
+        let target_commit = repository.commit_at("target", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base_commit, &target_commit)?;
+        let backend = GitBackend::open(repository.path())?;
+
+        let changes = backend.tree_changes(base, target, TREE_DIFF_BOUNDS)?;
+        assert_eq!(changes.renames, []);
+        assert_eq!(changes.entries.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn one_sided_blob_changes_do_not_load_similarity_data() -> TestResult {
+        let repository = GitRepository::new()?;
+        repository.write_file("kept.txt", b"same\n")?;
+        repository.add_all()?;
+        let base_commit = repository.commit_at("base", 1_700_000_000)?;
+        repository.write_file("only-add.txt", &vec![b'x'; 260])?;
+        repository.add_all()?;
+        let target_commit = repository.commit_at("target", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base_commit, &target_commit)?;
+        let backend = GitBackend::open(repository.path())?;
+        let tree_size = |id| -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(backend.repository.find_header(id)?.size())
+        };
+        let bounds = TreeDiffBounds {
+            object_bytes: 200,
+            total_bytes: 2 * (tree_size(base)? + tree_size(target)?),
+            ..TREE_DIFF_BOUNDS
+        };
+
+        let changes = backend.tree_changes(base, target, bounds)?;
+        assert_eq!(changes.renames, []);
+        assert_eq!(changes.entries.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn configured_large_file_threshold_skips_similarity_below_object_bound() -> TestResult {
+        let repository = GitRepository::new()?;
+        let mut before = String::new();
+        for line in 0..500 {
+            writeln!(before, "before line {line}")?;
+        }
+        let after = before.replace("before line 8\n", "after line 8\n");
+        repository.write_file("old.txt", before.as_bytes())?;
+        repository.add_all()?;
+        let base_commit = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.txt")?;
+        repository.write_file("new.txt", after.as_bytes())?;
+        repository.add_all()?;
+        let target_commit = repository.commit_at("target", 1_700_000_001)?;
+        repository.git(&["config", "core.bigFileThreshold", "1"])?;
+        let (base, target) = commit_trees(&repository, &base_commit, &target_commit)?;
+        let backend = GitBackend::open(repository.path())?;
+        let tree_size = |id| -> Result<u64, Box<dyn std::error::Error>> {
+            Ok(backend.repository.find_header(id)?.size())
+        };
+        let bounds = TreeDiffBounds {
+            object_bytes: 20_000,
+            // Tree reads and attribute lookups fit; the blob would not.
+            total_bytes: 8 * (tree_size(base)? + tree_size(target)?),
+            ..TREE_DIFF_BOUNDS
+        };
+
+        let changes = backend.tree_changes(base, target, bounds)?;
+        assert_eq!(changes.renames, []);
+        assert_eq!(changes.entries.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn binary_blobs_within_object_bound_pair_only_by_identity() -> TestResult {
+        let repository = GitRepository::new()?;
+        let mut before = vec![b'a'; 180];
+        before[40] = 0;
+        let mut after = before.clone();
+        after[90] = b'b';
+        repository.write_file("old.bin", &before)?;
+        repository.add_all()?;
+        let base_commit = repository.commit_at("base", 1_700_000_000)?;
+        repository.remove_file("old.bin")?;
+        repository.write_file("new.bin", &after)?;
+        repository.add_all()?;
+        let target_commit = repository.commit_at("target", 1_700_000_001)?;
+        let (base, target) = commit_trees(&repository, &base_commit, &target_commit)?;
+        let backend = GitBackend::open(repository.path())?;
+        let bounds = TreeDiffBounds {
+            object_bytes: 200,
+            ..TREE_DIFF_BOUNDS
+        };
+
+        let changes = backend.tree_changes(base, target, bounds)?;
+        assert_eq!(changes.renames, []);
+        assert_eq!(changes.entries.len(), 2);
         Ok(())
     }
 
@@ -1563,10 +2640,7 @@ mod tests {
         repository.rename("old.txt", "new.txt")?;
         repository.add_all()?;
         let target = repository.commit_at("target", 1_700_000_001)?;
-        let tree = |commit: &str| -> Result<gix::ObjectId, Box<dyn std::error::Error>> {
-            let id = repository.git(&["rev-parse", &format!("{commit}^{{tree}}")])?;
-            Ok(gix::ObjectId::from_hex(id.trim().as_bytes())?)
-        };
+        let (base, target) = commit_trees(&repository, &base, &target)?;
         let backend = GitBackend::open(repository.path())?;
         let bounds = TreeDiffBounds {
             visits: 2,
@@ -1574,7 +2648,7 @@ mod tests {
         };
 
         let error = backend
-            .tree_changes(tree(&base)?, tree(&target)?, bounds)
+            .tree_changes(base, target, bounds)
             .expect_err("two passes must share the entry visit budget");
         assert_eq!(error.code(), "repo.resources");
         assert!(error.message().contains("2 tree entry visits"));
@@ -1619,5 +2693,13 @@ mod tests {
         );
         let mut overflow = usize::MAX;
         assert!(account_range_identity("base..head", &mut overflow, &author).is_err());
+    }
+
+    #[test]
+    fn rename_comparison_limit_matches_the_pre_upgrade_work_bound() {
+        assert!(can_score_renames(20, 50));
+        assert!(!can_score_renames(0, usize::MAX));
+        assert!(!can_score_renames(1_001, 1));
+        assert!(!can_score_renames(usize::MAX, usize::MAX));
     }
 }

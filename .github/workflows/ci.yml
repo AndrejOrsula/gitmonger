@@ -20,7 +20,7 @@ env:
 
 jobs:
   gate:
-    name: Gate (pinned 1.92.0)
+    name: Gate (pinned 1.95.0)
     runs-on: ubuntu-24.04
     # A bound well above the observed 4 to 5 minutes, so a hang frees the
     # runner instead of holding it for GitHub's six-hour default.
@@ -31,34 +31,34 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned toolchain
-        run: rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+        run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
       # tomli lets the shared configuration check run on Python 3.10.
       - name: Install mdformat and tomli
         run: |
           python_dir=$(mktemp -d "$RUNNER_TEMP/python-tools.XXXXXX")
           python3 -m venv "$python_dir"
-          "$python_dir/bin/pip" install --disable-pip-version-check mdformat==1.0.0 tomli==2.4.1
+          "$python_dir/bin/pip" install --disable-pip-version-check mdformat==1.0.0 'tomli==2.5.0; python_version < "3.11"'
           echo "$python_dir/bin" >> "$GITHUB_PATH"
       - name: Markdown format
         run: mdformat --number --check CHANGELOG.md README.md docs
       - name: Format
-        run: cargo +1.92.0 fmt --all --check
+        run: cargo +1.95.0 fmt --all --check
       - name: Clippy
-        run: cargo +1.92.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
+        run: cargo +1.95.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
-        run: cargo +1.92.0 test --workspace --all-targets --locked
+        run: cargo +1.95.0 test --workspace --all-targets --locked
       - name: Generated schema
-        run: cargo +1.92.0 dev schema --check
+        run: cargo +1.95.0 dev schema --check
       - name: Markdown links
-        run: cargo +1.92.0 dev links --check
+        run: cargo +1.95.0 dev links --check
       - name: Documentation tests
-        run: cargo +1.92.0 test --workspace --doc
+        run: cargo +1.95.0 test --workspace --doc
       - name: Documentation
-        run: RUSTDOCFLAGS="-D warnings" cargo +1.92.0 doc --workspace --no-deps --all-features
+        run: RUSTDOCFLAGS="-D warnings" cargo +1.95.0 doc --workspace --no-deps --all-features
       - name: Install cargo-deny
         env:
-          CARGO_DENY_VERSION: 0.20.2
-          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+          CARGO_DENY_VERSION: 0.22.1
+          CARGO_DENY_SHA256: 13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
         run: |
           set -eu
           target=x86_64-unknown-linux-musl; CARGO_DENY_SHA256="$CARGO_DENY_SHA256"
@@ -100,8 +100,8 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo +stable doc --workspace --no-deps --all-features
       - name: Install cargo-deny
         env:
-          CARGO_DENY_VERSION: 0.20.2
-          CARGO_DENY_SHA256: 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f
+          CARGO_DENY_VERSION: 0.22.1
+          CARGO_DENY_SHA256: 13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
         run: |
           set -eu
           target=x86_64-unknown-linux-musl; CARGO_DENY_SHA256="$CARGO_DENY_SHA256"

@@ -27,6 +27,9 @@ could notice.
 
 ### Changed
 
+- Building gitmonger now requires Rust 1.95.0 or newer.
+- Shell completions use `clap_complete` 4.6.12, manual pages use
+  `clap_mangen` 0.3.4 and TOML plans and configuration use `toml` 1.2.
 - **Breaking (library):** `directory` now returns `Result<Plan, DirectoryError>`,
   and `Directory` uses that error, refusing a caller-built snapshot beyond the plan
   bounds of 1,000,000 paths or 64 MiB of path text instead of copying it.
@@ -191,6 +194,8 @@ could notice.
 
 ### Security
 
+- `gix` 0.91 uses `faster-hex` 2.0 and removes `heapless` 0.8.0 from the
+  dependency graph, clearing RUSTSEC-2026-0574 through RUSTSEC-2026-0582.
 - `faster-hex` moves to 0.10.1, clearing the unsound AVX2 read advisory
   RUSTSEC-2026-0306.
 - `rustix` moves to 1.1.6, clearing the unsound extended-attribute advisory

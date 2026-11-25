@@ -58,7 +58,7 @@ struct LexicalShape {
 ///
 /// Git stores whole seconds.  Fractional seconds are accepted only when every
 /// fractional digit is zero.  A terminal `Z` or `z` is normalized to
-/// `+00:00` before parsing with gix's reexported jiff parser.
+/// `+00:00` before parsing with gix-date's reexported jiff parser.
 ///
 /// # Errors
 ///
@@ -75,9 +75,9 @@ pub fn parse_rfc3339(input: &str) -> Result<(i64, i32), DateError> {
 
     let parsed = if needs_normalization {
         let normalized = normalize(input, shape)?;
-        gix::date::Zoned::strptime(RFC3339_FORMAT, normalized)
+        gix::date::ZonedDateTime::strptime(RFC3339_FORMAT, normalized)
     } else {
-        gix::date::Zoned::strptime(RFC3339_FORMAT, input)
+        gix::date::ZonedDateTime::strptime(RFC3339_FORMAT, input)
     }
     .map_err(|error| DateError::schedule(format!("invalid RFC 3339 timestamp: {error}")))?;
 
@@ -319,6 +319,16 @@ mod tests {
         let whole = parse_rfc3339("2026-09-19T12:34:56+00:00").expect("whole seconds");
         let zero = parse_rfc3339("2026-09-19T12:34:56.0000000000Z").expect("zero fraction");
         assert_eq!(whole, zero);
+
+        let offset = parse_rfc3339("2026-09-19T12:34:56+02:30").expect("offset");
+        let nine_digits =
+            parse_rfc3339("2026-09-19T12:34:56.000000000+02:30").expect("nine zero digits");
+        let ten_digits =
+            parse_rfc3339("2026-09-19T12:34:56.0000000000+02:30").expect("ten zero digits");
+        let lower_t = parse_rfc3339("2026-09-19t12:34:56.000000000+02:30").expect("lowercase t");
+        assert_eq!(offset, nine_digits);
+        assert_eq!(offset, ten_digits);
+        assert_eq!(offset, lower_t);
 
         let error = parse_rfc3339("2026-09-19T12:34:56.000000001Z")
             .expect_err("nonzero fraction cannot be represented");

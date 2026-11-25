@@ -1,6 +1,6 @@
 //! Pure byte-oriented unified hunk catalogues and reconstruction.
 //!
-//! Hunk boundaries come from the same bounded gix line diff used by the rest
+//! Hunk boundaries come from the same bounded line diff used by the rest
 //! of the VCS crate.  The catalogue keeps the two endpoint blobs so applying
 //! a subset never needs a path, repository, or external process.
 
@@ -590,6 +590,24 @@ mod tests {
     #[test]
     fn repeated_lines_match_git_default_myers_oracle() {
         assert_matches_git_oracle(b"a\nb\na\nb\na\nb\na\n", b"a\nb\na\nx\nb\na\nb\na\n");
+    }
+
+    #[test]
+    fn repeated_line_catalogue_keeps_saved_v1_hunk_boundaries() {
+        let hunks = text_hunks(b"a\nb\nb\n".to_vec(), b"c\na\na\nb\n".to_vec())
+            .expect("catalogue for repeated lines");
+        let addresses: Vec<_> = hunks
+            .records
+            .iter()
+            .map(|record| (record.header.as_str(), record.fingerprint.as_str()))
+            .collect();
+        assert_eq!(
+            addresses,
+            [
+                ("@@ -0,0 +1,2 @@", "bf7687c8"),
+                ("@@ -3 +4,0 @@", "f230b7d7")
+            ]
+        );
     }
 
     fn assert_matches_git_oracle(before: &[u8], after: &[u8]) {

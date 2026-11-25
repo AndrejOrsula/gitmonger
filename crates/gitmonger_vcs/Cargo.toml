@@ -10,6 +10,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+gix-imara-diff.workspace = true
+gix-fs.workspace = true
 gix.workspace = true
 serde.workspace = true
 tempfile.workspace = true
@@ -21,5 +23,4 @@ rustix.workspace = true
 
 [dev-dependencies]
 gitmonger_fixtures.workspace = true
-tempfile.workspace = true
 tracing-subscriber.workspace = true

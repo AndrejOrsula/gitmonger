@@ -678,7 +678,7 @@ impl Writer {
             &resource,
             gix::lock::acquire::Fail::Immediately,
             Some(self.repo.common_dir().to_owned()),
-            0,
+            gix_fs::SharedPermissions::Umask,
         )
         .map_err(|source| {
             BackendError::new(
@@ -1667,7 +1667,7 @@ mod tests {
                     &marker_resource,
                     gix::lock::acquire::Fail::Immediately,
                     None,
-                    0,
+                    gix_fs::SharedPermissions::Umask,
                 )
                 .expect("branch marker");
                 let path = updater_path.clone();

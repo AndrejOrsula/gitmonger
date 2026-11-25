@@ -1,15 +1,14 @@
 //! Bounded, in-process text diff primitives.
 //!
-//! The repository backend owns object and tree access.  This module only
-//! turns two regular-file blobs into line edits for read-only auditing.  It
-//! deliberately uses gitoxide's bundled imara implementation, so verification
-//! never invokes an external diff program.
+//! Saved v1 plans identify these hunks by position and fingerprint. A fixed
+//! diff implementation keeps the same addresses when endpoint lines repeat.
 
 use std::ops::Range;
 
+use gix_imara_diff::{Algorithm, Diff, Hunk, InternedInput, sources::byte_lines};
 use thiserror::Error;
 
-use crate::limits::MAX_TEXT_DIFF_SIDE_BYTES;
+use crate::limits::{MAX_INSPECT_OBJECT_BYTES, MAX_TEXT_DIFF_SIDE_BYTES};
 
 /// A contiguous replacement in a line-oriented edit script.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -72,11 +71,11 @@ pub fn line_edits_with_budget(
 ) -> Result<Vec<TextEdit>, DiffError> {
     validate_diff_input(before, after)?;
 
-    let mut input = gix::diff::blob::InternedInput::default();
-    input.update_before(gix::diff::blob::sources::byte_lines(before));
-    input.update_after(gix::diff::blob::sources::byte_lines(after));
-    let diff =
-        gix::diff::blob::diff_with_slider_heuristics(gix::diff::blob::Algorithm::Histogram, &input);
+    let mut input = InternedInput::default();
+    input.update_before(byte_lines(before));
+    input.update_after(byte_lines(after));
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
     let mut edits = Vec::<TextEdit>::new();
     for hunk in diff.hunks() {
         reserve_edit(&mut edits, max_output_bytes)?;
@@ -130,7 +129,7 @@ fn reserve_edit(edits: &mut Vec<TextEdit>, max_output_bytes: usize) -> Result<()
     Ok(())
 }
 
-fn text_edit(hunk: &gix::diff::blob::Hunk) -> Result<TextEdit, DiffError> {
+fn text_edit(hunk: &Hunk) -> Result<TextEdit, DiffError> {
     let position = |value: u32, side: &str| {
         usize::try_from(value)
             .map_err(|_| resource_error(&format!("{side} hunk position cannot fit usize")))
@@ -195,12 +194,55 @@ pub fn spans_overlap(left: Range<usize>, right: Range<usize>) -> bool {
 /// model.
 #[must_use]
 pub fn line_count(bytes: &[u8]) -> usize {
-    gix::diff::blob::sources::byte_lines(bytes).count()
+    byte_lines(bytes).count()
+}
+
+/// Return the saved-v1 byte-weighted line similarity for two endpoints.
+///
+/// This intentionally uses the raw diff, before line postprocessing: v1
+/// rename classification depended on the exact line alignment of its engine.
+/// The caller supplies classified text and the repository's configured algorithm.
+/// An oversized side returns the inspection budget error message.
+pub(crate) fn line_similarity(
+    before: &[u8],
+    after: &[u8],
+    algorithm: gix::diff::blob::Algorithm,
+) -> Result<f32, String> {
+    let longest = before.len().max(after.len());
+    if longest > usize::try_from(MAX_INSPECT_OBJECT_BYTES).unwrap_or(usize::MAX) {
+        return Err(format!(
+            "rename text exceeds the {MAX_INSPECT_OBJECT_BYTES}-byte inspection limit"
+        ));
+    }
+
+    let algorithm = match algorithm {
+        gix::diff::blob::Algorithm::Histogram => Algorithm::Histogram,
+        gix::diff::blob::Algorithm::Myers => Algorithm::Myers,
+        gix::diff::blob::Algorithm::MyersMinimal => Algorithm::MyersMinimal,
+    };
+    let input = InternedInput::new(byte_lines(before), byte_lines(after));
+    let diff = Diff::compute(algorithm, &input);
+    // Line tokens partition the original bytes. At this size every token
+    // index fits u32 and both byte counts are exactly representable as f32.
+    let kept: usize = (0u32..)
+        .zip(&input.before)
+        .filter(|(index, _)| !diff.is_removed(*index))
+        .map(|(_, token)| input.interner[*token].len())
+        .sum();
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "16 MiB bounds both integers by 2^24"
+    )]
+    let score = kept as f32 / longest as f32;
+    Ok(score)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffError, line_count, line_edits, spans_overlap, validate_line_counts};
+    use super::{
+        DiffError, MAX_INSPECT_OBJECT_BYTES, line_count, line_edits, line_similarity,
+        spans_overlap, validate_line_counts,
+    };
 
     #[test]
     fn rejects_engine_panic_boundary_without_allocating_gigabytes() {
@@ -258,5 +300,50 @@ mod tests {
         assert!(spans_overlap(1..3, 3..3));
         assert!(!spans_overlap(1..2, 2..3));
         assert!(!spans_overlap(1..1, 2..2));
+    }
+
+    #[test]
+    fn v1_similarity_uses_preserved_bytes_and_configured_algorithm() {
+        let before = b"x\nlong-line\n";
+        let after = b"x\nnew\n";
+        for algorithm in [
+            gix::diff::blob::Algorithm::Histogram,
+            gix::diff::blob::Algorithm::Myers,
+            gix::diff::blob::Algorithm::MyersMinimal,
+        ] {
+            assert_eq!(
+                line_similarity(before, after, algorithm),
+                Ok(2.0f32 / 12.0f32)
+            );
+        }
+    }
+
+    #[test]
+    fn v1_similarity_keeps_reversed_eight_line_fixture_at_one_eighth() {
+        let before = b"item01-xyz\nitem02-xyz\nitem03-xyz\nitem04-xyz\nitem05-xyz\nitem06-xyz\nitem07-xyz\nitem08-xyz\n";
+        let after = b"item08-xyz\nitem07-xyz\nitem06-xyz\nitem05-xyz\nitem04-xyz\nitem03-xyz\nitem02-xyz\nitem01-xyz\n";
+        assert_eq!(
+            line_similarity(before, after, gix::diff::blob::Algorithm::Histogram),
+            Ok(1.0f32 / 8.0f32)
+        );
+    }
+
+    #[test]
+    fn v1_similarity_refuses_oversized_sides_before_diffing() {
+        let length = usize::try_from(MAX_INSPECT_OBJECT_BYTES + 1).expect("fixture size");
+        let oversized = vec![b'x'; length];
+        let algorithm = gix::diff::blob::Algorithm::Histogram;
+        assert!(line_similarity(&oversized, b"", algorithm).is_err());
+        assert!(line_similarity(b"", &oversized, algorithm).is_err());
+    }
+
+    #[test]
+    fn v1_similarity_accepts_inspection_limit_on_either_side() {
+        let length = usize::try_from(MAX_INSPECT_OBJECT_BYTES).expect("fixture size");
+        let at_limit = vec![b'x'; length];
+        let algorithm = gix::diff::blob::Algorithm::Histogram;
+
+        assert_eq!(line_similarity(&at_limit, &at_limit, algorithm), Ok(1.0));
+        assert_eq!(line_similarity(b"", &at_limit, algorithm), Ok(0.0));
     }
 }

@@ -14,7 +14,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92.0"
+rust-version = "1.95.0"
 license = "Apache-2.0 OR MIT"
 # Nothing is published to a registry; every crate inherits this. See the
 # versioning policy in CHANGELOG.md before changing it.
@@ -28,9 +28,16 @@ gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.1.0" }
 gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.1.0" }
 gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.1.0" }
 clap = { version = "4.6", features = ["derive"] }
-clap_complete = "=4.6.11"
-clap_mangen = "=0.3.3"
-gix = { version = "0.89", features = ["sha256"] }
+clap_complete = "=4.6.12"
+clap_mangen = "=0.3.4"
+# Saved v1 hunk addresses and rename scores use 0.3.1. The upstream Git
+# source lets Cargo resolve it alongside the newer release required by gix.
+gix-imara-diff = { version = "=0.3.1", git = "https://github.com/GitoxideLabs/gitoxide", rev = "0115e902fd0334b8f370766993eb17babed3157f" }
+gix-fs = "1.0"
+gix = { version = "0.91", default-features = false, features = [
+    "auto-chain-error", "blame", "interrupt", "max-performance", "notes",
+    "revision", "sha1", "sha256", "status",
+] }
 # Unix-only: gitmonger_vcs::process kills a child's process group, waits
 # without reaping and wakes blocked pipe readers through these safe wrappers,
 # so `unsafe_code = "forbid"` holds. Already in the lockfile through tempfile.
@@ -43,9 +50,9 @@ sigpipe = "0.1"
 # Unix signal routing for managed interruption; already in the lockfile
 # through gix.
 signal-hook = { version = "0.4", default-features = false }
-tempfile = "3.22"
+tempfile = "3.27"
 thiserror = "2.0"
-toml = "1.1"
+toml = "1.2"
 tracing = "0.1"
 # The command-line binary's stderr log subscriber. Level and `target=level`
 # filters come from `filter::Targets`, so `env-filter` and its regex stack stay

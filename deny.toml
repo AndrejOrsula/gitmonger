@@ -28,4 +28,7 @@ allow = [
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# The v1 plan checker pins the line engine's upstream release commit.
+required-git-spec = "rev"
+allow-git = ["https://github.com/GitoxideLabs/gitoxide"]
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

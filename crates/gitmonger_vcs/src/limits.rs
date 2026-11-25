@@ -55,6 +55,8 @@ pub(crate) const MAX_PUBLICATION_COMMITS: usize = 1_000_000;
 /// and `^N` suffixes. Resolution walks history before any later bound applies,
 /// so it shares the publication check's limit on commits read.
 pub(crate) const MAX_REVISION_ANCESTRY_STEPS: usize = MAX_PUBLICATION_COMMITS;
+/// Maximum number of source/destination pairs scored for edited renames in v1 plans.
+pub(crate) const MAX_RENAME_COMPARISONS: usize = 1_000;
 /// Base-to-target tree comparison, also reused by replay's leaf collection:
 /// bytes of one tree, of all trees and similarity blobs, entries decoded and
 /// retained path text.
