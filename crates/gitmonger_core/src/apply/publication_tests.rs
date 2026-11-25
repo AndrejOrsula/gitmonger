@@ -39,9 +39,13 @@ impl VcsBackend for References {
     unused_backend_operation!(inspect(&self, target: &str, base: &str) -> Snapshot);
     unused_backend_operation!(read_commit(&self, revision: &str) -> CommitRecord);
     unused_backend_operation!(tree_of(&self, revision: &str) -> String);
-    unused_backend_operation!(build_tree(&mut self, base: &str, target: &str, paths: &[String]) -> String);
+    unused_backend_operation!(
+        build_tree(&mut self, base: &str, target: &str, paths: &[String]) -> String
+    );
     unused_backend_operation!(commit(&mut self, spec: &CommitSpec) -> String);
-    unused_backend_operation!(store_plan(&mut self, parent: &str, text: &str, runner: &Signature) -> String);
+    unused_backend_operation!(
+        store_plan(&mut self, parent: &str, text: &str, runner: &Signature) -> String
+    );
     unused_backend_operation!(runner(&self) -> Signature);
     unused_backend_operation!(signing_default(&self) -> bool);
     unused_backend_operation!(signature_state(&self, oid: &str) -> char);

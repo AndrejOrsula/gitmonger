@@ -485,7 +485,7 @@ exit 0
         )
         .expect("git refs");
 
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_mins(1);
         let mut child = spawn_apply(
             repository_path,
             plan.path(),
