@@ -57,7 +57,7 @@ impl Failure {
     }
 }
 
-/// Run the command-line interface and return its process status.
+/// Run the CLI and return its process status.
 #[must_use = "return the command's exit status to the caller"]
 pub fn run() -> ExitCode {
     use clap::Parser;

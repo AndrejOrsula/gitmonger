@@ -16,8 +16,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0 OR MIT"
-# Nothing is published to a registry; every crate inherits this. See the
-# versioning policy in CHANGELOG.md before changing it.
+# Registry publication remains disabled for this workspace.
 publish = false
 
 [workspace.dependencies]
@@ -38,28 +37,21 @@ gix = { version = "0.91", default-features = false, features = [
     "auto-chain-error", "blame", "interrupt", "max-performance", "notes",
     "revision", "sha1", "sha256", "status",
 ] }
-# Unix-only: gitmonger_vcs::process kills a child's process group, waits
-# without reaping and wakes blocked pipe readers through these safe wrappers,
-# so `unsafe_code = "forbid"` holds. Already in the lockfile through tempfile.
+# Safe Unix process groups, child waits and pipe wakeups.
 rustix = { version = "1", default-features = false, features = ["event", "process", "std"] }
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 shell-words = "1.1"
 sigpipe = "0.1"
-# Unix signal routing for managed interruption; already in the lockfile
-# through gix.
+# Unix signal handling for managed interruption.
 signal-hook = { version = "0.4", default-features = false }
 tempfile = "3.27"
 thiserror = "2.0"
 toml = "1.2"
 tracing = "0.1"
-# The command-line binary's stderr log subscriber. Level and `target=level`
-# filters come from `filter::Targets`, so `env-filter` and its regex stack stay
-# out; `ansi` colours terminal output.
+# Targets handles level filters without pulling in env-filter and regex.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt", "std"] }
-# repository moves its tree-sitter runtime line, open an issue in the other in
-# the same change.
 tree-sitter = "0.27"
 tree-sitter-c = "=0.24.2"
 tree-sitter-cpp = "=0.23.4"

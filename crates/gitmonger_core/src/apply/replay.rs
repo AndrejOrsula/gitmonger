@@ -10,16 +10,16 @@ use super::{ApplyError, ApplyOptions, ApplyReport};
 use crate::Plan;
 use crate::metadata::Timestamp;
 
-/// Replay a plan and verify its final tree before publishing any branch change.
+/// Replay a plan, verify its final tree, then publish any requested branch change.
 ///
-/// The default hashes an unsigned series in memory. Persistent replay is
-/// explicitly requested through [`ApplyOptions::write`].
+/// By default, replay hashes an unsigned series in memory. Set
+/// [`ApplyOptions::write`] to persist it.
 ///
 /// # Errors
 ///
-/// Returns an [`ApplyError`] for invalid plans or repository state, timestamp
-/// failures, signing errors, tree mismatches, or failed reference publication
-/// or cleanup. Validation errors include their findings.
+/// Returns [`ApplyError`] for invalid plans or repository state, timestamp or
+/// signing failures, tree mismatches, and publication or cleanup failures.
+/// Validation failures include their findings.
 pub fn apply(
     repository: &Path,
     plan: &Plan,

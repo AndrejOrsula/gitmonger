@@ -34,8 +34,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "admin.malformed_ref",
-        "An administrative ref does not have the canonical branch and slot shape.",
-        "Inspect the ref and repair or remove it through an explicit administrative action.",
+        "An administrative ref has a noncanonical branch or slot name.",
+        "Inspect the ref; repair or remove it explicitly.",
     ),
     entry(
         "admin.orphan_ref",
@@ -44,23 +44,23 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "churn.blame_history_limit",
-        "Base-side blame was omitted because bounded first-parent history did not reach a root.",
-        "Use the remaining co-change evidence and review blame grouping manually.",
+        "Base-side blame stopped at the first-parent history limit before reaching a root.",
+        "Use remaining co-change evidence and review grouping manually.",
     ),
     entry(
         "churn.blame_origin_outside_history",
-        "A base-side line origin falls outside the bounded history inspected for churn.",
-        "Review the path manually or provide a history that contains its origin.",
+        "A base-side line origin is outside the churn history bound.",
+        "Review the path or provide history containing its origin.",
     ),
     entry(
         "churn.blame_source",
-        "A historical commit, tree, or blob needed for base-side blame could not be read.",
-        "Inspect repository history and review the affected blame grouping manually.",
+        "A commit, tree, or blob needed for base-side blame could not be read.",
+        "Inspect history and review the affected grouping manually.",
     ),
     entry(
         "churn.blame_source_limit",
-        "Base-side blame was omitted because historical source blobs exceeded a bound.",
-        "Use the remaining co-change evidence and review blame grouping manually.",
+        "Base-side blame exceeded the historical source-blob limit.",
+        "Use remaining co-change evidence and review grouping manually.",
     ),
     entry(
         "churn.blame_unavailable",
@@ -79,8 +79,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "churn.history",
-        "A historical commit or parent could not be read for churn analysis.",
-        "Inspect repository history and retry, or review the resulting grouping manually.",
+        "A commit or parent needed for churn analysis could not be read.",
+        "Inspect history and retry, or review grouping manually.",
     ),
     entry(
         "churn.history_cycle",
@@ -155,7 +155,7 @@ const CATALOG: &[CodeExplanation] = &[
     entry(
         "coverage.split_structure",
         "A file or directory replacement is split across units, possibly with its rename pairs.",
-        "Keep the replacing leaf, affected directory leaves, and their associated rename pairs in one unit.",
+        "Keep the replacing leaf, affected directory leaves, and rename pairs in one unit.",
     ),
     entry(
         "coverage.unknown",
@@ -194,8 +194,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "gate.cache_read",
-        "The gate cache could not be read, or the host could not be fingerprinted and the cache was disabled for the session.",
-        "Inspect the cache error; execution evidence remains authoritative and can be rerun without the cache. A missing fingerprint means `rustc -vV` did not report its release, commit hash and host.",
+        "The gate cache could not be read, or missing host fingerprinting disabled it for this session.",
+        "Inspect the cache error; gate results remain authoritative. If fingerprinting failed, check `rustc -vV` for release, commit hash, and host.",
     ),
     entry(
         "gate.cache_write",
@@ -224,8 +224,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "gate.interrupted",
-        "An interrupt stopped the gate's process group, or arrived before the gate ran; the series stopped and the original checkout was restored.",
-        "Rerun the command when ready; check gate.restored before doing anything else.",
+        "An interrupt stopped the gate process group or arrived before it ran; the series stopped and the checkout was restored.",
+        "Check `gate.restored` before taking further action; rerun when ready.",
     ),
     entry(
         "gate.kill",
@@ -234,8 +234,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "gate.orphaned_output",
-        "A process the gate started kept the gate's output open after the gate exited; gitmonger killed the gate's process group after a short grace.",
-        "Make the gate wait for or stop the processes it starts, such as watchers and servers.",
+        "A child kept gate output open after exit; gitmonger killed the process group after a grace period.",
+        "Make the gate wait for or stop child processes such as watchers and servers.",
     ),
     entry(
         "gate.repair_hint",
@@ -329,8 +329,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "hunk.unsupported",
-        "Hunks require unchanged-mode regular text paths; additions, deletions, mode changes, binary files, symlinks, and gitlinks are unsupported.",
-        "Assign unsupported changes as whole paths, or refresh the hunk evidence if its address no longer resolves.",
+        "Hunks require unchanged-mode regular text paths; additions, deletions, mode changes, binary files, symlinks, and gitlinks do not qualify.",
+        "Assign these changes as whole paths; refresh hunk evidence if its address no longer resolves.",
     ),
     entry(
         "jj.divergent_change",
@@ -529,8 +529,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "repo.gate_lock",
-        "Another operation holds the repository operation lock, or the lock cannot be taken, read or removed.",
-        "Wait for the other operation to finish; run `gitmonger unlock` to inspect a lock left by a killed process.",
+        "Another operation holds the lock, or it could not be taken, read, or removed.",
+        "Wait for the operation; run `gitmonger unlock` to inspect a lock left by a killed process.",
     ),
     entry(
         "repo.hash",
@@ -704,7 +704,7 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "repo.signing",
-        "The selected signing backend could not produce a required signature.",
+        "The selected backend could not produce a required signature.",
         "Configure the signing identity or backend and retry; do not accept unsigned output when signing is required.",
     ),
     entry(
@@ -719,8 +719,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "repo.target_not_head",
-        "The non-head target has no supported bounded single-parent suffix to the current branch head.",
-        "Keep the target at branch head or provide a validated linear descendant suffix.",
+        "The target is not HEAD and lacks a supported bounded single-parent suffix to branch HEAD.",
+        "Use branch HEAD as target or provide a validated linear descendant suffix.",
     ),
     entry(
         "repo.target_published",
@@ -879,8 +879,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "verify.descendant_mismatch",
-        "A rewritten descendant does not preserve its source tree, identities, message or headers.",
-        "Inspect the rewritten descendant against its source commit; the branch was not moved.",
+        "A rewritten descendant differs from its source tree, identities, message, or headers.",
+        "Compare it with its source commit; the branch was not moved.",
     ),
     entry(
         "verify.failed",
@@ -894,8 +894,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "verify.reparent",
-        "The rewritten descendant suffix or captured reparent plan does not match its source evidence.",
-        "Inspect the rewritten suffix and reparent receipt before accepting the verification result.",
+        "The rewritten descendant suffix or reparent plan disagrees with source evidence.",
+        "Inspect the suffix and reparent receipt before accepting verification.",
     ),
     entry(
         "verify.signature",

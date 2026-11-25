@@ -1,8 +1,6 @@
-//! Read-only verification of a split history produced by another tool.
-//!
-//! Verification works from the first-parent commit chain and from the net
-//! base..against tree diff. It accepts dirty and detached repositories and
-//! never writes Git state.
+//! Read-only verification of a split history using its first-parent chain
+//! and the net `base..against` tree diff. Accepts dirty and detached
+//! repositories without writing Git state.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;

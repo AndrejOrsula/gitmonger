@@ -1,9 +1,6 @@
 # Automation guide
 
-Use this guide to split a committed change or automate gitmonger through its
-JSON interface. Start from the source repository root. Keep plans and run
-evidence outside the worktree. The TOML plan is the reviewable source of truth;
-JSON automation is optional.
+Keep plans and run records outside the target worktree.
 
 <a name="1--json-output"></a>
 
@@ -11,35 +8,38 @@ JSON automation is optional.
 
 ## 1 — JSON output
 
-With `--format json`, stdout contains one `gitmonger.result.v1` envelope and
-diagnostics go to stderr. Clap help and version output remain plain text. A
-result has `schema`, `command`, `ok`, `findings` and `summary`; `plan`,
-`import-todo`, `import-hc` and `plan-jj` also return a `plan` payload when
-they produce a draft. Finding `code` is stable; `message` is for people and may
-change. Preserve the exit status, stdout and stderr together. `path` and
-`unit` may be null or absent.
+`--format json` writes one `gitmonger.result.v1` object to stdout. Keep stderr and the exit status separately. Help and version output are plain text.
 
-For automation, require the schema and command to match the request, then
-require all of the following:
+Check `schema`, the requested `command`, boolean `ok`, the `findings` array and the `summary` object. Branch on finding `code`. Messages can change. `path` and `unit` may be null or absent.
 
-| Command | Accepted result |
+| Command | Accept |
 | --- | --- |
-| `plan`, `import-todo`, `import-hc`, `plan-jj` | Exit 0 with `ok: true`, or exit 2 with `ok: false` for a repairable draft; require a `plan` object and extract only `.plan` to the `.json` plan file. |
+| `plan`, `plan-jj`, `import-todo`, `import-hc` | A `plan` object. Exit 0 with `ok: true` succeeds. Exit 2 with `ok: false` yields a draft to repair. [Save only the plan payload](#save-a-json-plan). |
 | `check`, `explain` | Exit 0 and `ok: true`. |
 | `apply` preview | Exit 0, `ok: true`, `applied: false`, `unsigned_preview: true`, `gate: null`. |
-| `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. |
+| `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. Check trees and requested gates below. |
 | `verify` | Exit 0, `ok: true`, `matches: true`. |
-| `undo --apply` | Exit 0, `ok: true`, `applied: true`; `to` is the restored commit. |
+| `undo --apply` | Exit 0, `ok: true`, `applied: true`, and `to` equal to the intended commit. |
 
-`ok` does not replace the exit status. Reject malformed JSON, a wrong schema
-or command, missing required fields, and every other nonzero result. Apply
-must also meet the tree and requested-gate conditions in §3.
+Reject missing fields, malformed envelopes and other exit/result combinations.
 
-This Python example saves stdout, stderr and the original exit code in a fresh
-directory outside the worktree. It accepts only a matching `plan` envelope
-with exit 0 and `ok: true`, or exit 2 and `ok: false`; the latter is a
-repairable draft. It extracts the plan payload into a `.json` plan file, which
-`check` can read.
+<a name="2--exit-codes"></a>
+
+## 2 — Exit codes
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success, possibly with warnings |
+| 1 | Usage error or unreadable/unparseable plan |
+| 2 | Invalid plan or malformed/unsupported hc input |
+| 3 | Requested gate failed |
+| 4 | Tree, signature or descendant verification failed |
+| 5 | Unsuitable repository state, including a failed base or target gate |
+| 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM, respectively |
+
+## Save a JSON plan
+
+This example keeps raw output and extracts a successful or repairable draft to a fresh directory outside the worktree. Review its findings before applying.
 
 ```console
 python3 - <<'PY'
@@ -49,72 +49,33 @@ import sys
 import tempfile
 from pathlib import Path
 
-artifacts = Path(tempfile.mkdtemp(prefix="gitmonger-plan-", dir=".."))
-result_path = artifacts / "result.json"
-result = subprocess.run(
+out = Path(tempfile.mkdtemp(prefix="gitmonger-plan-", dir=".."))
+run = subprocess.run(
     ["gitmonger", "plan", "HEAD", "--strategy", "dep", "--format", "json"],
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    check=False,
+    capture_output=True,
 )
-result_path.write_bytes(result.stdout)
-(artifacts / "stderr").write_bytes(result.stderr)
-(artifacts / "exit").write_text(f"{result.returncode}\n", encoding="ascii")
-sys.stderr.buffer.write(result.stderr)
-
+(out / "result.json").write_bytes(run.stdout)
+(out / "stderr").write_bytes(run.stderr)
+(out / "exit").write_text(f"{run.returncode}\n")
 try:
-    envelope = json.loads(result.stdout)
-except (UnicodeDecodeError, json.JSONDecodeError) as error:
-    print(f"invalid JSON result; see {result_path}: {error}", file=sys.stderr)
-    raise SystemExit(result.returncode or 1)
-
-if not isinstance(envelope, dict):
-    print(f"result envelope is not an object; see {result_path}", file=sys.stderr)
-    raise SystemExit(result.returncode or 1)
-if envelope.get("schema") != "gitmonger.result.v1" or envelope.get("command") != "plan":
-    print(f"unexpected result schema or command; see {result_path}", file=sys.stderr)
-    raise SystemExit(result.returncode or 1)
-required_shapes = {"findings": list, "summary": dict, "plan": dict}
-if any(not isinstance(envelope.get(key), shape) for key, shape in required_shapes.items()):
-    print(f"missing or malformed required fields; see {result_path}", file=sys.stderr)
-    raise SystemExit(result.returncode or 1)
-accepted = (result.returncode == 0 and envelope.get("ok") is True) or (
-    result.returncode == 2 and envelope.get("ok") is False
-)
-plan = envelope.get("plan")
-if not accepted:
-    print(f"rejected plan result; exit={result.returncode}; see {result_path}", file=sys.stderr)
-    raise SystemExit(result.returncode or 1)
-
-plan_path = artifacts / "split.json"
-plan_path.write_text(
-    json.dumps(plan, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-)
-print(f"saved plan payload to {plan_path}")
+    result = json.loads(run.stdout)
+except ValueError:
+    print(f"Invalid JSON. See {out}", file=sys.stderr)
+    raise SystemExit(run.returncode or 1)
+if not (
+    isinstance(result, dict)
+    and result.get("schema") == "gitmonger.result.v1"
+    and result.get("command") == "plan"
+    and isinstance(result.get("findings"), list)
+    and isinstance(result.get("summary"), dict)
+    and isinstance(result.get("plan"), dict)
+    and ((run.returncode == 0 and result.get("ok") is True)
+         or (run.returncode == 2 and result.get("ok") is False))
+):
+    print(f"Rejected plan result. See {out}", file=sys.stderr)
+    raise SystemExit(run.returncode or 1)
+plan = out / "split.json"
+plan.write_text(json.dumps(result["plan"], indent=2) + "\n", encoding="utf-8")
+print(plan)
 PY
 ```
-
-Review the saved plan and findings before editing or checking it. Keep the
-result, stderr and exit code together when diagnosing a rejected result.
-
-<a name="2--exit-codes"></a>
-
-## 2 — Exit codes
-
-Exit codes classify gitmonger, not the payload.
-
-| Code | Meaning |
-| --- | --- |
-| 0 | Success |
-| 1 | Usage error, including unreadable or unparseable plan |
-| 2 | Plan invalid; `check` found errors |
-| 3 | A requested gate failed |
-| 4 | Verification failed: tree, signature or descendant check |
-| 5 | Repository state unsuitable |
-| 129, 130, 143 | Interrupted by `SIGHUP`, `SIGINT` or `SIGTERM` |
-
-Parseable but schema-invalid plans exit 2. Malformed or unsupported hc source
-JSON also exits 2. Findings map to codes by class: `repo.*` to 5, other
-`check` errors to 2, `gate.*` to 3 (or 5 for base and target), and `verify.*`
-to 4. Warnings alone exit 0. See [commands](commands.md) for command details
-and findings.

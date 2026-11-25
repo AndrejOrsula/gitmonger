@@ -1,8 +1,7 @@
-//! Core's resource limits and the shared accounting that enforces them.
+//! Resource limits and shared accounting for retained commit metadata,
+//! administrative references, and plan assignments.
 //!
-//! [`limits`] defines every core limit and is re-exported as
-//! `gitmonger_core::limits`. This module also bounds retained commit metadata,
-//! administrative reference inventories and plan assignments.
+//! [`limits`] is available as `gitmonger_core::limits`.
 
 mod assignments;
 mod metadata;

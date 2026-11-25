@@ -1,4 +1,4 @@
-//! Read-only dependency analysis and stable ordering diagnostics.
+//! Read-only dependency analysis and ordering diagnostics.
 
 mod graph;
 mod model;
@@ -16,10 +16,10 @@ pub use model::{Analysis, OrderEdge, OrderReport, PathDependency};
 pub(crate) use resource::resources;
 pub(crate) use resource::{BinarySize, Grouped};
 
-/// Report dependency violations without modifying a plan or repository.
+/// Report dependency violations without changing the plan or repository.
 ///
 /// # Errors
-/// Returns endpoint read errors, source extraction errors, or resource-limit failures.
+/// Returns endpoint, source-extraction, or resource-limit errors.
 pub fn order(repository: &Path, plan: &Plan) -> Result<OrderReport, OrderError> {
     Analysis::read_for_plan(repository, plan)?.report(plan)
 }

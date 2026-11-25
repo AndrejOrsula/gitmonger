@@ -2,14 +2,11 @@ use super::process;
 use crate::{Finding, Severity};
 use gitmonger_vcs::BackendError;
 
-/// Compute the versioned identity of an exact gate argument vector.
-///
-/// NUL separators preserve argument boundaries, including empty arguments.
-/// The executable's name and every argument participate in the identity.
+/// Hash the exact gate argv, preserving argument boundaries with NUL separators.
 ///
 /// # Errors
 ///
-/// Returns `usage` for an absent executable or an embedded NUL, or a repository
+/// Returns `usage` for an empty executable or embedded NUL, or a repository
 /// hash error if the digest cannot be produced.
 pub fn argv_hash(argv: &[String]) -> Result<String, BackendError> {
     process::validate_argv(argv)

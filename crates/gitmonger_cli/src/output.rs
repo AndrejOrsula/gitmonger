@@ -1,4 +1,4 @@
-//! Human and machine-readable command output.
+//! Human and JSON command output.
 
 use std::fmt::Display;
 use std::io::{self, Write};
@@ -24,7 +24,7 @@ struct ResultEnvelope<'a> {
     plan: Option<&'a Plan>,
 }
 
-/// Render a check report in the selected format.
+/// Write a check report.
 ///
 /// # Errors
 ///
@@ -37,7 +37,7 @@ pub fn write_check(out: &mut impl Write, format: Format, report: &CheckReport) -
     }
 }
 
-/// Render a generated plan and its check report in the selected format.
+/// Write a plan and its check report.
 ///
 /// # Errors
 ///
@@ -52,7 +52,7 @@ pub fn write_plan(
     write_named_plan(out, format, "plan", plan, report)
 }
 
-/// Render a generated plan with a command-specific result-envelope name.
+/// Write a plan, using `command` as its JSON envelope name.
 ///
 /// # Errors
 ///
@@ -74,7 +74,7 @@ pub fn write_named_plan(
     }
 }
 
-/// Render a syntax or usage failure as one result envelope.
+/// Write a syntax or usage failure.
 ///
 /// # Errors
 ///
@@ -89,7 +89,7 @@ pub fn write_error(
     write_failure(out, format, command, code.as_str(), message)
 }
 
-/// Render a classified failure with its stable finding code.
+/// Write a failure with its stable finding code.
 ///
 /// # Errors
 ///
@@ -104,7 +104,7 @@ pub fn write_failure(
     write_failure_with_findings(out, format, command, finding_code, message, &[], None)
 }
 
-/// Render a classified failure with structured findings and optional details.
+/// Write a failure with findings and optional details.
 ///
 /// # Errors
 ///
@@ -147,10 +147,9 @@ pub fn write_failure_with_findings(
     }
 }
 
-/// Render a serialized command report in the shared result envelope.
+/// Write a serialized command report.
 ///
-/// The report remains the source of command-specific fields. The envelope
-/// always contains `schema`, `command`, `ok`, `findings`, and `summary`.
+/// JSON output uses the shared envelope; command-specific fields come from the report.
 ///
 /// # Errors
 ///
@@ -170,7 +169,7 @@ pub fn write_report<T: Serialize>(
     Ok(status)
 }
 
-/// Build the error envelope for callers that need to attach diagnostics.
+/// Build an error envelope for callers attaching diagnostics.
 #[must_use]
 pub fn error_envelope(command: &str, code: ErrorCode, message: &str) -> Value {
     error_record(command, code.as_str(), message)

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Command-line interface for gitmonger.
+//! gitmonger command-line interface.
 
 pub mod cli;
 pub mod error;

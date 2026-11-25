@@ -1,15 +1,15 @@
 #![forbid(unsafe_code)]
 //! Public facade for gitmonger.
 //!
-//! This crate re-exports the plan model, checker, replay and verification
-//! entry points of `gitmonger_core` and the planners of `gitmonger_plan`, so a
-//! library user depends on one crate.
+//! Re-exports the plan model, checker, replay and verification entry points of
+//! `gitmonger_core` and the planners of `gitmonger_plan`, so library users need
+//! only one dependency.
 //!
 //! # Read and convert a plan
 //!
 //! [`model::parse`] checks syntax and schema without opening a repository. The
-//! typed [`Plan`] lists its ordered [`Unit`]s, and [`model::to_json`] renders
-//! the machine-oriented form, which parses back to the same plan:
+//! typed [`Plan`] lists its ordered [`Unit`]s. [`model::to_json`] renders the
+//! machine-oriented form, which parses back to the same plan:
 //!
 //! ```
 //! use gitmonger::{PlanFormat, Timestamps, model};
@@ -54,8 +54,8 @@
 //! [`check_repository`] resolves a plan against a repository without changing
 //! it. [`apply()`] with the default [`ApplyOptions`] replays the series in
 //! memory and verifies its final tree without moving the branch; setting
-//! [`ApplyOptions::write`] publishes it. This example needs a Git repository,
-//! so it is compiled but not run:
+//! [`ApplyOptions::write`] publishes it. The example needs a Git repository, so
+//! it is compiled but not run:
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -96,9 +96,9 @@ pub use gitmonger_core::{ExplainError, ExplainPath, ExplainReport, ExplainUnit, 
 pub use gitmonger_core::{
     HunkInfo, HunkPath, HunksReport, check_repository, check_with_catalog, hunks,
 };
-/// The same function as [`script`], under the name the command line uses.
+/// Alias of [`script`], under the name the command line uses.
 ///
-/// Both names are supported public API; neither is deprecated.
+/// Both names are supported; neither is deprecated.
 pub use gitmonger_plan::jj::script as jj_script;
 pub use gitmonger_plan::jj::{JjError, JjRevision, JjScript, resolve_change, script};
 pub use gitmonger_plan::{Churn, ChurnError, ChurnPlan, churn};

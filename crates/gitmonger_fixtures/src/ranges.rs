@@ -31,19 +31,17 @@ pub struct RangeFixture {
     pub commits: Vec<String>,
 }
 
-/// Build the deterministic P4 range fixture.
+/// Build the five-commit range fixture.
 ///
-/// The range changes `stable.txt` and restores it later, adds
-/// `net-added.txt`, and deletes then re-adds `delete-readd.txt` with different
-/// bytes. The endpoint diff therefore contains only one added path and one
-/// modified path. When `multiple_authors` is true, the five source commits
-/// alternate between two author identities; otherwise they all use the first
-/// identity. Committer identity, timestamps, and trailer text are fixed.
+/// The range changes then restores `stable.txt`, adds `net-added.txt`, and
+/// deletes then re-adds `delete-readd.txt` with different bytes. Its endpoint
+/// diff has one added and one modified path. `multiple_authors` alternates
+/// two author identities; otherwise all commits use the first. Committer,
+/// timestamps, and trailers are fixed.
 ///
 /// # Errors
 ///
-/// Returns [`Error`] if the temporary repository or one of its Git commands
-/// cannot be created.
+/// Returns [`Error`] if the temporary repository or a Git command fails.
 pub fn range_fixture(multiple_authors: bool) -> Result<RangeFixture> {
     let repository = GitRepository::new()?;
     repository.write_file("stable.txt", b"stable before\n")?;

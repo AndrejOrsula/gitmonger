@@ -76,15 +76,13 @@ impl GateReport {
     }
 }
 
-/// Execute a gate over the ordered base, target, and unit commits.
+/// Execute a gate over the base, target, and ordered unit commits.
 ///
-/// The caller owns the session lock. This function always attempts to restore
-/// the checkout after capturing it, including process, probe, and backend
-/// failures. Cache notes are written only after that restoration succeeds.
-/// With the cache enabled, the host is fingerprinted once before the first
-/// gate; notes are read and written only under that fingerprint, and a failed
-/// fingerprint disables the cache for the session with a `gate.cache_read`
-/// warning.
+/// The caller owns the session lock. Checkout restoration is attempted after
+/// capture even when a gate, probe, or backend fails; cache notes are written
+/// only after successful restoration. With caching enabled, one host
+/// fingerprint scopes all session notes. If fingerprinting fails, caching is
+/// disabled and a `gate.cache_read` warning is reported.
 pub fn execute<B: VcsBackend>(
     backend: &mut B,
     commits: &[GateCommit],

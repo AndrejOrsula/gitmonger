@@ -8,16 +8,16 @@ use gitmonger::{CacheMode, GateOptions};
 /// A built-in command used by `--gate-from`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GatePreset {
-    /// Run Cargo's locked check.
+    /// Run `cargo check --locked`.
     #[value(name = "cargo-check")]
     CargoCheck,
-    /// Run Cargo's locked test suite.
+    /// Run `cargo test --locked`.
     #[value(name = "cargo-test")]
     CargoTest,
-    /// Run the first failing Python test.
+    /// Run pytest until the first failure.
     #[value(name = "pytest")]
     Pytest,
-    /// Run the package build script.
+    /// Run `npm run build`.
     #[value(name = "npm-build")]
     NpmBuild,
 }
@@ -58,7 +58,7 @@ impl GatePreset {
     )
 )]
 pub struct GateArgs {
-    /// Run the plan's gate, or split an explicit shell-words command.
+    /// Run the plan's gate or the quoted command directly.
     #[arg(long, value_name = "COMMAND", num_args = 0..=1)]
     #[allow(clippy::option_option)]
     pub gate: Option<Option<String>>,
@@ -71,8 +71,7 @@ pub struct GateArgs {
     /// Bypass the repository-local gate cache.
     #[arg(long)]
     pub no_gate_cache: bool,
-    /// Kill each gate invocation still running after this many seconds and
-    /// fail its stage.
+    /// Stop a gate after this many seconds and fail its stage.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub gate_timeout: Option<u64>,
 }

@@ -1,9 +1,6 @@
-//! Direct, bounded subprocess execution for gate commands.
+//! Direct, bounded execution of gate argv without a shell.
 //!
-//! Gate commands are supplied as an argument vector.  This module never
-//! inserts a shell between the caller and the executable, and it returns the
-//! child's raw status together with bounded byte captures of both output
-//! streams.  Rendering those bytes is the caller's responsibility.
+//! Returns the raw child status and bounded output bytes; callers render them.
 
 use std::io;
 use std::path::Path;
@@ -17,11 +14,8 @@ use crate::process::{self as supervisor, Options};
 
 pub use crate::limits::MAX_CAPTURE_BYTES;
 
-/// Default wall-clock limit for each auxiliary reachability probe.
-///
-/// An authored gate may choose a longer or shorter timeout. When it does not,
-/// auxiliary metadata and language probes use the same finite limit as the
-/// host's `rustc -vV` probe.
+/// Default timeout for auxiliary reachability probes when no gate timeout
+/// is set.
 pub(super) const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which captured output stream encountered a process error.

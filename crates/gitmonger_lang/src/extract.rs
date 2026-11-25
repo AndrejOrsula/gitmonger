@@ -24,8 +24,8 @@ pub fn extract_deps(path: &str, bytes: &[u8]) -> Result<Extraction, ExtractError
 
 /// Return statically known module-scope names for a Python package initializer.
 ///
-/// `None` means that syntax or dynamic module behavior prevents a safe static
-/// conclusion. This deliberately does not execute Python source.
+/// `None` means syntax or dynamic module behavior prevents a safe static
+/// conclusion. Python source is never executed.
 ///
 /// # Errors
 ///

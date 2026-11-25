@@ -1,16 +1,14 @@
-//! Documentation prose for tests that pin documented limits to constants.
+//! Helpers for tests that pin documented limits to constants.
 //!
-//! A crate's limit test reads a Markdown file through [`prose`] and asserts
-//! that each sentence quoting a limit, rendered from the constant with
-//! [`grouped`] or [`binary_size`], still appears. Changing either the number in
-//! the documentation or the constant alone then fails that test.
+//! Limit tests read Markdown through [`prose`] and check that sentences
+//! rendering constants with [`grouped`] or [`binary_size`] still appear. A
+//! mismatch between prose and constants fails the test.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// Read a Markdown file with every whitespace run collapsed to one space, so
-/// a quoted sentence matches however its paragraph is wrapped.
+/// Read Markdown with whitespace runs collapsed to one space, ignoring wraps.
 ///
 /// # Errors
 ///
@@ -45,8 +43,7 @@ pub fn grouped(value: u64) -> String {
     rendered
 }
 
-/// Render a byte count in whole binary units, as in `4 KiB` or `64 MiB`. A
-/// count that is not a whole number of KiB renders as grouped bytes.
+/// Render whole binary units (`4 KiB`, `64 MiB`), or grouped bytes otherwise.
 #[must_use]
 pub fn binary_size(bytes: u64) -> String {
     const KIB: u64 = 1024;

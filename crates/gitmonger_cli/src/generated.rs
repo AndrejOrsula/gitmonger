@@ -9,22 +9,16 @@ use clap_mangen::Man;
 
 use crate::cli::Cli;
 
-/// Package version whose release [`RELEASE_DATE`] records.
+/// Package version paired with [`RELEASE_DATE`] in generated manual headers.
 ///
-/// The root manual's `.TH` header pairs [`RELEASE_DATE`] with the package
-/// version, as in `.TH gitmonger 1 <date> "gitmonger <version>"`. The release
-/// process updates both constants together with `workspace.package.version`
-/// in the root `Cargo.toml`. A unit test fails while this value differs from
-/// the package version, so a version bump cannot leave a stale manual date
-/// behind silently.
+/// Update both constants with `workspace.package.version` in the root
+/// `Cargo.toml`; a unit test checks that this matches the package version.
 pub const RELEASE_VERSION: &str = "0.1.0";
 
-/// Release date, as `YYYY-MM-DD`, in the `.TH` header of every generated
-/// manual page.
+/// Release date (`YYYY-MM-DD`) for generated manual headers.
 ///
-/// The date is source data rather than the build clock or environment, so one
-/// source tree always renders byte-identical manual pages. Update it only
-/// with [`RELEASE_VERSION`], as part of a release.
+/// Kept in source so rendering is independent of build time and environment;
+/// update it with [`RELEASE_VERSION`] as part of a release.
 pub const RELEASE_DATE: &str = "2026-09-20";
 
 const BIN_NAME: &str = "gitmonger";

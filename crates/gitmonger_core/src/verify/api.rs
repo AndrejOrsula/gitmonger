@@ -56,10 +56,8 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
-    /// Return the public verification exit code.
-    ///
-    /// Repository errors take precedence over tree or signature errors, which
-    /// in turn take precedence over coverage errors. Warnings are successful.
+    /// Return the public exit code: repository errors take precedence over
+    /// verification errors, then gate and coverage errors. Warnings succeed.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         let gate_exit = self.gate.as_ref().map(GateReport::exit_code);

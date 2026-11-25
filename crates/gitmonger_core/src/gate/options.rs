@@ -21,10 +21,9 @@ pub struct GateOptions {
     pub keep_going: bool,
     /// Repository-local cache behavior.
     pub cache: CacheMode,
-    /// Wall-clock limit for each gate invocation. A gate that is still running
-    /// when it elapses has its process group killed and fails its stage with
-    /// a `gate.timeout` warning. `None` waits for the gate to exit. The limit
-    /// is not part of the gate identity, so it does not affect the cache.
+    /// Per-invocation wall-clock limit. On expiry, the process group is killed
+    /// and the stage gets a `gate.timeout` warning. `None` waits indefinitely.
+    /// The limit does not affect the cached gate identity.
     pub timeout: Option<Duration>,
 }
 

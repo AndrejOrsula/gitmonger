@@ -10,7 +10,6 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch or pull request supersedes the running one,
 concurrency:
   group: "${{ github.workflow }} @ ${{ github.event.pull_request.head.label || github.head_ref || github.ref }}"
   cancel-in-progress: true
@@ -22,8 +21,6 @@ jobs:
   gate:
     name: Gate (pinned 1.95.0)
     runs-on: ubuntu-24.04
-    # A bound well above the observed 4 to 5 minutes, so a hang frees the
-    # runner instead of holding it for GitHub's six-hour default.
     timeout-minutes: 30
     steps:
       - name: Check out
@@ -32,7 +29,6 @@ jobs:
           persist-credentials: false
       - name: Install pinned toolchain
         run: rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
-      # tomli lets the shared configuration check run on Python 3.10.
       - name: Install mdformat and tomli
         run: |
           python_dir=$(mktemp -d "$RUNNER_TEMP/python-tools.XXXXXX")
@@ -119,9 +115,7 @@ jobs:
         run: git diff --check
 
   features:
-    # One job rather than a matrix leg per package: each leg paid its own
-    # toolchain install and dependency build on a fresh runner, and eight legs
-    # took the whole shared runner pool for one push.
+    # One runner shares the build across all crate/feature checks.
     name: Features
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -132,10 +126,6 @@ jobs:
           persist-credentials: false
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      # The package list comes from the workspace, so a new crate is tested
-      # without editing this step. Every package runs even after a failure, as
-      # the matrix legs did, and the step fails at the end naming each failed
-      # run.
       - name: Test each package without default features and with all features
         run: |
           packages=$(cargo +stable metadata --no-deps --format-version 1 --locked |

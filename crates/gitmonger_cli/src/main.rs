@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Thin binary entry point for the command-line interface.
+//! gitmonger CLI entry point.
 
 use std::process::ExitCode;
 

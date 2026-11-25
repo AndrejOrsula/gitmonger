@@ -1,47 +1,34 @@
-//! Supervised subprocess execution shared by Git subprocesses, gates and
-//! planner commands.
+//! Supervised subprocess execution for Git, gates, and planner commands.
 //!
-//! [`run`] starts a command in its own process group (on Unix), drains its
-//! standard output and standard error concurrently into bounded prefix
-//! captures, enforces an optional deadline, and attempts to clean up the child
-//! and its process group before it returns: after the direct child exits, after
-//! a timeout, after an output stream overflows a stopping limit, and on error
-//! paths. Cleanup is best effort: if killing an active child fails, [`run`]
-//! returns [`Error::Kill`] without reaping it.
+//! [`run`] captures bounded output prefixes concurrently,
+//! enforces an optional deadline, and cleans up after exit, timeout, stopping
+//! overflow, or errors. On Unix it starts a process group and attempts to kill
+//! the group; failure to kill an active child returns [`Error::Kill`] without
+//! reaping it.
 //!
-//! A descendant that keeps an output pipe open after the direct child exits
-//! gets [`Options::drain_grace`] to finish. The supervisor then attempts to
-//! kill the group and, on Unix, any reader still blocked on a pipe held by a
-//! process outside the group is woken and joined, so such a descendant delays
-//! the caller by a bounded amount instead of hanging it.
-//! [`Outcome::orphaned`] reports that case.
+//! Descendants holding a pipe after child exit get [`Options::drain_grace`] to
+//! finish. The supervisor then attempts group cleanup; on Unix, it also wakes
+//! and joins readers blocked by pipes held outside the group.
+//! [`Outcome::orphaned`] reports a pipe still open after the grace period.
+//! Other platforms kill only the child; a reader may remain blocked on a
+//! pipe held by a surviving descendant.
 //!
-//! Each run uses its own process group. Waits leave the exited child
-//! unreaped so its group id cannot be recycled before the kill, and the
-//! post-exit drain and each output stream are bounded.
-//!
-//! Off Unix there are no process groups: only the direct child is killed, and
-//! a reader blocked on a pipe held by a surviving descendant is joined without
-//! cancellation.
-//!
-//! Because the child leads its own group, a terminal's interrupt reaches the
-//! caller but not the child. [`interrupt`] carries a caller's request, usually
-//! set from a signal handler, to every run with [`Options::interruptible`].
+//! Since the child's Unix process group does not receive terminal interrupts,
+//! [`interrupt`] forwards caller requests to runs with
+//! [`Options::interruptible`].
 
 #[path = "process/api.rs"]
 mod api;
-/// Process-wide interruption shared with a signal handler.
+/// Process-wide interruption shared with a caller's signal handler.
 ///
-/// A run with [`Options::interruptible`] polls [`requested`] and, once it is
-/// set, kills its process group and reports [`Outcome::interrupted`]. Nothing
-/// here installs a handler: a binary registers [`request`] and [`immediate`]
-/// with one, for example through `signal-hook`'s `flag` module, and library
-/// callers that never do see no change.
+/// An interruptible run polls [`requested`], kills its process group, and sets
+/// [`Outcome::interrupted`]. This module installs no handler; callers register
+/// [`request`] and [`immediate`] with one. Without that setup, runs are
+/// unaffected.
 ///
-/// [`Section`] marks work that should finish its cleanup, such as a gate
-/// session restoring the original checkout, after a first interrupt. While
-/// one is active [`immediate`] is `false`; a handler that exits at once when
-/// it is `true` therefore keeps the default behavior outside sections.
+/// [`Section`] lets cleanup, such as checkout restoration, finish after the
+/// first interrupt. While active, [`immediate`] is `false`, preserving
+/// immediate-exit behavior outside the section.
 ///
 /// [`requested`]: interrupt::requested
 /// [`request`]: interrupt::request

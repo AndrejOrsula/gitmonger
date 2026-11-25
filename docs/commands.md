@@ -1,15 +1,12 @@
 # User guide and command reference
 
-Use the first sections to preview and apply by hand. A **plan** is an editable
-recipe; each **unit** becomes one commit. Later sections are the reference.
+Each **plan** unit becomes one commit.
 
 ## Preview your first split
 
-Use this for one non-merge commit at `HEAD` (the commit your branch points to).
-Start at the target repository root.
+From the repository root, preview one non-merge `HEAD` commit.
 
-1. Check that the working copy is clean, you are on a branch, and `HEAD` is
-   the commit to split:
+1. Confirm a clean working copy, attached branch and one parent:
 
    ```console
    git status --short
@@ -17,121 +14,101 @@ Start at the target repository root.
    git rev-list --parents -n 1 HEAD
    ```
 
-   Expect no output, a branch name, and two IDs, respectively. Stop if not.
-   The last command shows the target and its parent; merges show multiple
-   parents.
+   Expect no status output, a branch name and exactly two IDs. Stop otherwise.
 
-2. Create a plan at a fresh path outside this repository:
-
-   `>` replaces an existing file. Choose a new path if `../split.toml` exists.
+2. Create a plan outside the repository at a fresh path. This Bash command
+   refuses to overwrite an existing file:
 
    ```console
-   gitmonger plan --strategy dep > ../split.toml
+   (set -o noclobber; gitmonger plan --strategy dep > ../split.toml)
    ```
 
-   This writes an editable TOML draft. Inspect findings and correct the draft
-   if planning exits with code 2.
+   Exit 0 writes an editable TOML draft. On exit 2, inspect findings and repair
+   the draft; stop on other errors.
 
-3. Open `../split.toml`. Review the commit messages and file assignments.
-   Move files or combine units so each proposed commit makes sense alone.
+3. Edit `../split.toml`: review messages and assignments, then move files or
+   combine units until each commit makes sense alone.
 
-4. Check and explain the edited plan:
+4. Check the plan and review warnings:
 
    ```console
    gitmonger check ../split.toml
-   gitmonger explain ../split.toml
    ```
 
-   A successful check prints `check: ok`. Fix errors and review warnings;
-   stop on errors.
+   Continue only on `check: ok`. Use `gitmonger explain ../split.toml` or
+   `gitmonger --explain <finding-code>` to inspect details.
 
-5. Preview the edited plan:
+5. Preview the plan:
 
    ```console
    gitmonger apply ../split.toml
    ```
 
-   Preview lists proposed commits; expect `applied=false` and
-   `unsigned_preview=true`. For this HEAD-only path, `split_tree`, `tree`, and
-   `original_tree` should match. Preview creates no commits, runs no gate or
-   signer. Stop if the proposed commits look wrong.
+   Expect `applied=false`, `unsigned_preview=true`, and matching `split_tree`,
+   `tree` and `original_tree`. Preview is read-only and runs no gate or signer.
+   Stop if the proposed commits look wrong.
 
 ## Apply the reviewed split
 
-This section also works when linked from the README. Examples use
-`../split.toml`; replace that path throughout if you chose another name. Use a
-Bash-compatible shell, keep it open through verification, and confirm the plan
-still names the source shown by your preview.
+Applying changes branch history. Use a Bash-compatible shell, keep it open
+through verification, and confirm the plan still names the previewed source.
 
-1. Choose the project’s test or build command from its README or CI. A
-   **gate** checks the base, target and proposed commits. Signing follows the
-   plan and Git configuration; configure signing before apply if you want
-   signed commits. `--require-good-signature` on `apply --apply` requires
-   signing already enabled and status `G`; it does not enable signing.
+1. Choose the project test or build command from its README or CI. A gate runs
+   on the base, target and proposed commits. Signing follows the plan and Git
+   configuration; configure it before apply if needed. For Python, the separate
+   [source probe](#python-source-probes) uses its own interpreter.
 
-2. Confirm the source is still the reviewed, clean `HEAD`, then save its IDs:
+2. Confirm the reviewed source remains clean and at `HEAD`; save its target and
+   parent IDs:
 
    ```console
    git status --short
    git branch --show-current
    git rev-list --parents -n 1 HEAD
-   ```
-
-   Stop unless the working copy is clean, you are on a branch, and two IDs
-   appear. The first printed ID must match the preview’s `source`; stop if it
-   differs. Then save the original target and parent for verification:
-
-   ```console
    split_target=$(git rev-parse --verify 'HEAD^{commit}')
    split_base=$(git rev-parse --verify "$split_target^")
    ```
 
-3. Applying changes branch history. Check the plan and preview first. Replace
-   the example gate with your project command:
+   Require no status output, a branch name, exactly two IDs, and a target
+   matching the preview’s `source`. Stop if any check differs.
 
-   For Python gates, set `PYTHONDONTWRITEBYTECODE=1` when launching gitmonger;
-   `python3 -B` on the gate alone does not affect the probe.
+3. Run the gate and explicitly apply. Replace the example with your project’s
+   command:
 
    ```console
    gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
    ```
 
-   The gate runs directly from the repository root. A failed baseline exits 5;
-   a failed split-unit gate exits 3. Python source probes are separate from the
-   authored gate; see [Python source probes](#python-source-probes).
+   Preview never runs a gate. Apply runs one only when selected by `--gate` or
+   another gate option. A failed baseline exits 5; a failed split-unit gate
+   exits 3.
 
-4. Read the report. Success says `apply: ok` and `applied=true`; check that `tree`,
-   `split_tree`, and `original_tree` match. Gate runs should show
-   `result success=true` and `gate restored=true`. On failure, do not verify;
-   correct the finding. If state was not restored, follow
-   [If a command fails](#if-a-command-fails).
+4. Require `apply: ok`, `applied=true`, matching `tree`, `split_tree` and
+   `original_tree`, successful requested gate results, and `gate restored=true`.
+   On failure, stop and follow [If a command fails](#if-a-command-fails).
 
-5. If signing is enabled, audit the applied history against the original IDs:
+5. Verify signed history against the saved source IDs:
 
    ```console
    gitmonger verify "$split_base..HEAD" --against "$split_target"
    ```
 
-   Require `verify: ok` and `matches=true`. Add `--require-good-signature` to
-   require status `G`; verification audits existing signatures and needs no
-   signer.
-   With signing disabled, verify rejects the unsigned history; apply’s final
-   tree proof is the applicable evidence. Use `verify --allow-unsigned` to audit
-   unsigned history; unsigned commits are reported as warnings and every other
-   signature status keeps its usual classification.
+   Require `verify: ok` and `matches=true`. Verification checks existing
+   signatures without a signer; add `--require-good-signature` for status `G`.
+   Unsigned history is rejected by default: use `--allow-unsigned` to audit it
+   with unsigned commits warned. With signing disabled, apply’s final tree proof
+   remains the applicable evidence.
 
 ### If a command fails
 
-If apply or verify reports failure, stop before the next step. Keep backup and
-run refs if apply says state was not restored. Inspect `git status --short`,
-`git log -1 --oneline`, and `gitmonger backups`; follow [Safety](#3--safety)
-before recovery. Do not retry blindly or remove files.
+Stop before the next step. If state was not restored, preserve backup and run
+refs. Inspect `git status --short`, `git log -1 --oneline` and `gitmonger backups`; follow [Safety](#3--safety). Do not retry blindly, reset or clean.
 
 ### Undo a completed split
 
-Undo is optional. Preview the selected recovery with `gitmonger undo` and
-inspect its report. Run `gitmonger undo --apply` only when you intend to
-restore that backup.
+Undo is separate and optional. Preview with `gitmonger undo`, inspect the
+selected backup, and run `gitmonger undo --apply` only when you intend to
+restore it.
 
 <a name="1--commands"></a>
 
@@ -173,148 +150,119 @@ restore that backup.
 ### Planning and assignment
 
 Plan files are limited to 8,388,608 bytes (8 MiB). Larger files fail with
-`plan.resources` before parsing. TOML plans follow TOML 1.1, so inline tables
-may span lines and end with a trailing comma, and strings accept `\e` and `\xHH`
-escapes. Malformed TOML or JSON is a usage error; a well-formed plan with a
-missing, unknown or wrongly typed field fails with `plan.schema`. A `plan` draft
-can exit 2 while still containing a repairable plan; review its findings and fix
-the draft before checking it.
+`plan.resources` before parsing. TOML uses 1.1,
+including multiline inline tables, trailing commas, `\e` and `\xHH`; malformed
+TOML/JSON is a usage error, while missing, unknown or wrongly typed fields fail
+`plan.schema`. A `plan` draft may exit 2 with repairable findings.
 
-Version-one plans accept two untagged hunk forms. The indexed form is
-`{ path = "src/lib.rs", index = 2, fingerprint = "deadbeef" }` in TOML or
-`{"path":"src/lib.rs","index":2,"fingerprint":"deadbeef"}` in JSON.
-Its index is one-based within that path's canonical zero-context hunks, and
-its fingerprint is the eight-character lowercase hexadecimal value emitted by
-`gitmonger hunks`; use that command to obtain indexed addresses. The reserved
-line-range form is `{ path = "src/lib.rs", lines = "12-14" }` in TOML or
-`{"path":"src/lib.rs","lines":"12-14"}` in JSON. It names a positive
-inclusive new-side line range and is resolved to an index while checking.
-Each object must use exactly one form; mixed, incomplete, unknown, or invalid
-fields are rejected. These forms retain the v1 schema's `anyOf` shape and
-strict object fields.
+V1 hunks use exactly one of these strict forms:
 
-Only unchanged-mode regular
-text files support hunk assignment; additions, deletions, mode changes,
-binary files, symlinks and gitlinks require whole-path assignment. Every hunk
-of a hunk-assigned path must be assigned exactly once. See the generated
-[plan schema](../schemas/plan.v1.json)
-for exact fields.
+- Indexed: `{ path = "src/lib.rs", index = 2, fingerprint = "deadbeef" }` (TOML)
+  or `{"path":"src/lib.rs","index":2,"fingerprint":"deadbeef"}` (JSON). The
+  one-based index addresses that path's canonical zero-context hunks;
+  fingerprint is the eight lowercase hex digits from `gitmonger hunks`.
+- Line range: `{ path = "src/lib.rs", lines = "12-14" }` (TOML) or
+  `{"path":"src/lib.rs","lines":"12-14"}` (JSON). This is a positive inclusive
+  new-side range resolved to an index at check time.
 
-Plans assign the net diff between endpoint trees, not the union of changes in
-each range commit. A multi-author range requires `[policy] author = "head"`,
-`"base"` or an explicit identity. `timestamps` may preserve source dates, use
-creation time, or read a complete author-written schedule; gitmonger does not
-invent timestamps. Schedule files are limited to 16,777,216 bytes; larger
-files fail with `plan.schedule` before their contents are parsed. Published
-targets warn by default. If a target is reachable
-from multiple remote refs or a remote branch other than the current upstream,
-applying requires `--published`. The publication check reads at most 65,536
-refs under `refs/remotes/`, symbolic refs included. It walks history from
-those refs and from the target's parents together, newest commit first, and
-stops once every commit the refs reach is expanded or is an ancestor of the
-target, so it usually ends near the target's merge bases; a remote branch that
-diverged long ago extends it back to the divergence. Like Git, it treats
-shallow commits as having no parents. More refs, or more than 1,000,000
-commits in the walk, fail with `repo.resources`, exit 5, rather than report
-the target unpublished; `--published` does not skip the check. The walk
-grows with remote-tracking refs whose history lies far from the target: a
-branch that diverged long ago, a tip far behind it, or an unrelated history
-such as `gh-pages`. `git for-each-ref --sort=committerdate refs/remotes/`
-lists candidates oldest first. To recover, delete such refs locally with
-`git branch -r -d <remote>/<branch>`, but only refs known not to contain the
-target, since a deleted ref no longer counts as publication; then rerun. A
-later fetch restores them unless the remote's fetch refspec is narrowed
-first.
+Mixed, incomplete, unknown or invalid hunk fields fail. Hunk assignment supports
+only unchanged-mode regular text files; additions, deletions, mode changes,
+binaries, symlinks and gitlinks need whole-path assignment. Assign every hunk
+exactly once. See the [plan schema](../schemas/plan.v1.json).
 
-Range plans preserve inherited `Co-authored-by` trailers, and those lines count
-toward `policy.body_wrap` (default 80). `check` or `explain` may report an
-overlong inherited line that was not visible in the draft. Review the source
-trailer, then explicitly raise `body_wrap` to accommodate it when needed.
+Plans cover the net endpoint-tree diff, not the union of range commits.
+Multi-author ranges require `[policy] author = "head"`, `"base"` or an identity.
+`timestamps` may preserve source dates, use creation time or read a complete
+author-written schedule; dates are never invented. Schedule files are limited to
+16,777,216 bytes; larger files fail with `plan.schedule` before parsing.
 
-A target below branch tip is accepted only with a bounded linear suffix.
-Descendants retain trees, messages, identities and dates while parents and
-signatures change. Merges, unrelated targets and exhausted bounds are refused.
+Published targets warn by default. If a target is reachable from multiple remote
+refs or a remote branch other than the current upstream, apply requires
+`--published`; the flag does not skip the check. The check reads at most 65,536
+refs under `refs/remotes/` (including symbolic refs), then walks from their tips
+and the target's parents, newest first, until each reachable commit is expanded
+or is an ancestor of the target. Long-diverged branches extend the walk. Shallow
+commits have no parents, as in Git. More refs or over 1,000,000 walked commits
+fail `repo.resources`, exit 5, rather than claim unpublished. Old, far-behind or
+unrelated refs such as `gh-pages` can exhaust the walk. List candidates oldest
+first with `git for-each-ref --sort=committerdate refs/remotes/`. Remove only
+refs known not to contain the target with `git branch -r -d <remote>/<branch>`;
+deletion removes publication evidence, and fetch restores the ref unless its
+refspec is narrowed.
+
+Range plans retain inherited `Co-authored-by` trailers; they count toward
+`policy.body_wrap` (default 80). Check/explain may find an overlong inherited
+line absent from the draft; review it and raise `body_wrap` if needed.
+
+A target below branch tip is allowed only with a bounded linear suffix.
+Descendants keep trees, messages, identities and dates, while parents and
+signatures change. Merges, unrelated targets and exhausted bounds fail.
 
 ### Python source probes
 
-Python source import probes run in a separate process from the authored gate.
-Gitmonger tries the executable named by `PYTHON` first when set, then `python3`,
-then `python`. It moves to the next candidate only if the executable cannot be
-found; an import failure from a started interpreter is reported without trying
-another. The Python interpreter in the gate command or its virtual environment
-does not select this probe interpreter. Set `PYTHON` to the desired executable
-in the environment that launches gitmonger when the probe needs that
-environment. Each probe imports its file by path with the repository root,
-then the repository's `src` directory when it exists, then the file's own
-directory at the front of the interpreter's import path, so flat, package and
-`src`-layout imports resolve. Successful imports show that the probed files
-import under that interpreter; they do not run project tests or establish test
-coverage. Set `PYTHONDONTWRITEBYTECODE=1` when launching gitmonger to keep
-probes from writing bytecode into the source tree; `-B` on the gate command
-does not affect them.
+Probes use a separate process. Gitmonger tries `PYTHON`, then `python3`, then
+`python`; it falls back only when an executable is missing, not after an import
+failure. The gate interpreter does not choose the probe; set `PYTHON` in
+gitmonger's environment. Each file is imported by path with repository root,
+existing `src`, then its own directory prepended to import paths. Success proves
+import only, not tests or coverage. Set `PYTHONDONTWRITEBYTECODE=1` when
+launching gitmonger to prevent bytecode; gate `-B` does not affect the probe.
 
 ### Rust source probes
 
-For eligible direct Cargo `check`, `test` and `build` gates, Gitmonger points
-`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and `CARGO_BUILD_BUILD_DIR` at one
-private per-session build directory. Sequential gate stages reuse it, then
-Gitmonger removes it when the session ends. Cargo config and inherited
-directory choices are overridden for these gates, so expect cold builds and
-the added build time. If the directory cannot be removed, Gitmonger logs a
-warning with its path on stderr; delete it by hand. If the authored argv
-includes `--target-dir` or `--config`, Gitmonger runs it unchanged and Rust
-source-reachability evidence is incomplete (`gate.unprobed`).
+Eligible direct Cargo `check`, `test` and `build` gates share a private
+per-session build directory via `CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET_DIR` and
+`CARGO_BUILD_BUILD_DIR`; sequential stages reuse it, then remove it. Cargo
+config and inherited directory settings are overridden, so builds may be cold.
+Removal failure logs the path; delete it manually. If gate argv includes
+`--target-dir` or `--config`, it runs unchanged and reachability evidence is
+incomplete (`gate.unprobed`).
 
 ### Gates and signatures
 
-Gate options include `--gate [<cmd>]`, `--gate-from cargo-check|cargo-test|pytest|npm-build`, `--keep-going`,
-`--no-gate-cache` and `--gate-timeout <SECONDS>`. Command strings are split into argv and executed directly,
-without a shell or wrapper, from the repository root. Bare `--gate` selects
-`[policy] gate`; an explicit command or preset overrides it. A saved gate is
-inert unless selected by an apply flag. Apply previews run no gate. Gated
-verification requires a clean working copy, a passing audit, and an explicit
-command or preset; it reads cache notes but never writes them. Bare
-`verify --gate` is a usage error. Base and target baselines run first; a failure
-exits 5 without blaming a split unit. `cargo-check` covers Cargo's
-default targets and members; use `cargo check --workspace --all-targets --locked` when that coverage is needed. Cache notes are host-scoped (see
-[Safety](#3--safety)), but other external tools and most environment are
-outside the cache key, so use `--no-gate-cache` when those inputs change.
+`--gate [<cmd>]`, `--gate-from cargo-check|cargo-test|pytest|npm-build`,
+`--keep-going`, `--no-gate-cache` and `--gate-timeout <SECONDS>` select gate
+behavior. Commands split into argv and run directly from repository root,
+without shell or wrapper. Bare `--gate` selects `[policy] gate`; an explicit
+command/preset overrides it. Saved gates are inert until selected. Preview runs
+no gates. Gated verify requires a clean worktree, passing audit and explicit
+command/preset; it reads but never writes cache notes. Bare `verify --gate` is
+invalid. Baselines run first; failure exits 5 without blaming a unit.
+`cargo-check` covers default targets/members; use `cargo check --workspace --all-targets --locked` for full coverage. Cache limits are in
+[Safety](#3--safety); bypass cache when unkeyed tools or environment change.
 
-`--require-good-signature` on `apply --apply` requires signing to be enabled and
-accepts only signature status `G`; the flag does not enable signing. On verify,
-it audits existing signatures without a signer and requires status `G`.
-`--trailer split-from` opts into the provenance trailer. `--format json`
-selects the result envelope; `--explain <code>` explains a finding. Completion,
-manual and finding-explanation commands need no repository. last uses a disposable fixture and does not establish signed-history
+`--require-good-signature` on `apply --apply` requires configured signing and
+status `G`; it does not enable signing. Verify checks existing signatures
+without a signer and requires `G` with that flag. `--trailer split-from` opts
+into provenance. `--format json` selects the envelope; `--explain <code>`
+explains a finding. Completion, manual and explanation commands need no
+repository. absorb-smoke uses a disposable fixture and does not prove signed-history
 acceptance.
 
 ### Integration limits
 
-For `import-hc`, use hc v0.12.2 rewrite and log JSON; obtain evidence with
-`hc log <parent>..<commit> --json`. Import is read-only and requires complete
-matching log evidence. Missing or empty hunk selections in the rewrite assign
-the whole path. Source indices are zero-based; gitmonger addresses are one-based.
-Inputs are limited to 8 MiB; multiple rewrites and standalone working-copy
-plans are unsupported. A version-pinned [hc fixture](../crates/gitmonger_plan/tests/fixtures/hc_v0_12_2/README.md)
-shows the supported shape.
+`import-hc` accepts hc v0.12.2 rewrite/log JSON with complete matching evidence
+from `hc log <parent>..<commit> --json`. It is read-only; empty hunk selections
+mean whole-path assignment. hc indices are zero-based; gitmonger indices are
+one-based. Inputs are limited to 8 MiB; multiple rewrites and standalone working-copy
+plans are unsupported; see the [pinned
+fixture](../crates/gitmonger_plan/tests/fixtures/hc_v0_12_2/README.md).
 
-The optional import and interoperability commands have narrow scope:
-
-- `import-todo` requires every source commit once, including `drop`; it accepts
-  `pick`, `reword`, `squash`, `fixup` and their one-letter forms. It rejects
-  commands, merge/control flow and fixup flags. Coverage follows the net
-  endpoint diff; the last todo entry touching each changed path owns it. This
-  conversion does not reproduce rebase's patch sequence.
-- `churn` uses bounded base-side blame and co-change history as grouping hints,
-  not build evidence.
-- `forge --independent` prints a separate cherry-pick for each unit onto the
-  authored base, which must match the range base. Dependent units can conflict;
-  review the generated commands before running them.
+- `import-todo` requires each source commit once, including `drop`. It accepts
+  `pick`, `reword`, `squash`, `fixup` and one-letter forms; rejects other
+  commands, merge/control flow and fixup flags. Net endpoint coverage assigns
+  each changed path to its last todo entry. It does not reproduce rebase's patch
+  sequence.
+- `churn` uses bounded base blame and co-change history as grouping hints, not
+  build evidence.
+- `forge --independent` prints separate cherry-picks onto the authored base,
+  which must match the range base; dependent units may conflict. Review commands
+  before running.
 - `export-jj` supports one target at Git `HEAD`, whole-path units, messages and
   bodies. It rejects ranges, hunks, explicit signing/author policy, schedules
-  and gates. Its script checks the target and clean working copy, then runs
-  `verify`; review it before running. It has no rollback or per-step gate. jj
-  owns metadata, and unsigned output fails the final signature audit.
+  and gates. The script checks target and clean worktree, then runs `verify`; it
+  has no rollback or per-step gate. jj owns metadata; unsigned output fails
+  final signature audit.
 
 `cargo dev absorb-smoke [EXECUTABLE]` checks the absorb integration in a disposable repository.
 
@@ -322,268 +270,198 @@ The optional import and interoperability commands have narrow scope:
 
 ## 2 — Findings
 
-`check` is read-only and required before `apply`. Findings are errors unless
-marked as warnings; warnings alone exit 0. Exit codes classify the CLI:
+`check` is read-only and required before apply. Errors fail; warnings alone exit
+0\.
 
 | Exit | Meaning |
 | --- | --- |
 | `0` | Success |
-| `1` | Usage or unreadable/malformed plan |
-| `2` | Parseable plan failed schema or plan checks |
-| `3` | Gate failed on a split unit |
-| `4` | Verification failed: tree, signature or descendant audit |
-| `5` | Repository state unsuitable, including base or target gate failure |
-| `129`, `130`, `143` | Interrupted by `SIGHUP`, `SIGINT` or `SIGTERM` (128 plus the signal) |
+| `1` | Usage error or unreadable/malformed plan |
+| `2` | Parseable plan failed schema/checks |
+| `3` | Split-unit gate failed |
+| `4` | Tree, signature or descendant verification failed |
+| `5` | Repository unsuitable, including base/target gate failure |
+| `129`, `130`, `143` | `SIGHUP`, `SIGINT`, `SIGTERM` (128 plus signal) |
 
 Common findings:
 
 | Code | Meaning and action |
 | --- | --- |
-| `coverage.missing`, `coverage.duplicate`, `coverage.unknown` | Assignment gap, overlap or path outside the endpoint diff; correct path and hunk coverage. |
-| `hunk.unsupported`, `hunk.stale` | Hunk cannot be addressed or its fingerprint changed; refresh `hunks` output or assign the whole path. |
-| `unit.empty` | Unit has no effective paths or hunks; revise or remove it. |
-| `order.forward_reference` | Dependency order fails; reorder or combine dependent units. |
-| `coverage.split_rename`, `coverage.split_structure` | A rename pair, or a file or directory replacement with its affected leaves, is split across units; keep them in one unit. |
-| `order.cycle`, `order.unresolved`, `coverage.split_pair`, `repo.target_published` | Warnings requiring review; published targets require `--published` in the cases described above. |
-| `message.*`, `policy.*` | Commit message or trailer/signing policy conflict; edit message or plan policy. |
-| `repo.dirty`, `repo.detached`, `repo.merge_target`, `repo.base_not_parent` | Repository precondition or base is unsuitable; restore the expected clean branch state. |
-| `repo.target_not_head`, `repo.descendants`, `repo.range_multi_author` | Unsupported suffix or unresolved range authorship; resolve before replay. |
-| `repo.provenance`, `repo.branch_moved`, `repo.undo_stale`, `repo.head_changed` | Ref or stored evidence changed; stop and inspect state. |
-| `gate.base_failed`, `gate.target_failed` | Baseline failed; exit 5, no unit is blamed. |
-| `gate.failed`, `gate.vacuous`, `gate.dirtied_working_copy` | Unit gate failed, source reachability was absent, or tracked files changed; exit 3. |
-| `gate.unprobed`, `gate.untracked_output`, `gate.orphaned_output`, `gate.timeout`, `gate.cache_read`, `gate.cache_write` | Warnings; review missing evidence, output, leftover processes, the timeout or cache status. Untracked output is listed and kept. |
-| `gate.interrupted` | A signal stopped the gate after restoration; exit 128 plus the signal. |
-| `verify.tree_mismatch`, `verify.reparent` | Audited history failed its tree or descendant check; exit 4. |
-| `verify.signature` | `N` fails by default and warns with `--allow-unsigned`; `B` and unknown statuses fail; `E/U/X/Y/R` warn by default and fail in strict mode. `--allow-unsigned` conflicts with `--require-good-signature`. |
-| `todo.*`, `hc.*`, `churn.*`, `jj.*`, `forge.*`, `admin.*` | Command-specific finding; run `gitmonger --explain <code>`. |
+| `coverage.missing`, `coverage.duplicate`, `coverage.unknown` | Assignment gap, overlap or path outside endpoint diff; fix path/hunk coverage. |
+| `hunk.unsupported`, `hunk.stale` | Hunk unsupported or fingerprint changed; refresh `hunks` or assign whole path. |
+| `unit.empty` | No effective paths/hunks; revise or remove unit. |
+| `order.forward_reference` | Dependency order fails; reorder or combine units. |
+| `coverage.split_rename`, `coverage.split_structure` | Rename pair or replacement leaves split; keep together. |
+| `order.cycle`, `order.unresolved`, `coverage.split_pair`, `repo.target_published` | Warnings; review order/pair or published-target rule above. |
+| `message.*`, `policy.*` | Message, trailer or signing policy conflict; edit message/policy. |
+| `repo.dirty`, `repo.detached`, `repo.merge_target`, `repo.base_not_parent` | Clean branch/base precondition fails; restore the expected state. |
+| `repo.target_not_head`, `repo.descendants`, `repo.range_multi_author` | Resolve unsupported suffix or range authorship. |
+| `repo.provenance`, `repo.branch_moved`, `repo.undo_stale`, `repo.head_changed` | Stored evidence or ref changed; stop and inspect state. |
+| `gate.base_failed`, `gate.target_failed` | Baseline failed; exit 5, no unit blamed. |
+| `gate.failed`, `gate.vacuous`, `gate.dirtied_working_copy` | Unit gate failed, reachability absent or tracked files changed; exit 3. |
+| `gate.unprobed`, `gate.untracked_output`, `gate.orphaned_output`, `gate.timeout`, `gate.cache_read`, `gate.cache_write` | Warnings: review missing evidence; untracked output is listed and kept; inspect leftover processes, timeout or cache status. |
+| `gate.interrupted` | Signal stopped the gate after restoration; exit 128 plus signal. |
+| `verify.tree_mismatch`, `verify.reparent` | Tree or descendant audit failed; exit 4. |
+| `verify.signature` | `N` fails unless `--allow-unsigned` (then warns); `B`/unknown fail; `E/U/X/Y/R` warn normally, fail strict. `--allow-unsigned` conflicts with `--require-good-signature`. |
+| `todo.*`, `hc.*`, `churn.*`, `jj.*`, `forge.*`, `admin.*` | Command-specific; run `gitmonger --explain <code>`. |
 
-The [finding catalog](../crates/gitmonger_cli/src/findings.rs) lists every
-current code. Automation should branch on stable `code`, not human-readable
-messages or optional `path` and `unit` fields.
+The [finding catalog](../crates/gitmonger_cli/src/findings.rs) lists all codes.
+Automation should branch on stable `code`, not message or optional
+`path`/`unit`.
 
 ## 3 — Safety
 
-Persistent `apply`, `undo` and pruning preview unless `--apply` is supplied.
-Apply requires a clean working copy on a branch. It reserves a backup before
-building and advances a run ref as commits are created. Publication follows
-plan validation, requested gates, final-tree proof and successful restoration.
-Each created commit object, signature included, is limited to 16,777,216 bytes;
-a larger one fails with `repo.resources` before any ref names it. Unsigned and
-gix-signed commits are checked before they are written. Git's signer writes the
-object itself, so a rejected Git-signed commit stays in the object database,
-unreachable, until garbage collection.
-Previews write no objects, refs, index or files and run no gate or signer.
-Apply, undo, pruning and gated verify share one operation lock in the
-repository's common Git directory, so linked worktrees exclude each other;
-previews do not take it.
+`apply`, `undo` and `backups --prune` preview unless given `--apply`. Apply
+requires a clean working copy on a branch; it reserves a backup, advances a run
+ref as commits are created, then publishes only after plan validation, requested
+gates, final-tree proof and restoration. Each created commit object, signature
+included, is limited to 16,777,216 bytes; a larger one fails with
+`repo.resources` before any ref names it. Gitmonger checks unsigned and
+gix-signed commits before writing. A rejected Git-signed object remains
+unreachable until Git garbage-collects it.
+Previews change no repository state and run no gate or signer. Apply, undo,
+pruning and gated verify share a lock in the common Git directory, including
+across linked worktrees.
 
 A revision may request at most 1,000,000 ancestry steps, summed across its `~N`
 and `^N` suffixes, and may not search commit messages with `:/text` or
-`^{/text}`, because resolving either walks history before any other limit
-applies. Both fail with `repo.resources`, exit 5; name the commit by object ID
-or ref instead.
+`^{/text}`, because resolution walks history before any other limit applies. These fail with `repo.resources`, exit 5;
+use an object ID or ref.
 
-Git subprocesses run with untranslated messages (`LC_ALL=C`, `LANGUAGE=C`), no
-terminal prompt and no repository redirects such as `GIT_DIR` or
-`GIT_INDEX_FILE`, in their own process group like gates. Their stdout is capped
-at 64 MiB and stderr at 1 MiB. Each checkout or restoration scan of the
-working copy or a target tree collects at most 100,000 path records in total
-across its Git outputs and retains at most 100,000 dirty paths. Exceeding a cap
-reports `repo.resources`. Gitmonger and its Git subprocesses read the same
-configuration: system, global (`~/.gitconfig` or XDG), repository and
-`GIT_CONFIG_COUNT` entries. `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
-`GIT_CONFIG_NOSYSTEM` and `GIT_CONFIG_PARAMETERS` (`git -c`) are ignored, so the
-signing default, the signer and verification agree.
+Git subprocesses use `LC_ALL=C`, `LANGUAGE=C`, no terminal prompt and no
+repository redirects such as `GIT_DIR` or `GIT_INDEX_FILE`. Their stdout is
+capped at 64 MiB and stderr at 1 MiB. Each checkout or restoration scan of the working copy or a target tree
+collects at most 100,000 path records in total across its Git outputs and
+retains at most 100,000 dirty paths. Exceeding the cap reports `repo.resources`.
+Gitmonger and Git read system, global, repository and `GIT_CONFIG_COUNT` settings;
+`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM` and
+`GIT_CONFIG_PARAMETERS` are ignored so signing and verification use matching
+configuration.
 
-Gates run serially in the working copy after baselines. Each gate runs in its
-own process group on Unix. When the gate exits, processes that still hold its
-output get two seconds to finish (`gate.orphaned_output` if they do not), and
-then the whole group is killed, so watchers and servers a gate leaves in its
-group do not outlive it. Tracked changes are
-reported and restored, together with the original HEAD where safe. Untracked
-and ignored output is listed but never removed or snapshotted; gate changes to
-pre-existing untracked or ignored files are not restored. `--gate-timeout`
-bounds each gate invocation: a gate still running when it elapses has its
-process group killed, and its stage fails with the stage's usual failure code
-and exit status plus a `gate.timeout` warning. Without it a gate may run
-indefinitely.
+Gates run serially in the working copy after base and target baselines, each in
+its own Unix process group. When a gate exits, processes that still hold its
+output get two seconds to finish (`gate.orphaned_output`), then the group is
+killed.
+Tracked changes are reported and restored with original `HEAD` where safe.
+Untracked and ignored output is listed, never removed or snapshotted; changes to
+pre-existing such files are not restored. `--gate-timeout` kills a timed-out
+group; that stage fails with its normal exit code and `gate.timeout`. Without
+the option a gate may run indefinitely.
 
-Auxiliary Cargo metadata, Python import and TypeScript source probes also run
-with a deadline for each subprocess: the configured `--gate-timeout`, or ten
-seconds when no timeout is configured. A probe timeout stops its process group
-on Unix and marks reachability evidence incomplete (`gate.unprobed`); it does not turn
-a successful authored gate into `gate.failed`.
+Auxiliary Cargo metadata, Python import and TypeScript probes use
+`--gate-timeout`, or ten seconds by default. A Unix timeout kills the probe
+group and marks reachability incomplete (`gate.unprobed`), without turning a
+successful authored gate into `gate.failed`.
 
-Gate notes are host-scoped. Each note records the `release:`, `commit-hash:`
-and `host:` lines of `rustc -vV` and a SHA-256 digest of the sorted names and
-values of three groups of variables in gitmonger's environment: `RUSTFLAGS`,
-`CARGO`, `RUSTUP_TOOLCHAIN` and `LD_PRELOAD`; every variable whose name starts
-with `CARGO_`, `RUSTC` or `RUSTDOC`, such as `CARGO_PROFILE_*`,
-`CARGO_TARGET_<triple>_*`, `CARGO_HOME`, `RUSTC_WRAPPER` and `RUSTDOCFLAGS`;
-and the C toolchain variables the `cc` crate reads for build scripts. These
-are `CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR` and `ARFLAGS`, each also
-followed by `_` and any suffix, such as `CFLAGS_x86_64-unknown-linux-gnu`,
-or preceded by `HOST_` or `TARGET_`, such as `TARGET_CXX`; names that
-merely start with the same letters, such as `CCACHE_DIR`, are not included.
-The digest also covers the path and contents of candidate Cargo
-configuration files found from the repository root:
-`.cargo/config.toml` and `.cargo/config` in that directory and each ancestor,
-then in `CARGO_HOME` (default `~/.cargo`). A relative `CARGO_HOME` is resolved
-from the repository directory where the gate runs. A note is honoured only under the
-same fingerprint; notes from another fingerprint and notes of an earlier
-format version, which do not cover `CARGO`, `RUSTUP_TOOLCHAIN` or
-`LD_PRELOAD`, are cache misses, so those gates rerun. The compiler is
-`RUSTC`, else `CARGO_BUILD_RUSTC`, else the effective `[build].rustc` setting,
-else `rustc`. For compiler selection, `.cargo/config` takes precedence over
-`.cargo/config.toml` in the same directory, nearer configurations override
-ancestor configurations, and Cargo home is consulted last. The compiler runs once per gated session from the
-repository root, with a 10-second limit and 4 KiB output captures. A compiler
-built without its Git commit prints `commit-hash: unknown`, which is recorded
-as is. A compiler that is not installed records `absent` for all three lines,
-so hosts without Rust keep the cache for other gates. If the compiler fails,
-times out or does not print each line once, if the names and values of those
-variables together exceed 1 MiB, or if a configuration file exists but
-cannot be read, exceeds 1 MiB or cannot be parsed, or has a top-level
-`include` key, the session reads and writes no notes and reports a
-`gate.cache_read` warning; the gates still run. Files that a configuration
-includes are not part of the fingerprint, so any `include` key turns the cache
-off rather than risk a stale pass.
-Caching is also disabled when a configured compiler path cannot be resolved
-accurately, including relative `[build].rustc` paths with directory components,
-or when a direct Cargo command supplies `--config` or `-C` before its `--`
-separator. Command-line configuration files and working-directory overrides
-are not included in the host fingerprint.
+Gate-cache notes are host-scoped. Their fingerprint includes `rustc -vV`'s
+`release:`, `commit-hash:` and `host:` plus the sorted names and values of
+`RUSTFLAGS`, `CARGO`, `RUSTUP_TOOLCHAIN`, `LD_PRELOAD`; all `CARGO_*`, `RUSTC*`
+and `RUSTDOC*`; and the `cc` crate's `CC`, `CFLAGS`, `CXX`, `CXXFLAGS`, `AR`,
+`ARFLAGS` variants (target/host prefixes and underscore suffixes). It excludes
+similarly named variables such as `CCACHE_DIR`. It also includes paths and
+contents of `.cargo/config.toml` and `.cargo/config` from the repository root
+through its ancestors, then `CARGO_HOME` (default `~/.cargo`); relative
+`CARGO_HOME` resolves from the repository root. Same-fingerprint notes are
+required; older formats or different fingerprints miss and rerun gates. The
+compiler is `RUSTC`, `CARGO_BUILD_RUSTC`, effective `[build].rustc`, then
+`rustc`; selection follows Cargo precedence (`config` before `config.toml` in a
+directory, nearest directory first, Cargo home last). It runs once per session
+from the root with a 10-second limit and 4 KiB output captures. Missing Rust records
+`absent`; a build without Git commit records `unknown`.
 
-**Host environment.** Gate subprocesses inherit gitmonger's environment and
-the host's tool configuration. Flags from a global `~/.cargo/config.toml`, such
-as `-Ctarget-cpu=native` or a `mold` linker, `RUSTC_WRAPPER` (for example
-`sccache`), C toolchain variables such as `CC` and `CFLAGS`, `LD_PRELOAD` and
-locale variables such as `LANG` and `LC_ALL` all reach gate subprocesses and
-can change their results. Only the variables listed above are part of the
-fingerprint: locale variables and others such as `CCACHE_DIR`, `LDFLAGS` and
-`RANLIB` are not, and a C compiler or preloaded library is identified only by
-the variable values that name it, not by its version or contents. Cargo sets
-`CARGO`, and the rustup proxies set `CARGO_HOME` and `RUSTUP_TOOLCHAIN`, for
-the processes they start; `cargo run` also sets `CARGO_MANIFEST_DIR` and
-`CARGO_PKG_*`. Gitmonger launched through them therefore does not share notes
-with gitmonger launched directly.
-When the host differs from CI, launch gitmonger without `LD_PRELOAD`, and
-bypass the cache when inputs outside the fingerprint, such as locale
-variables, may also differ:
+A failed, timed-out or incomplete compiler probe disables caching with
+`gate.cache_read`. The same applies if the names and values of those variables
+together exceed 1 MiB, or if a compiler path cannot be resolved (including
+relative `[build].rustc` with directory components). If a configuration file
+exists but cannot be read, exceeds 1 MiB or cannot be parsed, gitmonger also
+skips the cache. Top-level `include`, or `--config` or `-C` before `--` on a
+direct Cargo command, disables caching because those inputs are outside the
+fingerprint.
 
-```console
-env -u LD_PRELOAD gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
-```
+**Host environment.** Gates inherit the launcher environment and host tools.
+Global Cargo flags, wrappers, C toolchain variables, `LD_PRELOAD` and locale can
+change results. The fingerprint covers only variables listed above and
+identifies tools by their variable values, not binaries. Cargo/rustup set
+`CARGO`, `CARGO_HOME` and `RUSTUP_TOOLCHAIN`; `cargo run` adds
+`CARGO_MANIFEST_DIR` and `CARGO_PKG_*`, so launch paths may use different notes.
+For CI differences, unset `LD_PRELOAD`; bypass cache for other unkeyed inputs.
 
-On shared hosts, bound gate parallelism by setting `CARGO_BUILD_JOBS` and
-`RUST_TEST_THREADS` when launching gitmonger, for example
-`CARGO_BUILD_JOBS=4 RUST_TEST_THREADS=4`; gates inherit both. `CARGO_BUILD_JOBS`
-is part of the fingerprint, so notes recorded with another value are misses.
+On shared hosts, set `CARGO_BUILD_JOBS` and `RUST_TEST_THREADS` when launching
+gitmonger; gates inherit them. `CARGO_BUILD_JOBS` is fingerprinted, so a
+different value misses cache.
 
-On Unix, `SIGINT`, `SIGTERM` and `SIGHUP` are managed. A signal during the last gate still
-fails the session, so the series is not published. A second signal, or a first one outside
-those phases, exits at once like the default action and can leave the
-recovery state described below.
+Even a signal during the last gate prevents publication. A second
+signal, or a first outside those phases, exits immediately and may leave
+recovery state. Git calls have output bounds but no timeout, and interrupts do
+not stop them: a waiting signer such as `git commit-tree -S` may outlive
+gitmonger. End a lingering process by PID, then inspect recovery state.
 
-Git subprocesses are bounded in output, not in time. Gitmonger sets no
-deadline on a Git call, because a signer prompt or a large repository can
-take a legitimate human-scale time, so a call that waits, such as
-`git commit-tree -S` on a signer that prompts, waits until it finishes. Each
-Git call runs in its own process group and an interrupt does not stop it: the
-signal ends gitmonger as described above, and a Git process that is still
-waiting can outlive it. End such a process by its process id, then inspect
-the recovery state.
+`gate.restored == true` means only that the gate checkout was restored;
+successful `undo --apply` reports `applied == true`. Undo requires a clean
+working copy, a completed run with matching backup and provenance, and a branch
+still naming that run. Inspect its preview before applying. `backups --prune`
+previews and `--prune --apply` deletes. Per branch it retains the newest
+`--keep` slots and completed backup/run pairs; failed run-only slots cannot
+displace the newest undoable pair. `backups --apply` alone is invalid; `--keep 0` selects all matching slots.
 
-`gate.restored == true` means the gate checkout
-was restored; it does not mean undo ran or was applied. Successful
-`undo --apply` instead reports `applied == true` in its undo result.
+Administrative refs are read at most 4,096 per prefix, symbolic refs included.
+`undo` and `backups` read backup, run and reparent prefixes; `apply --apply`
+reads the same prefixes and refuses to add a slot once any of them already holds
+4,096 refs, keeping the inventory readable; `verify` reads reparent receipts.
+Exceeding the cap fails with `repo.resources`, exit 5, before refs change. Prune
+beforehand; if already over cap, pruning cannot run: list `refs/gitmonger/` and
+delete stale refs with `git update-ref -d <ref>`.
 
-Undo requires a clean working copy, a completed run with matching backup and
-provenance, and a branch still naming that run. Inspect its preview before
-`undo --apply`. `backups --prune` previews; `backups --prune --apply` deletes
-selected refs. Per branch, pruning keeps the newest `--keep` slots and also the
-newest `--keep` completed backup/run pairs, so run-only slots left by failed
-applies cannot push the pair that `undo` restores out of retention.
-`backups --apply` alone is a usage error; `--keep 0` selects all matching
-slots.
+After apply, verify or undo fails to restore state, or reports `gate.restored == false`, keep backup/run refs and stop. Inspect branch, `HEAD`, worktree and
+`gitmonger backups`; do not blindly retry, reset or clean. A forced exit during
+a gate can require manual recovery. `forge` prints commands but never pushes.
 
-Administrative refs are read at most 4,096 per prefix, symbolic refs
-included. `undo` and `backups` read `refs/gitmonger/backup/`,
-`refs/gitmonger/run/` and `refs/gitmonger/reparents/`; `apply --apply` reads
-the same prefixes and refuses to add a slot once any of them already holds
-4,096 refs, so those inventories stay readable; `verify` reads
-`refs/gitmonger/reparents/` when it looks for a reparent receipt. A prefix holding more refs fails with
-`repo.resources`, exit 5, naming the prefix and limit, before the command
-changes any ref. Prune stale slots with `backups --prune --apply` before a
-prefix reaches the cap. Beyond it `backups --prune` cannot run: list the refs
-with `git for-each-ref refs/gitmonger/` and delete stale slots with
-`git update-ref -d <ref>`.
-
-If apply, verify or undo fails to restore state, or reports
-`gate.restored == false`, keep backup and run refs and stop. Inspect branch,
-HEAD, working-copy state and `gitmonger backups`. Do not retry blindly, reset
-or clean. A forced exit during a gate, such as a second interrupt, can leave
-the checkout needing manual recovery.
-The tool never pushes; `forge` only prints commands for the caller.
-
-A killed operation can leave its lock behind; later writes then fail with
-`repo.gate_lock`. The lock records the owner's PID, process start time, boot ID,
-host and PID namespace. `gitmonger unlock` reports the owner as `running`, `exited` or
-`unknown`; `unlock --apply` removes the lock only when the owner is `exited`
-and the lock is unchanged since inspection, and otherwise exits 5 and keeps it.
-An owner is `unknown` when its identity cannot be checked, including when it
-ran on another host or in another PID namespace, when process information is
-unavailable or unreadable, or when an older lock lacks the required identity.
-Delete an `unknown` lock by hand
-only after confirming that no gitmonger process uses the repository from any
-worktree or host; the preview prints its path.
+A killed operation can leave `repo.gate_lock`. `unlock` reports its recorded
+PID, process start time, boot ID, host and PID namespace as `running`, `exited`
+or `unknown`. `unlock --apply` removes it only when the owner is provably
+`exited` and the lock is unchanged; otherwise it exits 5 and keeps it. Unknown
+includes another host/namespace, unavailable process info, or an older lock
+without identity. Delete an unknown lock manually only after confirming no
+gitmonger process uses the repository from any worktree or host; preview prints
+the lock path.
 
 ## 4 — Stored state
 
-- **Plans:** applied plans live at `refs/gitmonger/plans/<target-sha>`;
-  `verify` reads the newest record when present.
-- **Gate cache:** notes live at `refs/notes/gitmonger/gate`. Inspect a tree's
-  note with `git notes --ref gitmonger/gate show <tree>`. Use
-  `--no-gate-cache` to bypass reads and writes. Version-five notes are keyed
-  by tree, gate argv and the host fingerprint described in
-  [Safety](#3--safety); notes of earlier versions are misses. Other tools and
-  environment, metadata and refs are outside the cache key. Notes are
-  neither read nor extended past a notes tree, the root or a fanout subtree,
-  over 1 MiB, or once one read or write would load more than 64 MiB of notes
-  trees: reads report `gate.cache_read` and writes `gate.cache_write`
-  warnings, the notes ref and object store stay unchanged, and the gates
-  run. Git and gitmonger keep each tree small by moving notes into fanout
+- **Plans:** Applied plans live at `refs/gitmonger/plans/<target-sha>`; `verify`
+  reads the newest record when present.
+
+- **Gate cache:** Notes live at `refs/notes/gitmonger/gate`; inspect one with
+  `git notes --ref gitmonger/gate show <tree>`. Use `--no-gate-cache` to bypass
+  them. Version-five notes are keyed by tree, gate argv and the host fingerprint
+  in [Safety](#3--safety); older versions miss. Other tools, environment,
+  metadata and refs are outside the key. Notes are not read or extended past a
+  notes tree, root or fanout subtree over 1 MiB, or when a read/write would load
+  more than 64 MiB of notes trees. The command reports `gate.cache_read` or
+  `gate.cache_write`, leaves the notes ref and object store unchanged, and runs
+  the gate. Git and gitmonger keep trees small by moving notes into fanout
   subtrees.
+
 - **Recovery:** `gitmonger backups` lists backup and run refs. Preserve them
   after write or restoration failures.
+
 - **Operation lock:** `gitmonger-gate.lock` in the common Git directory exists
-  only while a write operation runs; inspect a leftover one with
-  `gitmonger unlock`. The adjacent `gitmonger-gate.lock.guard` coordinates
-  acquisition, release and stale removal and remains after the operation.
-  Never delete or replace the guard while any gitmonger process may use the
-  repository; doing so can break mutual exclusion.
+  only during a write operation; inspect leftovers with `gitmonger unlock`. The
+  adjacent `gitmonger-gate.lock.guard` coordinates lock operations and remains
+  afterward. Never delete or replace the guard while a gitmonger process may use
+  the repository; that can break mutual exclusion.
 
 ## 5 — Output
 
-Human output is the default. It shows units and a summary, then identifies the
-first failing unit and reproduction command on failure. `--format json` writes
-one versioned result envelope to stdout and diagnostics to stderr. The envelope
-contains `schema`, `command`, `ok`, `findings` and `summary`; `plan`,
-`import-todo`, `import-hc` and `plan-jj` also contain a `plan` payload when
-they produce a draft. Exit status remains authoritative. Clap help and
-version output stay plain text even with `--format json`.
+Human output shows units/summary and the first failing unit with a reproduction
+command. `--format json` emits a versioned envelope to stdout; diagnostics go to
+stderr. Fields are `schema`, `command`, `ok`, `findings` and `summary`; draft
+commands also include `plan`. Exit status is authoritative; help/version stay
+plain text.
 
-Diagnostic logs go to stderr only, so they never change stdout or the JSON
-envelope. `GITMONGER_LOG` sets the log filter and overrides `RUST_LOG`; when
-both are unset or empty, Gitmonger logs warnings only (`warn`). A filter is a
-comma-separated list of `level` and `target=level` directives, such as `info`
-or `warn,gitmonger_core=debug`; levels are `off`, `error`, `warn`, `info`,
-`debug` and `trace`, and a target matches by prefix. Without a bare level,
-targets that no directive names are silent. Span filters, written
-`target[span]=level` in some Rust tools, are not recognised. An invalid value
-never stops a command: the filter falls back to `warn`, without reading
-`RUST_LOG`, and one warning names the ignored variable. `info` shows the apply
-phases `prepare`, `build`, `gate`, `publish` and `cleanup`, with their
-durations when each closes; `debug` adds subprocess supervision. Log lines
-carry no timestamps and use colour only when stderr is a terminal and
-`NO_COLOR` is unset or empty.
+`GITMONGER_LOG` overrides `RUST_LOG`; unset/empty means `warn`. Filters are
+comma-separated levels or `target=level` (`off`, `error`, `warn`, `info`,
+`debug`, `trace`); targets match prefixes. Without a bare level, unnamed targets
+are silent. Span filters are unsupported. Invalid filters fall back to `warn`
+without reading `RUST_LOG` and warn once. `info` shows apply phases/durations;
+`debug` adds subprocess supervision. Logs have no timestamps and use color only
+on terminal stderr when `NO_COLOR` is unset/empty.
