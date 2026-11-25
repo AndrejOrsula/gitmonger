@@ -172,46 +172,36 @@ fn require_binding_scope(node: Node<'_>) -> Option<Node<'_>> {
                     );
                 }
             }
-            "required_parameter" | "optional_parameter" | "rest_pattern" | "formal_parameter" => {
+            "required_parameter" | "optional_parameter" | "rest_pattern" | "formal_parameter"
                 if current
                     .child_by_field_name("pattern")
                     .or_else(|| current.child_by_field_name("name"))
-                    .is_some_and(|pattern| contains_node(pattern, node))
-                {
-                    return nearest_scope(current, ScopeKind::Function);
-                }
+                    .is_some_and(|pattern| contains_node(pattern, node)) =>
+            {
+                return nearest_scope(current, ScopeKind::Function);
             }
-            "catch_clause" => {
+            "catch_clause"
                 if current
                     .child_by_field_name("parameter")
-                    .is_some_and(|parameter| contains_node(parameter, node))
-                {
-                    return Some(current);
-                }
+                    .is_some_and(|parameter| contains_node(parameter, node)) =>
+            {
+                return Some(current);
             }
             "function_declaration"
             | "function_expression"
             | "class_declaration"
-            | "class_expression" => {
+            | "class_expression"
+            | "enum_declaration"
                 if current
                     .child_by_field_name("name")
-                    .is_some_and(|name| contains_node(name, node))
-                {
-                    let kind = match current.kind() {
-                        "function_expression" => ScopeKind::Function,
-                        "class_expression" => ScopeKind::Class,
-                        _ => ScopeKind::Lexical,
-                    };
-                    return nearest_scope(current, kind);
-                }
-            }
-            "enum_declaration" => {
-                if current
-                    .child_by_field_name("name")
-                    .is_some_and(|name| contains_node(name, node))
-                {
-                    return nearest_scope(current, ScopeKind::Lexical);
-                }
+                    .is_some_and(|name| contains_node(name, node)) =>
+            {
+                let kind = match current.kind() {
+                    "function_expression" => ScopeKind::Function,
+                    "class_expression" => ScopeKind::Class,
+                    _ => ScopeKind::Lexical,
+                };
+                return nearest_scope(current, kind);
             }
             "import_clause" | "namespace_import" => {
                 let binding = current.child_by_field_name("name").or_else(|| {
@@ -743,6 +733,46 @@ const afterAlias = require("./after-alias");
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn resolves_require_shadowing_for_var_let_and_default_imports() {
+        let result = extract_deps(
+            "src/main.ts",
+            br#"
+function varScope() {
+    { var require = local; require("./var-inner"); }
+    { require("./var-sibling"); }
+}
+function lexicalScope() {
+    { let require = local; require("./let-inner"); }
+    { require("./let-sibling"); }
+}
+"#,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        for module in ["./var-inner", "./var-sibling", "./let-inner"] {
+            assert!(!extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        assert!(extraction.references.iter().any(|reference| {
+            reference.module == "./let-sibling" && reference.kind == ReferenceKind::Import
+        }));
+
+        let result = extract_deps(
+            "src/main.ts",
+            br#"import require from "./shim"; require("./shadow");"#,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        assert!(extraction.references.iter().any(|reference| {
+            reference.module == "./shim" && reference.kind == ReferenceKind::Import
+        }));
+        assert!(!extraction.references.iter().any(|reference| {
+            reference.module == "./shadow" && reference.kind == ReferenceKind::Import
+        }));
     }
 
     #[test]
