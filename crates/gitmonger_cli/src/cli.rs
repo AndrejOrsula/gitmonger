@@ -12,11 +12,11 @@ pub enum Format {
     /// Human-readable output.
     #[default]
     Human,
-    /// JSON result envelope.
+    /// JSON output.
     Json,
 }
 
-/// Plan generation strategy.
+/// How to group changes in a plan.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Strategy {
     /// Group paths by directory.
@@ -24,11 +24,11 @@ pub enum Strategy {
     Dir,
     /// Group paths by dependencies.
     Dep,
-    /// Group paths by commit churn.
+    /// Group files using Git history.
     Churn,
 }
 
-/// Forge review provider.
+/// Where to open reviews.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ForgeProvider {
     /// Print GitHub `gh pr create` commands.
@@ -47,16 +47,16 @@ pub enum Trailer {
 /// The commands implemented by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Draft a plan (TOML by default).
+    /// Create a plan (TOML by default).
     Plan {
-        /// Commit or range (default HEAD).
+        /// Commit or range to plan (default HEAD).
         #[arg(value_name = "COMMIT|RANGE")]
         commit: Option<String>,
         /// Planning strategy.
         #[arg(long, value_enum, default_value_t = Strategy::Dir)]
         strategy: Strategy,
     },
-    /// Import a bounded rebase todo as a read-only plan.
+    /// Import a rebase todo file as a read-only plan.
     ImportTodo {
         /// Todo-list file to import.
         #[arg(value_name = "TODO")]
@@ -65,12 +65,12 @@ pub enum Command {
         #[arg(long, required = true, value_name = "RANGE")]
         range: String,
     },
-    /// Import an hc rewrite entry with matching log evidence.
+    /// Import an hc rewrite entry using matching log output.
     ImportHc {
         /// hc rewrite JSON file.
         #[arg(value_name = "REWRITE")]
         rewrite: PathBuf,
-        /// Matching `hc log --json` evidence file.
+        /// Matching output from `hc log --json`.
         #[arg(long, required = true, value_name = "PATH")]
         evidence: PathBuf,
     },
@@ -88,21 +88,21 @@ pub enum Command {
         /// Base branch for the first review.
         #[arg(long, required = true, value_name = "BRANCH")]
         base: String,
-        /// Generated branch prefix.
+        /// Prefix for generated branch names.
         #[arg(long, default_value = "gitmonger")]
         branch_prefix: String,
-        /// Cherry-pick each unit onto the base for a separate review.
+        /// Cherry-pick each unit onto the base for its own review.
         #[arg(long)]
         independent: bool,
     },
     /// Write shell completions to stdout.
     Completions {
-        /// Shell supported by clap-complete.
+        /// Shell to complete commands for.
         shell: String,
     },
     /// Write the root manual page to stdout.
     Man,
-    /// Resolve a Jujutsu change ID to a Git commit.
+    /// Resolve a Jujutsu change ID to its Git commit.
     ResolveJj {
         /// Change ID or unique prefix.
         #[arg(value_name = "CHANGE")]
@@ -125,17 +125,17 @@ pub enum Command {
         /// Plan file to export.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
-        /// Jujutsu executable path.
+        /// Path to the Jujutsu executable.
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// List bounded hunks in eligible changed text files.
+    /// List hunks in changed text files the tool can read.
     Hunks {
         /// Commit or range.
         #[arg(value_name = "COMMIT|RANGE")]
         commit: String,
     },
-    /// Show dependency order for a plan.
+    /// Show the order required by a plan's dependencies.
     Order {
         /// Plan file.
         #[arg(value_name = "PLAN")]
@@ -153,58 +153,58 @@ pub enum Command {
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
     },
-    /// Preview a split. Use `--apply` to write commits and move the branch.
+    /// Preview a split. `--apply` writes commits and moves the branch.
     Apply {
         /// Plan file to apply.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
-        /// Select and configure the gate.
+        /// Choose the check command from the plan or command line.
         #[command(flatten)]
         gate: GateArgs,
         /// Write commits and move the current branch.
         #[arg(long)]
         apply: bool,
-        /// Allow applying a published target.
+        /// Allow changes to a target already pushed to a remote.
         #[arg(long)]
         published: bool,
-        /// Require good signatures on created commits.
+        /// Require valid signatures on new commits.
         #[arg(long)]
         require_good_signature: bool,
         /// Add a `Split-from` trailer with the source target.
         #[arg(long, value_enum)]
         trailer: Option<Trailer>,
     },
-    /// Verify a history range against a target tree.
+    /// Check that a history range matches a target commit's files.
     Verify {
         /// History range.
         #[arg(value_name = "RANGE")]
         range: String,
-        /// Select and configure the gate.
+        /// Choose a check command on the command line.
         #[command(flatten)]
         gate: GateArgs,
-        /// Target commit whose tree the range must match.
+        /// Target commit whose files the range must match.
         #[arg(long, required = true, value_name = "COMMIT")]
         against: String,
-        /// Require good signatures on all commits.
+        /// Require valid signatures on every commit.
         #[arg(long)]
         require_good_signature: bool,
         /// Allow unsigned commits and report warnings.
         #[arg(long, conflicts_with = "require_good_signature")]
         allow_unsigned: bool,
     },
-    /// Preview restoring the latest backup. Use `--apply` to restore it.
+    /// Preview undo. `--apply` restores the backup.
     Undo {
-        /// Restore the backup and move the current branch.
+        /// Restore the backup and move the branch.
         #[arg(long)]
         apply: bool,
     },
-    /// Inspect the operation lock. Use `--apply` to remove an abandoned lock.
+    /// Inspect the lock. `--apply` removes an abandoned lock.
     Unlock {
         /// Remove only if the lock owner is known to have exited.
         #[arg(long)]
         apply: bool,
     },
-    /// List backup/run refs. `--prune` previews removal.
+    /// List backup and run refs. `--prune` previews removal.
     Backups {
         /// Preview pruning old refs.
         #[arg(long)]
@@ -225,7 +225,7 @@ pub struct Cli {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value = "human")]
     pub format: Format,
-    /// Explain a finding or error code without a repository.
+    /// Explain a finding or error code without opening a repository.
     #[arg(long, global = true, value_name = "CODE")]
     pub explain: Option<String>,
     /// Command.

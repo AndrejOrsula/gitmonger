@@ -1,10 +1,8 @@
-//! Resource limits of the command-line frontend, one definition per bounded
-//! surface.
+//! Size limits for files read by the CLI.
 //!
-//! The frontend bounds each file it reads before parsing. The importer input
-//! limits are the planner crate's, re-exported through the facade and again
-//! at their established [`crate::interop`] paths. `docs/commands.md` quotes
-//! the plan file limit; the test below keeps both in step.
+//! Each file is size-limited before parsing. The planner crate defines the
+//! import limits; this module re-exports them. `docs/commands.md` lists the
+//! plan file limit, which the test below checks.
 
 pub use gitmonger::limits::{MAX_HC_INPUT_BYTES, MAX_TODO_BYTES};
 
@@ -24,7 +22,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/commands.md");
         let doc_text = docs::prose(&path).expect("docs/commands.md is readable");
         let quoted = format!(
-            "Plan files are limited to {} bytes ({}).",
+            "Plans are limited to {} bytes ({}).",
             docs::grouped(MAX_PLAN_BYTES as u64),
             docs::binary_size(MAX_PLAN_BYTES as u64)
         );

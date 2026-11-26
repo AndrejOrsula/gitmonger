@@ -1,11 +1,5 @@
-//! Bounded reachability evidence for direct Cargo gates.
-//!
-//! Cargo's textual dep-info files are useful only when the gate rewrites them.
-//! An old dep-info file can describe a previous compilation and therefore
-//! cannot prove that the current unit was reachable. This module records a
-//! fingerprint before a direct Cargo gate and accepts only new or rewritten,
-//! Makefile-shaped dep-info files afterwards. A rewrite is evidenced by
-//! changed bytes or a changed filesystem modification timestamp.
+//! Lists the Rust sources a Cargo command used. Only new or changed dep-info
+//! files count. Older files may describe an earlier build.
 
 mod api;
 mod dep_info;

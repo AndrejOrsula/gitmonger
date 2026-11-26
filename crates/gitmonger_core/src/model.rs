@@ -1,16 +1,12 @@
-//! The version-one plan model and its canonical text formats.
+//! Version-one plan types and canonical text formats.
 //!
-//! Parsing deliberately has two stages.  The TOML or JSON parser first checks
-//! syntax, then Serde converts the generic value into the strongly typed plan.
-//! A syntactically valid value with a missing, wrongly typed, or unknown field
-//! is therefore reported as a schema error.
+//! TOML and JSON parsing checks syntax first, then converts values to plan
+//! types. Missing, mistyped, or unknown fields are schema errors.
 //!
 //! # Examples
 //!
-//! A hunk reference takes one of two shapes: a one-based index with the
-//! fingerprint that `gitmonger hunks` reports, or a new-side line range that
-//! checking later resolves to an index. Both shapes survive a round trip
-//! through either canonical format:
+//! A hunk uses either a one-based index and fingerprint, or a new-side line
+//! range that checking resolves to an index. Both formats round-trip:
 //!
 //! ```
 //! use gitmonger_core::model::{self, PlanFormat};
@@ -32,8 +28,7 @@
 //! };
 //! assert_eq!((indexed.index, indexed.fingerprint.as_str()), (1, "0f3a9c12"));
 //! assert_eq!(indexed.lines, None);
-//! // Until checking resolves it, a line range carries index zero and no
-//! // fingerprint.
+//! // A line range carries index zero and no fingerprint until resolved.
 //! assert_eq!((ranged.index, ranged.fingerprint.as_str()), (0, ""));
 //! assert_eq!(ranged.lines.as_deref(), Some("40-52"));
 //!
@@ -54,9 +49,9 @@ use thiserror::Error;
 /// The text format used by a plan file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlanFormat {
-    /// TOML, the review-oriented house format.
+    /// TOML, the default review format.
     Toml,
-    /// JSON, the machine-oriented format.
+    /// JSON, for machine use.
     Json,
 }
 
@@ -116,7 +111,7 @@ pub enum ParseError {
         /// The parser's diagnostic.
         message: String,
     },
-    /// The input is syntactically valid but does not match the plan schema.
+    /// Syntax is valid, but the value does not match the plan schema.
     #[error("invalid {format} plan schema: {message}")]
     Schema {
         /// The format whose value could not be converted to a plan.
@@ -124,7 +119,7 @@ pub enum ParseError {
         /// The conversion diagnostic.
         message: String,
     },
-    /// A typed plan could not be rendered in the requested format.
+    /// The typed plan could not be serialized.
     #[error("could not serialise {format} plan: {message}")]
     Serialization {
         /// The format serializer that failed.
@@ -155,7 +150,7 @@ impl ParseError {
 pub struct Plan {
     /// The target commit and timestamp policy.
     pub meta: Meta,
-    /// Commit and gate policy.  Omitted policy uses [`Policy::default`].
+    /// Commit policy. Omitted policy uses [`Policy::default`].
     #[serde(default)]
     pub policy: Policy,
     /// Ordered units.  The wire key is singular `unit` to match TOML's
@@ -169,11 +164,11 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Meta {
-    /// Commit or range being split.
+    /// Commit or range to split.
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     pub target: String,
-    /// Parent or range base.  `auto` selects the target's parent.
+    /// Parent or range base. `auto` selects the target's parent.
     #[serde(default = "default_base")]
     #[cfg_attr(feature = "schema", schemars(length(min = 1)))]
     #[serde(deserialize_with = "deserialize_non_empty_string")]
@@ -194,26 +189,26 @@ pub enum Timestamps {
     /// Preserve the source commit's timestamps.
     #[default]
     Preserve,
-    /// Use the creation clock, clamped monotonically by the replayer.
+    /// Use the creation clock, kept monotonic by replay.
     Now,
     /// Read author-written timestamps from [`Meta::schedule`].
     Schedule,
 }
 
-/// Commit policy and gate configuration.
+/// Commit policy and optional command run on the base, target, and split
+/// commits.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
-    /// Whether signing is explicitly enabled or disabled.  `None` follows
-    /// Git's signing configuration.
+    /// Signing choice. `None` follows Git configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sign: Option<bool>,
     /// Signing backend.
     pub signer: Signer,
     /// Add a `Signed-off-by` trailer.
     pub signoff: bool,
-    /// Subject style to enforce during checking.
+    /// Subject style to enforce.
     pub style: MessageStyle,
     /// Maximum body line width.
     pub body_wrap: usize,
@@ -225,7 +220,7 @@ pub struct Policy {
     pub deny_trailers: Vec<String>,
     /// Path groups that should remain in one unit.
     pub couples: Vec<Vec<String>>,
-    /// Gate command argv, passed directly without a shell.
+    /// Command and arguments, run without a shell.
     pub gate: Vec<String>,
     /// Author selector for a multi-author range: `head`, `base`, or `Name <email>`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -292,10 +287,8 @@ pub struct Unit {
     /// Paths copied into this unit from the target tree.
     #[serde(default)]
     pub paths: Vec<String>,
-    /// Hunk references.  Checking resolves them against the target diff;
-    /// regular text paths with unchanged modes are accepted. Additions,
-    /// deletions, mode changes, binary files, symlinks, and gitlinks remain
-    /// whole-path changes.
+    /// Hunk references resolved against the target diff. Only regular text
+    /// files with unchanged modes support hunks; other changes use whole paths.
     #[serde(default)]
     pub hunks: Vec<Hunk>,
 }
@@ -336,28 +329,22 @@ impl Unit {
     }
 }
 
-/// A stable reference to one hunk in a path's target diff.
-///
-/// Indices are one-based within the path's diff.  The fingerprint is the
-/// first eight lowercase hexadecimal characters of the hunk content's SHA-256
-/// digest.  A new-side line range is accepted as a reserved sugar form and
-/// carried in `lines` until checking resolves it to an index.  Hunk
-/// application is intentionally outside this read-only model phase.
+/// A hunk in a path's target diff. `index` is its one-based position;
+/// `fingerprint` is the first eight lowercase hexadecimal digits of SHA-256
+/// over the hunk content. Alternatively, `lines` names a new-side range that
+/// checking resolves to a hunk index.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(with = "HunkSchema"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hunk {
     /// Repository-relative path containing the hunk.
     pub path: String,
-    /// One-based hunk index within the path's diff.
-    ///
-    /// A value of zero marks the reserved line-range form, which is carried in
-    /// [`Hunk::lines`].
+    /// One-based position in the path's diff. Zero denotes a range in `lines`.
     pub index: usize,
-    /// Eight-character lowercase hexadecimal SHA-256 prefix.  Empty when
-    /// `lines` carries the reserved line-range form.
+    /// First eight lowercase SHA-256 hex digits of the hunk content; empty
+    /// when `lines` is set.
     pub fingerprint: String,
-    /// Optional new-side line range sugar, for example `12-14`.
+    /// New-side line range, for example `12-14`, resolved by checking.
     pub lines: Option<String>,
 }
 

@@ -7,13 +7,11 @@ use gitmonger_vcs::write::{Storage, Writer};
 
 use super::{AdminError, LockOwnerReport, UnlockReport};
 
-/// Inspect the repository operation lock and, with `write`, remove it when
-/// its recorded owner provably exited.
+/// Inspect the operation lock and remove it with `write` only after its owner
+/// is confirmed to have exited.
 ///
-/// The preview reads the lock file only. A write refuses to remove a lock
-/// whose owner still runs, whose liveness cannot be established (another
-/// host, an older release's empty lock file, a platform without process
-/// start times), or that changed since it was read.
+/// Preview only reads the lock file. Write refuses a running or unknown owner
+/// and a lock that changed after inspection.
 ///
 /// # Errors
 ///

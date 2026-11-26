@@ -19,7 +19,7 @@ pub struct VerifyOptions {
     pub require_good_signature: bool,
     /// Permit unsigned commits, reporting them as warnings.
     pub allow_unsigned: bool,
-    /// Execute the authored gate in the repository work-tree after auditing.
+    /// Run the authored check command in the working tree after auditing.
     pub gate: Option<GateOptions>,
 }
 
@@ -32,14 +32,14 @@ pub struct VerifiedCommit {
     pub signature: char,
 }
 
-/// The complete read-only verification result.
+/// Read-only verification findings and audited commits.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct VerifyReport {
-    /// Gate execution and restoration evidence, when requested and run.
+    /// Check output and checkout restoration, when requested and run.
     pub gate: Option<GateReport>,
-    /// Coverage, tree, signature, and provenance findings.
+    /// Coverage, tree, signature, and saved plan results.
     pub findings: Vec<Finding>,
-    /// Counts for the audited commit series and net source paths.
+    /// Audited commit and source path counts.
     pub summary: Summary,
     /// Resolved range base object id.
     pub base: String,
@@ -56,8 +56,8 @@ pub struct VerifyReport {
 }
 
 impl VerifyReport {
-    /// Return the public exit code: repository errors take precedence over
-    /// verification errors, then gate and coverage errors. Warnings succeed.
+    /// Return the exit code. Repository errors take precedence, followed by
+    /// verification, check command, and coverage errors. Warnings succeed.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         let gate_exit = self.gate.as_ref().map(GateReport::exit_code);
@@ -83,7 +83,7 @@ impl VerifyReport {
     }
 }
 
-/// Errors that prevent the verification audit from being run.
+/// Errors that prevent verification.
 #[derive(Debug, Error)]
 pub enum VerifyError {
     /// The repository backend could not read the requested object or state.
@@ -119,8 +119,8 @@ pub enum VerifyError {
         /// Resource failure detail.
         message: String,
     },
-    /// The explicit gate argv is not directly executable.
-    #[error("invalid gate argv: {message}")]
+    /// The explicit check command arguments cannot be run.
+    #[error("invalid check command arguments: {message}")]
     Usage {
         /// Validation detail.
         message: String,
@@ -169,17 +169,17 @@ impl VerifyError {
     }
 }
 
-/// Verify `range` against the independent target commit `against`.
+/// Verify `range` against target commit `against`.
 ///
-/// Uses in-memory storage unless a gate is requested. Gated verification
-/// checks out commits temporarily and restores the original working copy.
+/// Uses memory storage unless a check command runs. It temporarily checks out
+/// commits, then restores the working copy.
 ///
 /// # Errors
 ///
 /// Returns [`VerifyError`] if repository data cannot be read, the range is not
-/// a linear first-parent history, tree data is invalid, or audit limits or
-/// allocations fail. Invalid gate arguments and conflicting signature
-/// policies are usage errors.
+/// a linear first-parent history, tree data is invalid, or limits or
+/// allocations are exceeded. Invalid check command arguments and conflicting
+/// signature policies are usage errors.
 pub fn verify(
     path: &Path,
     range: &str,
@@ -208,14 +208,14 @@ pub fn verify(
     Ok(report)
 }
 
-/// Verify using an already opened read-only backend.
+/// Verify using an opened read-only backend.
 ///
 /// # Errors
 ///
 /// Returns [`VerifyError`] if repository data cannot be read, the range is
 /// empty, non-ancestral, or contains a merge commit, tree data is invalid, or
-/// audit limits or allocations fail. Requesting a gate or conflicting
-/// signature policies is a usage error.
+/// limits or allocations are exceeded. Requesting a check command or
+/// conflicting signature policies is a usage error.
 pub fn verify_with_backend<B: VcsBackend>(
     backend: &B,
     range: &str,
@@ -229,7 +229,7 @@ pub fn verify_with_backend<B: VcsBackend>(
     }
     if options.gate.is_some() {
         return Err(VerifyError::Usage {
-            message: "gated verification requires the repository-backed verify entry point"
+            message: "verification with a check command requires the repository-backed entry point"
                 .to_owned(),
         });
     }

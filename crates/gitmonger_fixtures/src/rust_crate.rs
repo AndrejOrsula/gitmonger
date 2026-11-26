@@ -42,9 +42,9 @@ impl RustCrateFixture {
 
     /// Return a file-level plan with the crate root last.
     ///
-    /// This is complete at file granularity but deliberately vacuous under a
-    /// Rust gate until the root is introduced. The positive plan groups each
-    /// module with the matching root hunk instead.
+    /// This assigns every changed file, but Rust cannot compile it until the
+    /// root declares the modules. The working plan pairs each module with its
+    /// declaration in the root file.
     #[must_use]
     pub fn reference_plan(&self) -> &str {
         &self.plan_toml

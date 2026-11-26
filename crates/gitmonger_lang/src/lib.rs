@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Language-aware dependency extraction.
+//! Extract module imports and declarations.
 
 mod c;
 mod extract;

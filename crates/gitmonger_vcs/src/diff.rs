@@ -1,7 +1,7 @@
-//! Bounded, in-process text diff primitives.
+//! Builds bounded text diffs in-process.
 //!
 //! Saved v1 plans identify these hunks by position and fingerprint. A fixed
-//! diff implementation keeps the same addresses when endpoint lines repeat.
+//! algorithm keeps those identifiers stable when endpoint lines repeat.
 
 use std::ops::Range;
 
@@ -31,9 +31,9 @@ pub enum DiffError {
     #[error("blob contains a NUL byte and has no text hunk representation")]
     Binary,
     /// The line diff could not represent or allocate its intermediate state.
-    #[error("text diff resources are unavailable: {message}")]
+    #[error("cannot build text diff: {message}")]
     Resources {
-        /// Resource failure detail.
+        /// Why the diff could not be built.
         message: String,
     },
 }

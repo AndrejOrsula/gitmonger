@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Version-control backend boundary and implementations.
+//! Git access and updates.
 
 pub mod checkout;
 pub mod churn;

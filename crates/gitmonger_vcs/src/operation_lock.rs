@@ -1,4 +1,5 @@
-//! Exclusive lock for persistent apply, undo, backup pruning, and gated verify.
+//! Exclusive lock for persistent apply, undo, backup pruning, and verification
+//! that updates the cache.
 //!
 //! Those operations hold it for their whole run. It lives beside the refs and
 //! notes in Git's common directory, so linked worktrees exclude one another.

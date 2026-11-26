@@ -1,11 +1,10 @@
 //! Bounded subprocess capture for fixtures.
 //!
-//! Fixtures sit below `gitmonger_vcs` in the dependency graph, so they cannot
-//! use its supervisor. [`capture`] replaces `Command::output`, which waits
-//! forever and keeps all output: it runs the command in its own process group,
-//! limits the bytes kept from each stream and the time spent, and kills the
-//! group when either limit is reached. A descendant that keeps a pipe open
-//! after the direct child exits counts as a hang and meets the same deadline.
+//! This crate sits below `gitmonger_vcs`, so it cannot use that crate's
+//! process supervisor. [`capture`] runs a command in its own process group,
+//! limits runtime and captured output, and kills the group when a limit is
+//! reached. It also times out if a child keeps an output pipe open after the
+//! command exits.
 
 use std::io::{self, Read, Write};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
@@ -13,7 +12,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Bounds on one captured subprocess.
+/// Runtime and output limits for one command.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Time allowed for the process to exit and close its output.
@@ -22,12 +21,12 @@ pub struct Limits {
     pub max_output_bytes: u64,
 }
 
-/// Bounds for fixed Git commands; output covers the 100 MiB fixture blob.
+/// Limits for Git commands, including the 100 MiB fixture blob.
 pub const GIT_LIMITS: Limits = Limits {
     timeout: Duration::from_mins(5),
     max_output_bytes: 256 * 1024 * 1024,
 };
-/// Bounds for Cargo checks of small fixture crates.
+/// Limits for Cargo checks of small fixture crates.
 #[cfg(test)]
 pub(crate) const CARGO_LIMITS: Limits = Limits {
     timeout: Duration::from_mins(15),

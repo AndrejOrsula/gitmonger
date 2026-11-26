@@ -1,6 +1,6 @@
-//! Direct, bounded execution of gate argv without a shell.
+//! Runs a command without a shell and limits saved output.
 //!
-//! Returns the raw child status and bounded output bytes; callers render them.
+//! Returns the command status and output bytes; callers format them.
 
 use std::io;
 use std::path::Path;
@@ -14,14 +14,13 @@ use crate::process::{self as supervisor, Options};
 
 pub use crate::limits::MAX_CAPTURE_BYTES;
 
-/// Default timeout for auxiliary reachability probes when no gate timeout
-/// is set.
+/// Default time limit for source checks.
 pub(super) const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which captured output stream encountered a process error.
 pub use crate::process::Stream as ProcessStream;
 
-/// The raw status returned by a completed gate child.
+/// Command exit status.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProcessStatus {
     /// Exit code when the child returned normally.
@@ -61,11 +60,11 @@ const fn signal_of(_status: ExitStatus) -> Option<i32> {
     None
 }
 
-/// Raw gate output and status.
+/// Command output and status.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProcessResult {
-    /// Raw child status.  A non-success status is still a successful process
-    /// invocation and is returned as `Ok` so callers can classify it.
+    /// Child status. A failed command still returns `Ok`, so callers can
+    /// classify its result.
     pub status: ProcessStatus,
     /// Raw bytes captured from standard output; they may not be UTF-8.
     pub stdout: Vec<u8>,
@@ -79,36 +78,36 @@ pub struct ProcessResult {
     pub stderr_truncated: bool,
 }
 
-/// Failure while validating or running a gate process.
+/// Invalid command or error running it.
 #[derive(Debug, Error)]
 pub enum ProcessError {
-    /// No executable and arguments were supplied.
-    #[error("gate argv is empty")]
+    /// No command or arguments were supplied.
+    #[error("empty command")]
     EmptyArgv,
-    /// The executable entry is empty.
-    #[error("gate executable is empty")]
+    /// The command name is empty.
+    #[error("empty program name")]
     EmptyExecutable,
-    /// An argv entry contains an embedded NUL byte.
-    #[error("gate argv entry {index} contains a NUL byte")]
+    /// An argument contains a NUL byte, which the operating system cannot pass.
+    #[error("command argument {index} contains a NUL byte")]
     NulArgument {
         /// Zero-based argv entry containing the NUL byte.
         index: usize,
     },
-    /// The executable could not be started.
-    #[error("could not spawn gate: {source}")]
+    /// The operating system could not start the command.
+    #[error("could not start command: {source}")]
     Spawn {
         /// Operating-system spawn error.
         #[source]
         source: io::Error,
     },
-    /// A required child pipe was unavailable.
-    #[error("gate {stream} pipe was unavailable")]
+    /// The command output pipe could not be opened.
+    #[error("command {stream} pipe was unavailable")]
     MissingPipe {
         /// Missing output stream.
         stream: ProcessStream,
     },
-    /// A reader thread could not be created.
-    #[error("could not capture gate {stream}: {source}")]
+    /// Could not start the thread that reads command output.
+    #[error("could not start the {stream} reader: {source}")]
     ReaderSpawn {
         /// Output stream assigned to the reader.
         stream: ProcessStream,
@@ -116,22 +115,22 @@ pub enum ProcessError {
         #[source]
         source: io::Error,
     },
-    /// The process status could not be collected.
-    #[error("could not wait for gate: {source}")]
+    /// Could not collect the command exit status.
+    #[error("could not wait for command: {source}")]
     Wait {
         /// Operating-system wait error.
         #[source]
         source: io::Error,
     },
-    /// The child could not be stopped.
-    #[error("could not stop gate: {source}")]
+    /// Could not stop the command process.
+    #[error("could not stop command: {source}")]
     Kill {
         /// Operating-system kill error.
         #[source]
         source: io::Error,
     },
-    /// Reading a child output stream failed.
-    #[error("could not read gate {stream}: {source}")]
+    /// Reading command output failed.
+    #[error("could not read command {stream}: {source}")]
     Capture {
         /// Output stream that failed.
         stream: ProcessStream,
@@ -139,14 +138,14 @@ pub enum ProcessError {
         #[source]
         source: io::Error,
     },
-    /// A bounded output buffer could not be allocated.
-    #[error("could not allocate bounded gate {stream} output")]
+    /// Could not allocate the limited command output buffer.
+    #[error("not enough memory for command {stream}")]
     CaptureResources {
         /// Output stream whose buffer could not grow.
         stream: ProcessStream,
     },
-    /// A capture reader thread terminated unexpectedly.
-    #[error("gate {stream} capture thread terminated unexpectedly")]
+    /// The command output reader stopped unexpectedly.
+    #[error("the {stream} reader stopped unexpectedly")]
     ReaderPanic {
         /// Output stream assigned to the thread.
         stream: ProcessStream,
@@ -171,11 +170,11 @@ impl ProcessError {
     }
 }
 
-/// Validate an argv vector before touching the repository or spawning a child.
+/// Check the command arguments before accessing the repository or starting it.
 ///
-/// The first entry is the executable.  Empty argument values after it are
-/// valid and are passed through unchanged; an embedded NUL is rejected in any
-/// entry because operating-system process APIs cannot represent it.
+/// The first entry names the command. Empty values after it are
+/// valid and pass through unchanged. An argument with a NUL byte is rejected
+/// because the operating system cannot pass it to a process.
 ///
 /// # Errors
 ///
@@ -196,13 +195,13 @@ pub fn validate_argv(argv: &[String]) -> Result<(), ProcessError> {
     Ok(())
 }
 
-/// Run an argv gate in `repository`, directly and with bounded output capture.
+/// Run the command in `repository` and limit saved output.
 ///
-/// The command receives a null standard input, the repository as its current
-/// directory, and independent pipes for standard output and standard error.
-/// Both pipes are drained concurrently so a verbose child cannot deadlock on
-/// a full pipe.  A non-zero or signal status is returned in [`ProcessResult`]
-/// rather than converted into an error.
+/// The command receives no standard input and runs from `repository`. Its
+/// standard output and error use separate pipes.
+/// Both pipes are read concurrently so a full pipe cannot block the command.
+/// A non-zero exit or signal status appears in [`ProcessResult`]
+/// instead of being returned as an error.
 ///
 /// # Errors
 ///
@@ -212,27 +211,25 @@ pub fn run(repository: &Path, argv: &[String]) -> Result<ProcessResult, ProcessE
     run_with_target_dir(repository, argv, None, None).map(|supervised| supervised.result)
 }
 
-/// A gate result together with supervision facts that are not part of the
-/// cached result.
+/// Command output, timeout, interrupt and open-pipe status.
 #[derive(Debug)]
 pub(super) struct Supervised {
     /// Raw status and bounded output.
     pub(super) result: ProcessResult,
-    /// Whether a descendant held an output stream open after the gate exited.
+    /// Whether a process started by the command kept output open after it exited.
     pub(super) orphaned: bool,
-    /// Whether the timeout elapsed and the gate's process group was killed.
+    /// Whether the command timed out and its process group was killed.
     pub(super) timed_out: bool,
-    /// Whether an interrupt request stopped the gate.
+    /// Whether an interrupt stopped the command.
     pub(super) interrupted: bool,
 }
 
-/// Run a gate while directing Cargo builds to an owned target directory.
+/// Run the command with Cargo builds directed to an owned target directory.
 ///
-/// The argument vector remains literal. The override is applied only through
-/// the child environment, which Cargo gives precedence over configuration
-/// files. The gate runs in its own process group, which is killed once the
-/// gate exits, `timeout` elapses or an interrupt is requested; see
-/// [`crate::process`].
+/// Arguments pass through unchanged. The target override uses child environment
+/// variables, which Cargo gives precedence over configuration
+/// files. Its process group is killed when the command exits, times out, or
+/// receives an interrupt; see [`crate::process`].
 pub(super) fn run_with_target_dir(
     repository: &Path,
     argv: &[String],

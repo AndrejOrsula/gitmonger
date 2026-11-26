@@ -10,7 +10,7 @@ use serde_json::{Map, Value};
 use crate::cli::Format;
 use crate::error::ErrorCode;
 
-/// Versioned result-envelope schema identifier.
+/// Versioned JSON output schema name.
 pub const SCHEMA: &str = "gitmonger.result.v1";
 
 #[derive(serde::Serialize)]
@@ -52,7 +52,7 @@ pub fn write_plan(
     write_named_plan(out, format, "plan", plan, report)
 }
 
-/// Write a plan, using `command` as its JSON envelope name.
+/// Write a plan, using `command` as its JSON command name.
 ///
 /// # Errors
 ///
@@ -89,7 +89,7 @@ pub fn write_error(
     write_failure(out, format, command, code.as_str(), message)
 }
 
-/// Write a failure with its stable finding code.
+/// Write a failure with its finding code.
 ///
 /// # Errors
 ///
@@ -104,7 +104,7 @@ pub fn write_failure(
     write_failure_with_findings(out, format, command, finding_code, message, &[], None)
 }
 
-/// Write a failure with findings and optional details.
+/// Write a failure with findings and optional extra details.
 ///
 /// # Errors
 ///
@@ -149,7 +149,7 @@ pub fn write_failure_with_findings(
 
 /// Write a serialized command report.
 ///
-/// JSON output uses the shared envelope; command-specific fields come from the report.
+/// JSON output includes common fields and the report's command-specific fields.
 ///
 /// # Errors
 ///
@@ -169,7 +169,7 @@ pub fn write_report<T: Serialize>(
     Ok(status)
 }
 
-/// Build an error envelope for callers attaching diagnostics.
+/// Build a JSON error record for callers that add details.
 #[must_use]
 pub fn error_envelope(command: &str, code: ErrorCode, message: &str) -> Value {
     error_record(command, code.as_str(), message)
@@ -382,11 +382,11 @@ fn write_human_gate(out: &mut impl Write, gate: &Value) -> io::Result<()> {
     }
     if let Some(untracked) = gate.get("untracked").and_then(Value::as_array) {
         for path in untracked.iter().filter_map(Value::as_str) {
-            writeln!(out, "gate untracked {path}")?;
+            writeln!(out, "check untracked {path}")?;
         }
     }
     if let Some(restored) = gate.get("restored").and_then(Value::as_bool) {
-        writeln!(out, "gate restored={restored}")?;
+        writeln!(out, "check restored={restored}")?;
     }
     Ok(())
 }
@@ -396,7 +396,7 @@ fn write_human_gate_run(out: &mut impl Write, run: &Value, index: usize) -> io::
         return Ok(());
     };
     let stage = gate_stage(run.get("stage"), index);
-    write!(out, "gate {stage}")?;
+    write!(out, "check {stage}")?;
     if let Some(oid) = run.get("oid").and_then(Value::as_str) {
         write!(out, " oid={oid}")?;
     }
@@ -836,13 +836,13 @@ mod tests {
         )
         .expect("human gate output");
         let text = String::from_utf8(output).expect("human output");
-        assert!(text.contains("gate unit 2 oid=abc tree=def cached=false"));
+        assert!(text.contains("check unit 2 oid=abc tree=def cached=false"));
         assert!(text.contains("stdout:\n    out"));
         assert!(text.contains("stderr:\n    err"));
         assert!(text.contains("probe:\n  result success=false code=6"));
         assert!(text.contains("stderr:\n    probe"));
-        assert!(text.contains("gate untracked gate.log"));
-        assert!(text.contains("gate restored=true"));
+        assert!(text.contains("check untracked gate.log"));
+        assert!(text.contains("check restored=true"));
     }
 
     #[test]

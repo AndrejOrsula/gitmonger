@@ -1,8 +1,7 @@
-//! Disposable git-absorb and gitmonger interoperability smoke test.
+//! Compare git-absorb and gitmonger in a temporary repository.
 //!
-//! The smoke test owns its repository through `GitRepository`. It never opens
-//! or rewrites the caller's repository; the absorb executable is only invoked
-//! after the caller explicitly supplies `ABSORB_ENV`.
+//! The test uses only its own repository and never opens or changes the
+//! caller's. It runs git-absorb only when the caller sets `ABSORB_ENV`.
 
 use std::env;
 use std::io;
@@ -14,24 +13,24 @@ use gitmonger_fixtures::{GIT_LIMITS, GitRepository, Limits};
 use serde::Serialize;
 use thiserror::Error as ThisError;
 
-/// Environment variable naming the git-absorb executable for the smoke test.
+/// Environment variable naming the git-absorb executable.
 pub const ABSORB_ENV: &str = "GITMONGER_ABSORB_BIN";
 
 const TRUE_EDITOR: &str = "/usr/bin/true";
 
-/// Errors returned by the absorb interoperability smoke test.
+/// Errors returned by the git-absorb comparison.
 #[derive(Debug, ThisError)]
 pub enum Error {
-    /// The caller did not opt into the external-tool smoke test.
+    /// The caller did not supply the git-absorb executable.
     #[error("set {ABSORB_ENV} to the git-absorb executable")]
     MissingExecutable,
     /// The configured path is not a regular file.
     #[error("{ABSORB_ENV} does not name a regular file: {0}")]
     InvalidExecutable(PathBuf),
-    /// The disposable fixture repository could not be created or inspected.
+    /// The temporary repository could not be created or inspected.
     #[error("fixture operation failed: {0}")]
     Fixture(#[from] gitmonger_fixtures::Error),
-    /// The gitmonger read-only backend could not inspect the fixture.
+    /// Gitmonger could not inspect the temporary repository.
     #[error("repository inspection failed: {0}")]
     Repository(String),
     /// An external command could not be run to completion within its
@@ -56,8 +55,8 @@ pub enum Error {
         /// Captured standard error.
         stderr: String,
     },
-    /// The smoke test observed an unexpected interoperability result.
-    #[error("P8.3 smoke expectation failed: {0}")]
+    /// The comparison produced an unexpected result.
+    #[error("git-absorb comparison failed: {0}")]
     Expectation(String),
     /// The gitmonger replay could not be applied.
     #[error("gitmonger apply failed: {0}")]
@@ -67,7 +66,7 @@ pub enum Error {
     Verify(#[from] gitmonger::VerifyError),
 }
 
-/// Machine-readable evidence emitted by a successful smoke test.
+/// Machine-readable results from a successful comparison.
 #[derive(Debug, Serialize)]
 pub struct Report {
     /// Configured absorb executable path.
@@ -106,7 +105,7 @@ pub struct Report {
     pub refs_preserved: bool,
 }
 
-/// Run the smoke test using `ABSORB_ENV`.
+/// Run the comparison using `ABSORB_ENV`.
 ///
 /// # Errors
 ///
@@ -117,15 +116,15 @@ pub fn run_from_env() -> Result<Report, Error> {
     run(PathBuf::from(executable))
 }
 
-/// Run the absorb roundtrip in a newly-created disposable repository.
+/// Run git-absorb and gitmonger in a new temporary repository.
 ///
 /// All subprocesses receive direct argument vectors. The fixture is removed
 /// when this function returns.
 ///
 /// # Errors
 ///
-/// Returns a typed error when the executable is unavailable, a subprocess
-/// fails, or any smoke-test invariant is violated.
+/// Returns a typed error if the executable is unavailable, a command fails,
+/// or a checked result differs from expectations.
 pub fn run(executable: impl AsRef<Path>) -> Result<Report, Error> {
     let executable = validate_executable(executable.as_ref())?;
     ensure_editor()?;

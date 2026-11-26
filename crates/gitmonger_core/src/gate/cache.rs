@@ -1,10 +1,8 @@
-//! Bounded, versioned payloads for repository-local gate notes.
+//! Versioned command results cached in repository-local Git notes.
 //!
-//! The VCS layer owns the note object and its tree key.  This module owns the
-//! bytes stored in that note, including the source evidence needed to decide
-//! whether a later cache hit still covers the current unit, and the host
-//! fingerprint that scopes a note to the toolchain and build environment that
-//! produced it.
+//! The VCS layer owns each note and its tree key. This module encodes the
+//! stored bytes, source paths used to check later cache hits, and host and
+//! build settings used to decide whether a result can be reused.
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -25,64 +23,53 @@ use crate::limits::{
 pub use crate::limits::{MAX_FINGERPRINT_FIELD_BYTES, MAX_NOTE_BYTES};
 use crate::process as supervisor;
 
-/// Version of the gate-note payload understood by this crate.
+/// Command-result cache format version understood by this crate.
 pub const CACHE_VERSION: u32 = 5;
 
 /// Release, commit hash and host recorded when the compiler is not installed.
 const ABSENT_COMPILER: &str = "absent";
 
-/// Name prefixes of the environment variables covered by
-/// [`HostFingerprint::build_env_sha256`] in addition to
-/// [`BUILD_ENV_VARIABLES`] and the C toolchain variables of
-/// [`C_TOOLCHAIN_VARIABLES`]. Cargo reads every configuration key from a
-/// `CARGO_*` variable and also takes its home, network, registry and unstable
-/// settings from them; `RUSTC*` and `RUSTDOC*` variables select, wrap or
-/// configure the compiler and rustdoc.
+/// Environment-variable prefixes included in
+/// [`HostFingerprint::build_env_sha256`]. Cargo uses `CARGO_*` variables for
+/// configuration, home, network, registry and unstable settings. `RUSTC*` and
+/// `RUSTDOC*` variables select or configure the compiler and rustdoc.
 ///
 /// No selected variable is excluded. Gitmonger cannot change its own
 /// environment: the workspace forbids `unsafe`, which `std::env::set_var`
 /// requires. The Cargo target-directory overrides of
-/// [`super::process::run_with_target_dir`] are set on the gate child only, so
+/// [`super::process::run_with_target_dir`] are set on each command only, so
 /// they never reach the environment this module reads.
 const BUILD_ENV_PREFIXES: [&str; 3] = ["CARGO_", "RUSTC", "RUSTDOC"];
 
-/// Environment variables covered by [`HostFingerprint::build_env_sha256`] in
-/// addition to every variable that starts with one of [`BUILD_ENV_PREFIXES`]
-/// and the C toolchain variables of [`C_TOOLCHAIN_VARIABLES`]. `CARGO` and
-/// `RUSTUP_TOOLCHAIN` select the Cargo and toolchain a nested gate command
-/// runs, and `LD_PRELOAD` loads code into every gate process.
+/// Additional environment variables included in
+/// [`HostFingerprint::build_env_sha256`]. `CARGO` and `RUSTUP_TOOLCHAIN` select
+/// the Cargo command and toolchain; `LD_PRELOAD` loads code into each command.
 const BUILD_ENV_VARIABLES: [&str; 4] = ["CARGO", "LD_PRELOAD", "RUSTFLAGS", "RUSTUP_TOOLCHAIN"];
 
-/// Base names of the C and C++ toolchain variables covered by
-/// [`HostFingerprint::build_env_sha256`]. The `cc` crate, which build scripts
-/// use to compile C and C++ code, reads each base as `<base>_<target>`, with
-/// the target triple as given or with underscores for its separators, as
-/// `HOST_<base>` or `TARGET_<base>`, and as `<base>` itself; it also reads
-/// switches such as `CC_ENABLE_DEBUG_OUTPUT`. For each base the digest
-/// therefore covers the exact name, every name that starts with `<base>_`,
-/// `HOST_<base>` and `TARGET_<base>`, but not other names that merely start
-/// with the base, such as `CCACHE_DIR`. Other `cc` variables, such as
-/// `RANLIB`, `CXXSTDLIB` and `CRATE_CC_NO_DEFAULTS`, are not covered.
+/// Base names of C and C++ toolchain variables included in
+/// [`HostFingerprint::build_env_sha256`]. The `cc` crate reads each base name,
+/// target-specific forms such as `<base>_<target>`, and `HOST_<base>` or
+/// `TARGET_<base>`. Other `cc` variables such as `CCACHE_DIR`, `RANLIB`,
+/// `CXXSTDLIB` and `CRATE_CC_NO_DEFAULTS` are not included.
 const C_TOOLCHAIN_VARIABLES: [&str; 6] = ["CC", "CFLAGS", "CXX", "CXXFLAGS", "AR", "ARFLAGS"];
 
-/// Domain separator of the build-environment digest encoding. Version one
+/// Tag for the build-settings hash format. Version one
 /// covered only `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `RUSTC_WRAPPER`,
 /// `RUSTC_WORKSPACE_WRAPPER` and `CARGO_BUILD_*`. Version two covered
 /// `RUSTFLAGS` and every `CARGO_*`, `RUSTC*` and `RUSTDOC*` variable but no C
 /// toolchain variable. Version three added the C toolchain variables but not
 /// `CARGO`, `LD_PRELOAD` or `RUSTUP_TOOLCHAIN`. Each new separator keeps the
-/// notes the previous one fingerprinted from matching a wider environment that
-/// happens to select the same variables.
+/// notes written with an earlier hash format from matching today's settings.
 const BUILD_ENV_DOMAIN: &[u8] = b"gitmonger-gate-build-env-v4\0";
 
-/// Separator between the variables and the Cargo configuration files in the
-/// build-environment digest encoding.
+/// Separator between environment variables and Cargo configuration files in
+/// the build-settings hash.
 const CARGO_CONFIG_DOMAIN: &[u8] = b"gitmonger-gate-cargo-config-v1\0";
 
-/// Whether a direct Cargo gate supplies config or a working directory outside
-/// the files this module fingerprints. The contents of `--config PATH` can
-/// change while the gate argv stays the same, and `-C` changes Cargo's config
-/// search root, so these invocations cannot safely use notes.
+/// Whether a direct Cargo command uses settings this module cannot check. The
+/// contents of `--config PATH` can change without changing the command
+/// arguments, and `-C` changes where Cargo searches for configuration, so the
+/// result cannot safely be reused.
 pub(super) fn has_cargo_config_override(argv: &[String]) -> bool {
     let Some(program) = argv
         .first()
@@ -110,52 +97,50 @@ pub(super) fn has_cargo_config_override(argv: &[String]) -> bool {
     false
 }
 
-/// A versioned gate result stored in a tree-keyed repository note.
+/// A cached command result stored in a repository note keyed by tree.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheEntry {
     /// Wire-format version.
     pub version: u32,
-    /// SHA-256 identity of the exact gate argv vector.
+    /// SHA-256 hash of the exact command argument list.
     pub argv_hash: String,
-    /// Toolchain and build environment under which the result was recorded.
+    /// Compiler and build settings used for this result.
     pub host: HostFingerprint,
     /// Unix timestamp at which the result was recorded.
     pub date: i64,
-    /// Raw child result, including bounded output captures.
+    /// Child result, including captured output up to the size limit.
     #[serde(deserialize_with = "deserialize_process_result")]
     pub result: ProcessResult,
-    /// Reachability evidence collected while running the gate.
+    /// Source paths found while running the command.
     pub evidence: Vec<SourceEvidence>,
 }
 
-/// Reachability evidence for one language or probe implementation.
+/// Source paths found by one language check.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceEvidence {
-    /// Name of the language or probe which produced this evidence.
+    /// Language checked.
     pub language: String,
-    /// Repository-relative source paths observed by the probe.
+    /// Repository-relative source paths found by the check.
     pub sources: BTreeSet<String>,
-    /// Repository-relative Rust paths explicitly proven absent within their
-    /// fresh, unambiguous Cargo package scope.
+    /// Repository-relative Rust paths confirmed absent from newly built
+    /// targets in their Cargo package.
     pub negative_paths: BTreeSet<String>,
-    /// Whether source collection completed without an evidence gap. This does
-    /// not mean every requested path is covered; `sources` and `negative_paths`
-    /// express the path evidence.
+    /// Whether collection completed. This does not mean every requested path
+    /// was checked; see `sources` and `negative_paths`.
     pub complete: bool,
-    /// Explanation for incomplete or unavailable evidence.
+    /// Why collection was incomplete or unavailable.
     pub reason: Option<String>,
 }
 
-/// Toolchain and build environment under which a gate result was recorded.
+/// Compiler and build settings used for the cached result.
 ///
-/// A note is honoured only when its fingerprint equals the current session's,
-/// so a verdict produced under one compiler release or commit, host triple,
-/// set of Cargo, compiler and C toolchain variables or Cargo configuration is
-/// not reused where they differ. A Cargo configuration file with an `include`
-/// key yields no fingerprint, because the files it includes are not digested.
-/// Locale and other tools are not covered.
+/// A note is reused only when these values match the current session. This
+/// covers the compiler version and host, selected Cargo and compiler
+/// environment variables, C toolchain settings, and Cargo configuration.
+/// Configuration files with an `include` key disable caching because the
+/// included files are not checked. Locale and other tools are not covered.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostFingerprint {
@@ -177,10 +162,10 @@ pub struct HostFingerprint {
     pub build_env_sha256: String,
 }
 
-/// Why the host could not be fingerprinted.
+/// Why the host and build settings could not be checked.
 ///
-/// Without a fingerprint a gate session neither reads nor writes notes; the
-/// gates themselves still run.
+/// Without these details, a command session does not read or write cache
+/// notes. Commands still run.
 #[derive(Debug, Error)]
 pub enum FingerprintError {
     /// The compiler could not be started or supervised.
@@ -192,13 +177,13 @@ pub enum FingerprintError {
         #[source]
         source: supervisor::Error,
     },
-    /// The compiler was still running at the probe deadline.
+    /// The compiler was still running when the check timed out.
     #[error("`{program} -vV` was still running after {} s", RUSTC_PROBE_TIMEOUT.as_secs())]
     TimedOut {
         /// Compiler that was invoked.
         program: String,
     },
-    /// An interrupt request stopped the probe.
+    /// An interrupt request stopped the check.
     #[error("`{program} -vV` was interrupted")]
     Interrupted {
         /// Compiler that was invoked.
@@ -210,7 +195,7 @@ pub enum FingerprintError {
         /// Compiler that was invoked.
         program: String,
     },
-    /// The compiler printed more than the bounded capture retains.
+    /// The compiler printed more than the output limit allows.
     #[error("`{program} -vV` printed more than {MAX_RUSTC_PROBE_OUTPUT_BYTES} bytes")]
     Oversized {
         /// Compiler that was invoked.
@@ -244,38 +229,37 @@ pub enum FingerprintError {
     },
 }
 
-/// Fingerprint the toolchain and build environment that a gate started in
-/// `work_dir` inherits.
+/// Record the compiler and build settings a command in `work_dir` inherits.
 ///
 /// The compiler follows Cargo's precedence: `RUSTC`, `CARGO_BUILD_RUSTC`, the
 /// effective supported `build.rustc` config value, then `rustc` from `PATH`.
 /// It runs once per call as
 /// `<compiler> -vV`, directly and under the bounded supervisor: from
 /// `work_dir`, so a `rust-toolchain.toml` override applies as it does for the
-/// gate, with the inherited environment, a null standard input, a ten-second
+/// command, with the inherited environment, a null standard input, a ten-second
 /// deadline, 4 KiB output captures and its own process group.
 ///
 /// # Errors
 ///
-/// Returns an error when the compiler cannot run, is interrupted, does not exit
-/// successfully within the deadline, prints more than 4 KiB, or does not print
-/// exactly one valid `release:`, `commit-hash:` and `host:` line, when the
-/// environment cannot be digested or the names and values of its `CARGO_*`,
-/// `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS`, `CARGO`, `RUSTUP_TOOLCHAIN`,
-/// `LD_PRELOAD` and C toolchain variables (see
-/// [`HostFingerprint::build_env_sha256`]) exceed 1 MiB together, or when a
-/// Cargo configuration file exists but cannot be read, exceeds 1 MiB, is not
-/// valid UTF-8 TOML or has a top-level `include` key, or a configured compiler
-/// cannot be resolved accurately. Callers must then treat
-/// every note as a cache miss. A compiler that is not installed is not an
+/// Returns an error when the compiler cannot run, is interrupted, misses the
+/// deadline, prints more than 4 KiB, or does not print exactly one valid
+/// `release:`, `commit-hash:` and `host:` line. It also fails if the build
+/// settings cannot be read or exceed the size limit. The recorded settings
+/// include `CARGO_*`, `RUSTC*`, `RUSTDOC*`, `RUSTFLAGS`, `CARGO`,
+/// `RUSTUP_TOOLCHAIN`, `LD_PRELOAD` and C toolchain variables (see
+/// [`HostFingerprint::build_env_sha256`]). If these settings exceed 1 MiB
+/// together, or a Cargo configuration file cannot be read, exceeds 1 MiB, is
+/// not valid UTF-8 TOML or has a top-level `include` key, or a configured
+/// compiler cannot be resolved accurately, callers treat every note as a
+/// cache miss. A compiler that is not installed is not an
 /// error: all three compiler fields read `absent`, so notes recorded without
 /// a compiler match only while it stays absent.
 pub fn host_fingerprint(work_dir: &Path) -> Result<HostFingerprint, FingerprintError> {
     fingerprint_host(work_dir, std::env::vars_os(), std::env::home_dir())
 }
 
-/// Fingerprint the host as [`host_fingerprint`] does, with `variables` as the
-/// environment and `home_dir` as the user's home directory.
+/// Check host settings as [`host_fingerprint`] does, using `variables` and
+/// `home_dir` as the environment and home directory.
 ///
 /// The Cargo home and the compiler are read from the same selected variables
 /// the digest covers.
@@ -464,8 +448,8 @@ fn probe_rustc(
     };
     let outcome = match supervisor::run(command, &options) {
         Ok(outcome) => outcome,
-        // A host without the compiler still fingerprints: its notes match only
-        // while the compiler stays absent, so non-Rust gates keep the cache.
+        // Notes from a host without the compiler match only while it stays
+        // absent, so commands that do not use Rust can still use the cache.
         Err(supervisor::Error::Spawn { source }) if source.kind() == io::ErrorKind::NotFound => {
             return Ok((
                 ABSENT_COMPILER.to_owned(),
@@ -787,7 +771,7 @@ fn append_bytes(output: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ()> {
     Ok(())
 }
 
-/// Construct a version-five cache entry.
+/// Construct a version-five cached command result.
 #[must_use]
 pub fn new(
     hash: String,
@@ -806,30 +790,31 @@ pub fn new(
     }
 }
 
-/// Serialize and validate one gate-note payload.
+/// Encode and validate one cached command result.
 ///
 /// # Errors
 ///
-/// Returns a descriptive error when the entry is not a version-five payload,
-/// contains an invalid gate identity, host fingerprint, status, output capture,
-/// source path, or evidence bound, or serializes beyond [`MAX_NOTE_BYTES`].
+/// Returns an error if the entry has the wrong format version, command hash,
+/// host settings, process status, captured output or source path; exceeds a
+/// collection limit; or is larger than [`MAX_NOTE_BYTES`].
 pub fn encode(entry: &CacheEntry) -> Result<Vec<u8>, String> {
     validate_entry(entry)?;
     let bytes = serde_json::to_vec(entry)
-        .map_err(|error| format!("could not encode gate cache: {error}"))?;
+        .map_err(|error| format!("could not encode command-result cache: {error}"))?;
     if bytes.len() > MAX_NOTE_BYTES {
-        return Err(format!("gate cache payload exceeds {MAX_NOTE_BYTES} bytes"));
+        return Err(format!(
+            "command-result cache note exceeds {MAX_NOTE_BYTES} bytes"
+        ));
     }
     Ok(bytes)
 }
 
-/// Decode a gate-note payload for the expected gate identity and host.
+/// Read a cached command result for the expected command and host settings.
 ///
 /// Malformed, unknown-version (including version-four and earlier, which do
 /// not digest `CARGO`, `LD_PRELOAD` or `RUSTUP_TOOLCHAIN`),
-/// oversized, invalid, differently keyed, or other-host payloads are cache
-/// misses.  The caller must still compare the returned source evidence with
-/// the current unit before treating the result as a hit.
+/// oversized or mismatched notes are cache misses. The caller must still check
+/// that the recorded source paths cover the current unit.
 #[must_use]
 pub fn decode(
     bytes: &[u8],
@@ -849,16 +834,22 @@ pub fn decode(
 
 fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
     if entry.version != CACHE_VERSION {
-        return Err(format!("unsupported gate cache version {}", entry.version));
+        return Err(format!(
+            "unsupported command-result cache format version {}",
+            entry.version
+        ));
     }
     if !valid_hash(&entry.argv_hash) {
-        return Err("gate cache argv hash must be 64 lowercase hexadecimal characters".to_owned());
+        return Err(
+            "command-result cache argument hash must be a 64-character lowercase SHA-256 hex digest"
+                .to_owned(),
+        );
     }
     validate_host_fingerprint(&entry.host)?;
     validate_process_result(&entry.result)?;
     if entry.evidence.len() > MAX_GATE_EVIDENCE_ENTRIES {
         return Err(format!(
-            "gate cache contains more than {MAX_GATE_EVIDENCE_ENTRIES} evidence entries"
+            "command-result cache contains more than {MAX_GATE_EVIDENCE_ENTRIES} source records"
         ));
     }
 
@@ -875,31 +866,31 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
     let mut languages = BTreeSet::new();
     for evidence in &entry.evidence {
         if evidence.language.is_empty() {
-            return Err("gate cache evidence language is empty".to_owned());
+            return Err("command-result cache source-record language is empty".to_owned());
         }
         if !languages.insert(&evidence.language) {
             return Err(format!(
-                "gate cache contains duplicate {} evidence",
+                "command-result cache contains duplicate source records for {}",
                 evidence.language
             ));
         }
         add_text_bytes(&mut total_text_bytes, evidence.language.len())?;
         if evidence.sources.len() > MAX_GATE_SOURCES_PER_EVIDENCE {
             return Err(format!(
-                "one gate cache evidence entry contains more than {MAX_GATE_SOURCES_PER_EVIDENCE} sources"
+                "one command-result cache source record contains more than {MAX_GATE_SOURCES_PER_EVIDENCE} source paths"
             ));
         }
         if evidence.negative_paths.len() > MAX_GATE_SOURCES_PER_EVIDENCE {
             return Err(format!(
-                "one gate cache evidence entry contains more than {MAX_GATE_SOURCES_PER_EVIDENCE} negative paths"
+                "one command-result cache source record contains more than {MAX_GATE_SOURCES_PER_EVIDENCE} absent source paths"
             ));
         }
         total_sources = total_sources
             .checked_add(evidence.sources.len())
-            .ok_or_else(|| "gate cache source count overflow".to_owned())?;
+            .ok_or_else(|| "command-result cache source count overflow".to_owned())?;
         if total_sources > MAX_GATE_TOTAL_SOURCES {
             return Err(format!(
-                "gate cache contains more than {MAX_GATE_TOTAL_SOURCES} sources"
+                "command-result cache contains more than {MAX_GATE_TOTAL_SOURCES} source paths"
             ));
         }
         for source in &evidence.sources {
@@ -908,10 +899,10 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
         }
         total_sources = total_sources
             .checked_add(evidence.negative_paths.len())
-            .ok_or_else(|| "gate cache path count overflow".to_owned())?;
+            .ok_or_else(|| "command-result cache path count overflow".to_owned())?;
         if total_sources > MAX_GATE_TOTAL_SOURCES {
             return Err(format!(
-                "gate cache contains more than {MAX_GATE_TOTAL_SOURCES} paths"
+                "command-result cache contains more than {MAX_GATE_TOTAL_SOURCES} paths"
             ));
         }
         for path in &evidence.negative_paths {
@@ -924,7 +915,7 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
     }
     if total_text_bytes > MAX_NOTE_BYTES {
         return Err(format!(
-            "gate cache evidence exceeds {MAX_NOTE_BYTES} aggregate bytes"
+            "command-result cache source records exceed {MAX_NOTE_BYTES} aggregate bytes"
         ));
     }
     Ok(())
@@ -933,10 +924,10 @@ fn validate_entry(entry: &CacheEntry) -> Result<(), String> {
 fn add_text_bytes(total: &mut usize, additional: usize) -> Result<(), String> {
     *total = total
         .checked_add(additional)
-        .ok_or_else(|| "gate cache evidence byte count overflow".to_owned())?;
+        .ok_or_else(|| "command-result cache source-record byte count overflow".to_owned())?;
     if *total > MAX_NOTE_BYTES {
         return Err(format!(
-            "gate cache evidence exceeds {MAX_NOTE_BYTES} aggregate bytes"
+            "command-result cache source records exceed {MAX_NOTE_BYTES} aggregate bytes"
         ));
     }
     Ok(())
@@ -945,22 +936,22 @@ fn add_text_bytes(total: &mut usize, additional: usize) -> Result<(), String> {
 fn validate_host_fingerprint(host: &HostFingerprint) -> Result<(), String> {
     if !valid_fingerprint_field(host.rustc_release.as_bytes()) {
         return Err(format!(
-            "gate cache rustc release must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
+            "cached compiler release must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
         ));
     }
     if !valid_fingerprint_field(host.rustc_commit_hash.as_bytes()) {
         return Err(format!(
-            "gate cache rustc commit hash must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
+            "cached compiler commit hash must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
         ));
     }
     if !valid_fingerprint_field(host.rustc_host.as_bytes()) {
         return Err(format!(
-            "gate cache rustc host must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
+            "cached compiler host must be 1 to {MAX_FINGERPRINT_FIELD_BYTES} printable ASCII bytes"
         ));
     }
     if !valid_hash(&host.build_env_sha256) {
         return Err(
-            "gate cache build environment digest must be 64 lowercase hexadecimal characters"
+            "cached build-settings hash must be a 64-character lowercase SHA-256 hex digest"
                 .to_owned(),
         );
     }
@@ -979,19 +970,19 @@ fn validate_process_status(status: &ProcessStatus) -> Result<(), String> {
         (Some(0), true, None) => Ok(()),
         (Some(code), false, None) if code != 0 => Ok(()),
         (None, false, Some(signal)) if signal > 0 => Ok(()),
-        _ => Err("gate cache contains an inconsistent raw process status".to_owned()),
+        _ => Err("cached command result has an inconsistent process status".to_owned()),
     }
 }
 
 fn validate_output(stream: &str, bytes: &[u8], truncated: bool) -> Result<(), String> {
     if bytes.len() > MAX_CAPTURE_BYTES {
         return Err(format!(
-            "gate cache {stream} output exceeds {MAX_CAPTURE_BYTES} bytes"
+            "cached command {stream} exceeds the {MAX_CAPTURE_BYTES}-byte output limit"
         ));
     }
     if truncated && bytes.len() != MAX_CAPTURE_BYTES {
         return Err(format!(
-            "gate cache {stream} is marked truncated without a full bounded capture"
+            "cached command {stream} is marked truncated without a full-size capture"
         ));
     }
     Ok(())
@@ -1007,34 +998,34 @@ fn valid_hash(hash: &str) -> bool {
 
 fn validate_source_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
-        return Err("gate cache source path is empty".to_owned());
+        return Err("cached source path is empty".to_owned());
     }
     if path.as_bytes().contains(&0) {
-        return Err("gate cache source path contains a NUL byte".to_owned());
+        return Err("cached source path contains a NUL byte".to_owned());
     }
     if path.contains('\\') {
-        return Err("gate cache source path contains a backslash".to_owned());
+        return Err("cached source path contains a backslash".to_owned());
     }
     if path.starts_with('/') || path.ends_with('/') {
         return Err(format!(
-            "gate cache source path is not repository-relative: {path}"
+            "cached source path is not repository-relative: {path}"
         ));
     }
     let mut components = path.split('/');
     let Some(first) = components.next() else {
-        return Err("gate cache source path is empty".to_owned());
+        return Err("cached source path is empty".to_owned());
     };
     if first.is_empty() || matches!(first.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
     {
         return Err(format!(
-            "gate cache source path is not repository-relative: {path}"
+            "cached source path is not repository-relative: {path}"
         ));
     }
     if path
         .split('/')
         .any(|component| component.is_empty() || component == "." || component == "..")
     {
-        return Err(format!("gate cache source path is not normalized: {path}"));
+        return Err(format!("cached source path is not normalized: {path}"));
     }
     Ok(())
 }

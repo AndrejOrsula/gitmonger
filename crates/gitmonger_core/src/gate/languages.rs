@@ -1,10 +1,7 @@
-//! Reachability probes for language gates.
+//! Finds the sources Python imports and TypeScript compiles.
 //!
-//! These probes are deliberately narrower than the gates that motivate them.
-//! Python is checked by importing each requested source path in its own direct
-//! interpreter invocation.  TypeScript is checked only when the gate itself is
-//! a direct `tsc` invocation; the same arguments are used with the compiler's
-//! file-list output enabled.
+//! Python checks import each requested file in a separate interpreter run.
+//! Direct `tsc` commands use the same arguments with file listing enabled.
 
 use std::collections::BTreeSet;
 use std::env;
@@ -69,15 +66,15 @@ sys.modules[module_name] = module
 spec.loader.exec_module(module)
 "#;
 
-/// Reachability evidence from a language probe.
+/// Source paths found by a language check.
 #[must_use]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LanguageEvidence {
-    /// Repository-relative paths accepted by the probe as reachable.
+    /// Repository-relative paths found by the check.
     pub sources: BTreeSet<String>,
-    /// Whether the probe ran to completion and produced reliable evidence.
+    /// Whether the check completed successfully.
     pub complete: bool,
-    /// Explanation when the probe was unavailable or incomplete.
+    /// Why the check could not complete, if known.
     pub reason: Option<String>,
     /// Per-source or per-command failures observed by the probe.
     pub failures: Vec<ProbeFailure>,
@@ -105,14 +102,12 @@ pub struct ProbeFailure {
     pub result: Option<process::ProcessResult>,
 }
 
-/// Probe Python source paths by importing each one directly by filesystem path.
+/// Check Python source paths by importing each file directly.
 ///
-/// Each requested path gets a separate child process.  A package-qualified
-/// module name is derived from the repository-relative path so relative
-/// imports work, while successful evidence contains only the requested paths,
-/// never the paths imported as dependencies.  The child's import path starts
-/// with the repository root, then the repository's `src` directory when it
-/// exists as a directory, then the requested file's directory.
+/// Each path gets a separate process. Its module name comes from the
+/// repository-relative path so relative imports work. The result lists only
+/// requested paths, not imported dependencies. Imports search the repository
+/// root, its `src` directory when present, then the file's directory.
 pub fn probe_python(repository: &Path, paths: &[String]) -> LanguageEvidence {
     probe_python_with_timeout(repository, paths, process::DEFAULT_PROBE_TIMEOUT)
 }
@@ -128,9 +123,7 @@ pub(super) fn probe_python_with_timeout(
 
     let candidates = python_candidates();
     if candidates.is_empty() {
-        return LanguageEvidence::unprobed(
-            "no Python interpreter candidate was configured or available",
-        );
+        return LanguageEvidence::unprobed("no Python interpreter is configured or available");
     }
 
     let mut evidence = LanguageEvidence {
@@ -188,17 +181,15 @@ pub(super) fn probe_python_with_timeout(
 
     if unavailable {
         return LanguageEvidence::unprobed(
-            "Python interpreter unavailable (tried PYTHON, python3, and python)",
+            "could not find Python interpreter (tried PYTHON, python3, and python)",
         );
     }
     evidence
 }
 
-/// Probe a direct TypeScript compiler gate using `--listFiles` and `--noEmit`.
+/// List the files a direct `tsc` command uses with `--listFiles` and `--noEmit`.
 ///
-/// Opaque wrappers such as `npm run build` are intentionally left unprobed.
-/// The caller's gate argument vector is cloned, so the exact gate invocation is
-/// never changed by the probe.
+/// Wrappers such as `npm run build` are skipped. The original command is unchanged.
 pub fn probe_typescript(repository: &Path, gate_argv: &[String]) -> LanguageEvidence {
     probe_typescript_with_timeout(repository, gate_argv, process::DEFAULT_PROBE_TIMEOUT)
 }
@@ -217,7 +208,7 @@ pub(super) fn probe_typescript_with_timeout(
             Ok(supervised) => supervised,
             Err(error) if process_error_is_not_found(&error) => {
                 return LanguageEvidence::unprobed(
-                    "TypeScript compiler unavailable for direct tsc probe",
+                    "TypeScript compiler unavailable for a direct tsc check",
                 );
             }
             Err(error) => {
@@ -276,7 +267,7 @@ fn typescript_evidence(repository: &Path, result: process::ProcessResult) -> Lan
             reason: None,
             failures: vec![ProbeFailure {
                 path: None,
-                message: "TypeScript --listFiles output exceeded the probe bound".to_owned(),
+                message: "TypeScript --listFiles output exceeded its size limit".to_owned(),
                 result: Some(result),
             }],
         };
@@ -323,7 +314,7 @@ fn typescript_evidence(repository: &Path, result: process::ProcessResult) -> Lan
             sources,
             complete: false,
             reason: Some(
-                "TypeScript --listFiles produced no repository source evidence".to_owned(),
+                "TypeScript --listFiles listed no source files in the repository".to_owned(),
             ),
             failures: Vec::new(),
         };
@@ -501,9 +492,9 @@ fn typescript_unprobed_reason(gate_argv: &[String]) -> String {
                 || name == OsStr::new("tsc.exe")
                 || name == OsStr::new("tsc.cmd") =>
         {
-            "TypeScript gate uses an unsupported compiler configuration".to_owned()
+            "cannot list files with these TypeScript compiler options".to_owned()
         }
-        _ => "TypeScript gate is not a direct tsc invocation".to_owned(),
+        _ => "only a direct tsc command can list TypeScript files".to_owned(),
     }
 }
 
@@ -577,8 +568,8 @@ fn output_suffix(bytes: &[u8]) -> String {
     }
 }
 
-/// The gate language whose reachability evidence covers `path`, chosen by its
-/// case-sensitive file extension: `rust`, `python` or `typescript`.
+/// Return the check for `path` based on its case-sensitive extension:
+/// `rust`, `python` or `typescript`.
 pub(crate) fn language_of(path: &str) -> Option<&'static str> {
     match Path::new(path)
         .extension()

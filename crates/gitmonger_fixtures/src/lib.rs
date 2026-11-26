@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Deterministic test repositories built through Git in temporary directories.
-//! Isolated config, fixed identity and dates, and no hooks keep object IDs
-//! independent of the developer's global Git configuration.
+//! Temporary Git repositories for tests. Isolated config, fixed identity and
+//! timestamps, and disabled hooks make object IDs reproducible.
 
 pub mod docs;
 pub mod ranges;
@@ -170,7 +169,7 @@ mod tests {
                 .repository()
                 .git(&["status", "--porcelain"])?
                 .is_empty(),
-            "target Cargo gate changed tracked or unignored files"
+            "target Cargo check changed tracked or unignored files"
         );
         Ok(())
     }
@@ -187,7 +186,7 @@ mod tests {
         let output = capture(&mut command, CARGO_LIMITS, b"")?;
         assert!(
             output.status.success(),
-            "base Cargo gate failed: {}",
+            "base Cargo check failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let patch = repository.git(&[

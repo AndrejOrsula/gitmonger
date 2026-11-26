@@ -1,4 +1,4 @@
-//! Provenance, signature and plan-drift findings, and their ordering.
+//! Saved-plan, signature and plan-drift findings, and their ordering.
 
 use super::{
     BTreeMap, BTreeSet, ChangedEntry, Finding, HunkEdit, MAX_PROVENANCE_PLAN_BYTES,
@@ -68,7 +68,7 @@ pub(super) fn audit_provenance<B: VcsBackend>(
         Ok(commit) => commit,
         Err(error) => {
             drift.push(format!(
-                "provenance ref does not name a readable commit: {error}"
+                "saved plan ref does not name a readable commit: {error}"
             ));
             append_plan_drift(findings, drift);
             return Ok(());
@@ -77,7 +77,7 @@ pub(super) fn audit_provenance<B: VcsBackend>(
     let entries = match backend.read_tree_bounded(&plan_commit.tree, MAX_TREE_OBJECT_BYTES) {
         Ok(entries) => entries,
         Err(error) => {
-            drift.push(format!("provenance tree is unreadable: {error}"));
+            drift.push(format!("saved plan tree is unreadable: {error}"));
             append_plan_drift(findings, drift);
             return Ok(());
         }
@@ -95,12 +95,12 @@ pub(super) fn audit_provenance<B: VcsBackend>(
             .first()
             .is_none_or(|(path, entry)| path != "plan.toml" || entry.mode != 0o100_644)
     {
-        drift.push("provenance tree must contain exactly one regular plan.toml".to_owned());
+        drift.push("saved plan tree must contain exactly one regular plan.toml".to_owned());
         append_plan_drift(findings, drift);
         return Ok(());
     }
     let Some((_, plan_entry)) = entries.first() else {
-        drift.push("provenance tree has no plan.toml entry".to_owned());
+        drift.push("saved plan tree has no plan.toml entry".to_owned());
         append_plan_drift(findings, drift);
         return Ok(());
     };
@@ -188,10 +188,10 @@ pub(super) fn audit_provenance_chain<B: VcsBackend>(
             .map_err(|message| VerifyError::Resources { message })?;
         if current.parents.len() != 1 {
             let detail = if current.parents.is_empty() {
-                format!("provenance commit {} has no parent", current.oid)
+                format!("saved plan commit {} has no parent", current.oid)
             } else {
                 format!(
-                    "provenance commit {} has {} parents",
+                    "saved plan commit {} has {} parents",
                     current.oid,
                     current.parents.len()
                 )
@@ -203,7 +203,7 @@ pub(super) fn audit_provenance_chain<B: VcsBackend>(
         }
         let Some(parent) = current.parents.first().cloned() else {
             drift.push(format!(
-                "provenance commit {} has no readable parent; expected one parent ending at target {target}",
+                "saved plan commit {} has no readable parent; expected one parent ending at target {target}",
                 current.oid
             ));
             return Ok(());
@@ -216,14 +216,14 @@ pub(super) fn audit_provenance_chain<B: VcsBackend>(
             Ok(commit) => commit,
             Err(error) => {
                 drift.push(format!(
-                    "provenance parent {parent} is unreadable before target {target}: {error}"
+                    "saved plan parent {parent} is unreadable before target {target}: {error}"
                 ));
                 return Ok(());
             }
         };
     }
     drift.push(format!(
-        "provenance parent chain exceeds safety bound before target {target}"
+        "saved plan parent chain exceeds safety bound before target {target}"
     ));
     Ok(())
 }
@@ -385,7 +385,7 @@ pub(super) fn canonical_commit_message_matches(unit: &model::Unit, actual: &str)
 pub(super) fn append_plan_drift(findings: &mut Vec<Finding>, details: Vec<String>) {
     use std::fmt::Write as _;
 
-    let mut message = String::from("recorded plan differs from audited history");
+    let mut message = String::from("saved plan differs from commit history");
     for detail in details {
         let _ = write!(message, "; {detail}");
     }

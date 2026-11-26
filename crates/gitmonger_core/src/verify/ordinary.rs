@@ -24,7 +24,7 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
             Severity::Warn,
             None,
             None,
-            format!("matching reparent receipt is unreadable: {error}"),
+            format!("saved reparent plan record is unreadable: {error}"),
         ));
     }
     let audited = audit_records(

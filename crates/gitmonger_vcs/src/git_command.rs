@@ -94,7 +94,7 @@ pub(crate) fn output_with_input(command: Command, input: &[u8]) -> io::Result<Bo
 /// Run Git under [`crate::process`] supervision, retaining at most `limit`
 /// bytes from each output stream.
 ///
-/// Git runs in its own process group like a gate: a descendant that keeps its
+/// Git runs in its own process group like a check: a descendant that keeps its
 /// output open, such as a hook that starts a server, delays the caller by the
 /// drain grace instead of hanging it. Input is staged in an anonymous
 /// temporary file rather than a pipe, so no writer can block on a child that

@@ -10,7 +10,7 @@ struct Original {
     permissions: std::fs::Permissions,
 }
 
-/// Errors from deterministic schema generation or drift verification.
+/// Errors generating, checking, or writing schemas.
 #[must_use]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

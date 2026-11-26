@@ -1,10 +1,7 @@
 //! Read-only `jj` change-ID resolution and print-only split scripts.
 //!
-//! This module deliberately does not write either Git or Jujutsu state.  A
-//! change ID is resolved by a directly invoked `jj` process, while the
-//! generated script is data for the caller to review and run.  The script
-//! delegates commit metadata to Jujutsu; Gitmonger policy is therefore not
-//! applied to the commits it creates.
+//! A direct `jj` call resolves the change ID without modifying either repository.
+//! Review the script before running it. Jujutsu controls the new commits' metadata.
 
 use std::path::{Path, PathBuf};
 
@@ -127,7 +124,7 @@ pub enum JjError {
 }
 
 impl JjError {
-    /// Return the stable machine-facing error code.
+    /// Stable machine-readable error code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -147,9 +144,9 @@ impl JjError {
 
 /// Resolve one strict lowercase Jujutsu change ID against the repository.
 ///
-/// The command is invoked directly with a bounded thirty-second transport.
-/// `--ignore-working-copy` and `--at-operation @` make the lookup read-only;
-/// no Jujutsu operation, Git ref, index, or working-copy file is written.
+/// The process supervisor applies a 30-second command deadline. With `--ignore-working-copy`
+/// and `--at-operation @`, it leaves Jujutsu operations, Git refs, the index
+/// and working files untouched.
 ///
 /// # Errors
 ///
@@ -249,18 +246,16 @@ fn resolve_jj_revision(
 
 /// Format a print-only Jujutsu script for a checked whole-path plan.
 ///
-/// The plan target is first normalized as a Git revision.  Its corresponding
-/// Jujutsu change ID is then resolved and checked against that exact Git
-/// commit.  Every split operation keeps the remainder at the original change
-/// ID; the final unit receives that remainder's description with `jj describe`.
-/// The last command runs the existing Gitmonger verifier after the caller has
-/// executed the script.  No gate, transaction, rollback, or Gitmonger
-/// metadata policy is claimed by the generated text.
+/// Resolves the target revision and checks that the Jujutsu change ID matches
+/// the same Git commit. Each split leaves the remainder at the original
+/// change ID. The script sets the final unit's description with `jj describe`,
+/// then runs Gitmonger verification. Configured commands, transactions,
+/// rollback, and Gitmonger metadata policy are unsupported.
 ///
 /// # Errors
 ///
-/// Returns a repository, resolution, policy, plan, path, or bounded-resource
-/// error.  This function never executes the generated script.
+/// Returns errors for invalid IDs, executable paths, plans or script data, failed
+/// Jujutsu resolution or Git inspection, and resource limits.
 pub fn script(repository: &Path, plan: &Plan, jj_executable: &Path) -> Result<JjScript, JjError> {
     validate_policy(plan)?;
     let executable = executable_text(jj_executable)?;

@@ -22,7 +22,7 @@ pub enum ForgeProvider {
     Gitlab,
 }
 
-/// Configuration for the forge function.
+/// Options for formatting forge commands.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForgeOptions {
     /// Provider whose review-request command is emitted.
@@ -49,7 +49,7 @@ impl Default for ForgeOptions {
     }
 }
 
-/// One command in a forge printout.
+/// One formatted command.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ForgeCommand {
     /// Literal argument vector. This vector is never executed by this API.
@@ -127,7 +127,7 @@ pub enum ForgeError {
 }
 
 impl ForgeError {
-    /// Return a stable machine-readable error code.
+    /// Stable machine-readable error code.
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
@@ -150,9 +150,9 @@ impl ForgeError {
 ///
 /// # Errors
 ///
-/// Returns a typed repository, range, option-validation, or bounded-resource
-/// error. A single revision is rejected because forge output is defined for a
-/// non-empty base..head range.
+/// Returns repository or range errors, option or source-message errors, and
+/// bounded-resource errors. A single revision is rejected because forge output
+/// requires a non-empty `base..head` range.
 pub fn forge(
     repository: &Path,
     range: &str,

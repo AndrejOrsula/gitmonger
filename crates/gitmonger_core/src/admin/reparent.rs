@@ -33,10 +33,10 @@ pub(super) fn completed<B: VcsBackend>(
     let plan_oid = backend
         .ref_value(&plan_name)
         .map_err(|error| error.to_string())?
-        .ok_or_else(|| format!("published provenance `{plan_name}` is missing"))?;
+        .ok_or_else(|| format!("saved plan commit `{plan_name}` is missing"))?;
     if !reaches(backend, &plan_oid, &backup.oid)? {
         return Err(format!(
-            "provenance `{plan_name}` is not parented on backup {}",
+            "saved plan commit `{plan_name}` does not descend from backup {}",
             backup.oid
         ));
     }
@@ -47,18 +47,18 @@ pub(super) fn completed<B: VcsBackend>(
         .read_tree_bounded(&plan_tree, MAX_PROVENANCE_TREE_BYTES)
         .map_err(|error| error.to_string())?;
     let Some((_, plan_entry)) = tree.iter().find(|(path, _)| path == "plan.toml") else {
-        return Err("provenance tree has no plan.toml entry".to_owned());
+        return Err("saved-plan tree has no plan.toml entry".to_owned());
     };
     if tree.len() != 1 || plan_entry.mode != 0o100_644 {
-        return Err("provenance tree has unexpected entries".to_owned());
+        return Err("saved-plan tree has unexpected entries".to_owned());
     }
     let plan_text = backend
         .read_blob_bounded(&plan_entry.oid, MAX_PROVENANCE_PLAN_BYTES)
         .map_err(|error| error.to_string())?;
     let plan_text = std::str::from_utf8(&plan_text)
-        .map_err(|error| format!("plan provenance is not UTF-8: {error}"))?;
+        .map_err(|error| format!("saved plan is not UTF-8: {error}"))?;
     let plan = model::parse(plan_text, PlanFormat::Toml)
-        .map_err(|error| format!("plan provenance is invalid: {error}"))?;
+        .map_err(|error| format!("saved plan is invalid: {error}"))?;
     let snapshot = backend
         .inspect(&plan.meta.target, &plan.meta.base)
         .map_err(|error| error.to_string())?;
@@ -100,7 +100,7 @@ pub(super) fn completed_reparent<B: VcsBackend>(
         || receipt.oid.is_empty()
         || receipt.name != format!("{REPARENT_PREFIX}{}/{}", receipt.branch, receipt.slot)
     {
-        return Err("reparent receipt ref has an invalid identity".to_owned());
+        return Err("reparent ref has an invalid identity".to_owned());
     }
     let receipt_commit = backend
         .read_commit(&receipt.oid)
@@ -108,7 +108,7 @@ pub(super) fn completed_reparent<B: VcsBackend>(
     checked_record_bytes(&receipt_commit)?;
     if receipt_commit.parents != vec![backup.oid.clone()] {
         return Err(format!(
-            "reparent receipt {} must have backup {} as its only parent",
+            "reparent record {} must have backup {} as its only parent",
             receipt.name, backup.oid
         ));
     }
@@ -135,7 +135,7 @@ pub(super) fn completed_reparent<B: VcsBackend>(
     }
     let source_suffix = source_suffix(backend, &snapshot.target, &backup.oid)?;
     if source_suffix.is_empty() {
-        return Err("reparent receipt source suffix is empty".to_owned());
+        return Err("source suffix for reparent record is empty".to_owned());
     }
     let expected_count = plan
         .units
@@ -193,21 +193,20 @@ pub(super) fn read_plan_from_tree<B: VcsBackend>(
         .read_tree_bounded(tree_oid, MAX_PROVENANCE_TREE_BYTES)
         .map_err(|error| error.to_string())?;
     if tree.len() != 1 {
-        return Err("provenance tree must contain exactly one entry".to_owned());
+        return Err("saved-plan tree must contain exactly one entry".to_owned());
     }
     let Some((path, entry)) = tree.first() else {
-        return Err("provenance tree has no plan.toml entry".to_owned());
+        return Err("saved-plan tree has no plan.toml entry".to_owned());
     };
     if path != "plan.toml" || entry.mode != 0o100_644 {
-        return Err("provenance tree must contain exactly one regular plan.toml".to_owned());
+        return Err("saved-plan tree must contain exactly one regular plan.toml".to_owned());
     }
     let text = backend
         .read_blob_bounded(&entry.oid, MAX_PROVENANCE_PLAN_BYTES)
         .map_err(|error| error.to_string())?;
-    let text = std::str::from_utf8(&text)
-        .map_err(|error| format!("plan provenance is not UTF-8: {error}"))?;
-    model::parse(text, PlanFormat::Toml)
-        .map_err(|error| format!("plan provenance is invalid: {error}"))
+    let text =
+        std::str::from_utf8(&text).map_err(|error| format!("saved plan is not UTF-8: {error}"))?;
+    model::parse(text, PlanFormat::Toml).map_err(|error| format!("saved plan is invalid: {error}"))
 }
 
 pub(super) fn checked_record_bytes(record: &CommitRecord) -> Result<usize, String> {
@@ -438,7 +437,7 @@ pub(super) fn verify_run_chain<B: VcsBackend>(
         }
         let edits = crate::apply::hunk_edits(catalog, unit, &mut selected).map_err(|error| {
             format!(
-                "run commit {} hunk provenance is invalid: {error}",
+                "replayed commit {} has invalid hunk references: {error}",
                 record.oid
             )
         })?;
@@ -527,7 +526,7 @@ pub(super) fn reaches<B: VcsBackend>(
         checked_record_bytes(&current)?;
         if current.parents.len() != 1 {
             return Err(format!(
-                "provenance commit {} is not single-parent",
+                "saved-plan commit {} is not single-parent",
                 current.oid
             ));
         }
@@ -546,7 +545,7 @@ pub(super) fn reaches<B: VcsBackend>(
         current_oid = parent;
     }
     Err(format!(
-        "provenance parent chain exceeds {}-commit safety bound",
+        "saved-plan commit chain exceeds {}-commit safety bound",
         crate::limits::MAX_PROVENANCE_COMMITS
     ))
 }

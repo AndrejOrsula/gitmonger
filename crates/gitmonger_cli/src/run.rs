@@ -108,9 +108,8 @@ pub fn run() -> ExitCode {
     }
 }
 
-/// Find the output format for a usage failure clap rejected, from the raw
-/// arguments. The last well-formed `--format` wins; a `--format` followed by
-/// another option takes no value, so the option after it is still scanned.
+/// Find the output format after clap rejects the arguments. The last valid
+/// `--format` wins. If another option follows `--format`, keep scanning.
 fn requested_format(arguments: &[OsString]) -> Format {
     let mut format = Format::Human;
     let mut arguments = arguments.iter().skip(1).peekable();
@@ -139,7 +138,6 @@ fn requested_format(arguments: &[OsString]) -> Format {
     format
 }
 
-/// A strategy's plan, its check report and any planner invocation count.
 type ProposedPlan = (gitmonger::Plan, gitmonger::CheckReport);
 
 fn execute(cli: &Cli) -> Result<u8, Failure> {
@@ -154,7 +152,7 @@ fn execute(cli: &Cli) -> Result<u8, Failure> {
     let command = cli
         .command
         .as_ref()
-        .ok_or_else(|| Failure::usage("a subcommand is required"))?;
+        .ok_or_else(|| Failure::usage("choose a subcommand"))?;
     let directory = std::env::current_dir().map_err(|error| Failure::usage(&error))?;
     match command {
         Command::Plan { commit, strategy } => execute_plan(

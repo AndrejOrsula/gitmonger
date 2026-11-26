@@ -1,16 +1,11 @@
-//! Offline checker for local Markdown links and heading anchors.
+//! Check local Markdown links and heading links without network access.
 //!
-//! The checker reads the workspace's user-facing Markdown, extracts inline
-//! links, images and link reference definitions outside code spans and fenced
-//! code, and verifies that every local target exists inside the workspace,
-//! after resolving symbolic links.
-//! A `#fragment` must name a heading anchor of the target Markdown file, using
-//! GitHub's heading slugs: lowercase text, spaces turned into hyphens, other
-//! punctuation dropped, and `-1`, `-2` suffixes for repeated headings.
-//! `http`, `https` and `mailto` links are skipped; nothing touches the
-//! network.
-//!
-//! Headings are ATX headings (`#` to `######`), the only form mdformat emits.
+//! Reads the workspace's user-facing Markdown and checks local links, images,
+//! and link references outside code. Targets must stay inside the workspace,
+//! including after symbolic links are resolved. A `#fragment` must match a
+//! heading using GitHub's heading-link rules, including numbered repeated
+//! headings. External `http`, `https`, and `mailto` links are skipped.
+//! Headings use `#` through `######`, the form mdformat emits.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -62,7 +57,7 @@ pub enum LinkError {
     /// workspace root.
     #[error("{path} resolves outside the workspace")]
     OutsideWorkspace {
-        /// Listed file whose canonical path leaves the workspace.
+        /// Listed file whose resolved path leaves the workspace.
         path: PathBuf,
     },
     /// The source layout is not the documented workspace layout.
@@ -70,7 +65,7 @@ pub enum LinkError {
     Layout,
 }
 
-/// One local link whose target file or anchor does not exist.
+/// A local link with a missing file or heading target.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokenLink {
     /// Markdown file containing the link, relative to the workspace root.
@@ -454,7 +449,7 @@ fn closes_fence(line: &str, marker: u8, length: usize) -> bool {
     })
 }
 
-/// Return the content of an ATX heading line without its closing sequence.
+/// Return the text of a `#` heading without its closing `#` marks.
 fn atx_heading(line: &str) -> Option<&str> {
     let indent = line.bytes().take_while(|&byte| byte == b' ').count();
     if indent > 3 {
@@ -663,7 +658,7 @@ fn unescape(value: &str) -> String {
     unescaped
 }
 
-/// GitHub-compatible heading slugs with duplicate numbering.
+/// Build GitHub-style heading anchors, numbering repeated headings.
 #[derive(Debug, Default)]
 struct Slugger {
     occurrences: BTreeMap<String, usize>,
@@ -684,8 +679,8 @@ impl Slugger {
     }
 }
 
-/// Lowercase, keep letters, digits, `-` and `_`, turn spaces into hyphens and
-/// drop everything else.
+/// Build an anchor by lowercasing text, turning spaces into hyphens, keeping
+/// letters, digits, `-` and `_`, and dropping other punctuation.
 fn github_slug(text: &str) -> String {
     let mut slug = String::with_capacity(text.len());
     for character in text.chars().flat_map(char::to_lowercase) {
@@ -698,10 +693,8 @@ fn github_slug(text: &str) -> String {
     slug
 }
 
-/// Approximate the rendered text of heading content: code spans keep their
-/// text, links and images keep their label, backslash escapes keep the
-/// escaped character, and `_` emphasis delimiters are dropped. Other
-/// punctuation is left for [`github_slug`] to drop.
+/// Keep code and link labels, image labels, and escaped characters. Drop `_`
+/// emphasis marks; anchor generation removes remaining punctuation.
 fn heading_text(heading: &str) -> String {
     let bytes = heading.as_bytes();
     let mut text = String::with_capacity(heading.len());

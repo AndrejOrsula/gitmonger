@@ -1,10 +1,6 @@
-//! Deterministic bounded churn planner.
+//! Groups whole files linked by repeated co-changes in history, shared base-line
+//! origins, renames, or configured couples. Unlinked new files stay separate.
 //!
-//! Churn uses only typed VCS evidence: repeated co-change pairs and shared
-//! base-side line origins.  Each connected component becomes one whole-path
-//! unit.  New files without a base-side origin stay independent unless an
-//! independent co-change or rename/coupling rule joins them.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -100,8 +96,8 @@ impl PlannerBackend for Churn<'_> {
 
 /// Build a deterministic whole-path churn plan for a commit or range.
 ///
-/// The operation reads endpoint analysis and bounded gix evidence only. It
-/// never runs a gate and never writes repository state.
+/// It reads endpoint analysis and bounded gix evidence; it never invokes a
+/// model, runs configured commands, or writes to the repository.
 ///
 /// # Errors
 ///

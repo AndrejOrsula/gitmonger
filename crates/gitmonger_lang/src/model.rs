@@ -139,9 +139,9 @@ pub struct Extraction {
     pub references: Vec<ModuleRef>,
     /// Named declarations.
     pub symbols: Vec<Symbol>,
-    /// Syntax recovery and unsupported-construct diagnostics.
+    /// Parser recovery and unsupported syntax messages.
     pub diagnostics: Vec<Diagnostic>,
-    /// Internal aggregate bound for retained text.
+    /// Internal limit on retained text.
     pub(super) output_text_bytes: usize,
 }
 
@@ -150,7 +150,7 @@ pub struct Extraction {
 pub struct PythonModuleExports {
     /// Names bound to ordinary module attributes by static declarations.
     pub attributes: Vec<String>,
-    /// Names bound by `from . import name`, preserving alias provenance.
+    /// Names bound by `from . import name`, including aliases.
     pub relative_submodules: Vec<PythonRelativeSubmodule>,
 }
 
@@ -166,7 +166,7 @@ pub struct PythonRelativeSubmodule {
 /// A typed failure while parsing or extracting one source blob.
 #[derive(Debug, Error)]
 pub enum ExtractError {
-    /// The source blob exceeds the harness input bound.
+    /// The source exceeds the input limit.
     #[error("source blob has {actual} bytes; limit is {limit} bytes")]
     SourceTooLarge {
         /// Actual source size in bytes.

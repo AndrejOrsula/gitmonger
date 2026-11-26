@@ -1,8 +1,7 @@
-//! Helpers for tests that pin documented limits to constants.
+//! Helpers for checking that documented limits match their constants.
 //!
-//! Limit tests read Markdown through [`prose`] and check that sentences
-//! rendering constants with [`grouped`] or [`binary_size`] still appear. A
-//! mismatch between prose and constants fails the test.
+//! Tests read Markdown with [`prose`] and look for limit sentences formatted
+//! by [`grouped`] or [`binary_size`]. A mismatch fails the test.
 
 use std::fs;
 use std::io;

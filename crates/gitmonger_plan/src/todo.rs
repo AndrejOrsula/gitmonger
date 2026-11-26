@@ -1,7 +1,6 @@
-//! Read-only import of a `git rebase -i` todo list.
+//! Imports Git interactive-rebase todo lists into plan units.
 //!
-//! The importer projects the source commits' endpoint changes onto plan units.
-//! It deliberately does not replay patches and never executes todo commands.
+//! Uses endpoint changes; never replays patches or runs todo commands.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -43,13 +42,13 @@ impl TodoError {
         }
     }
 
-    /// Return the stable machine-readable error code.
+    /// Stable machine-readable error code.
     #[must_use]
     pub fn code(&self) -> &str {
         &self.code
     }
 
-    /// Return the CLI exit classification for this error.
+    /// CLI exit code for this error.
     #[must_use]
     pub const fn exit_code(&self) -> u8 {
         self.status
@@ -85,8 +84,8 @@ struct TodoEntry {
 /// invoke Git revision expressions or arbitrary commands. Unsupported todo
 /// commands are rejected before any projected plan is returned.
 ///
-/// This is an endpoint projection. It does not claim equivalence with Git's
-/// patch application or conflict resolution during an actual rebase.
+/// The projection does not model Git's patch application or conflict
+/// resolution during an actual rebase.
 ///
 /// # Errors
 ///

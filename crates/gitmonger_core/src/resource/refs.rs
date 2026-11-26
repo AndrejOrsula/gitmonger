@@ -10,8 +10,8 @@ use gitmonger_fixtures::GitRepository;
 use super::limits::MAX_PROVENANCE_COMMITS;
 
 /// Read the refs under one gitmonger prefix, refusing more than
-/// [`MAX_PROVENANCE_COMMITS`] with `repo.resources` so a backlog of stale
-/// slots cannot make an inventory grow without bound.
+/// [`MAX_PROVENANCE_COMMITS`] with `repo.resources` so stale slots cannot make
+/// an inventory grow without bound.
 pub(crate) fn gitmonger_refs<B: VcsBackend + ?Sized>(
     backend: &B,
     prefix: &str,

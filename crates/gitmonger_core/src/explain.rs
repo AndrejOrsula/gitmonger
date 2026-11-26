@@ -1,8 +1,7 @@
 //! Read-only, per-unit diff statistics for a plan.
 //!
-//! Explanation uses the same repository snapshot and checker as plan
-//! validation.  It reads objects through the memory-backed VCS writer and
-//! never creates persistent objects, references, or working-copy changes.
+//! Explanation uses the plan validator and a memory-backed repository reader.
+//! It does not write objects, refs, or working-copy files.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -18,19 +17,19 @@ use crate::limits::MAX_EXPLAIN_BLOB_BYTES;
 use crate::model::{Plan, Unit};
 use crate::{Finding, Summary};
 
-/// A read-only explanation of a plan and its file-level diff statistics.
+/// Plan findings, coverage counts, and per-file diff statistics.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExplainReport {
-    /// Findings produced by checking the plan against the repository.
+    /// Plan findings.
     pub findings: Vec<Finding>,
-    /// Coverage counts from the plan checker.
+    /// Plan coverage counts.
     pub summary: Summary,
     /// Units in authored plan order.
     pub units: Vec<ExplainUnit>,
 }
 
 impl ExplainReport {
-    /// Return the checker's process exit classification.
+    /// Return the plan validation exit code.
     #[must_use]
     pub fn exit_code(&self) -> u8 {
         check::report_exit_code(&self.findings)

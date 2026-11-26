@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
-//! Plan parsing, planning, checking, replay, and verification APIs.
+//! Build and check Git split plans.
 //!
-//! # Read and convert a plan
+//! # Parse and write a plan
 //!
-//! [`model::parse`] checks syntax and schema without opening a repository. The
-//! typed [`Plan`] lists its ordered [`Unit`]s. [`model::to_json`] renders the
-//! machine-oriented form, which parses back to the same plan:
+//! [`model::parse`] checks syntax and schema without a repository. A [`Plan`]
+//! contains ordered [`Unit`]s; [`model::to_json`] writes it as JSON.
 //!
 //! ```
 //! use gitmonger::{PlanFormat, Timestamps, model};
@@ -47,10 +46,9 @@
 //!
 //! # Check and preview against a repository
 //!
-//! [`check_repository`] resolves a plan without changing the repository.
-//! Default [`apply()`] replays and verifies in memory; setting
-//! [`ApplyOptions::write`] publishes the result. This example requires a Git
-//! repository:
+//! [`check_repository`] checks a plan without changing the repository.
+//! [`apply()`] replays and verifies in memory by default. Set
+//! [`ApplyOptions::write`] to write the result.
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -91,9 +89,7 @@ pub use gitmonger_core::{ExplainError, ExplainPath, ExplainReport, ExplainUnit, 
 pub use gitmonger_core::{
     HunkInfo, HunkPath, HunksReport, check_repository, check_with_catalog, hunks,
 };
-/// Alias of [`script`], under the name the command line uses.
-///
-/// Both names are supported; neither is deprecated.
+/// CLI alias for [`script`]. Both names are supported.
 pub use gitmonger_plan::jj::script as jj_script;
 pub use gitmonger_plan::jj::{JjError, JjRevision, JjScript, resolve_change, script};
 pub use gitmonger_plan::{Churn, ChurnError, ChurnPlan, churn};
@@ -107,7 +103,7 @@ pub use gitmonger_plan::{
 pub use gitmonger_plan::{HcError, HcPlan, import_hc};
 pub use gitmonger_plan::{TodoError, TodoPlan, import_todo};
 
-/// Input limits that frontends apply while reading importer files.
+/// Frontend limits for import files.
 pub mod limits {
     pub use gitmonger_plan::limits::{MAX_HC_INPUT_BYTES, MAX_TODO_BYTES};
 }

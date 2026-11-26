@@ -1,4 +1,4 @@
-//! Bounded filesystem input used by read-only interoperability commands.
+//! Size-limited files used by read-only import commands.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -7,12 +7,12 @@ use std::string::FromUtf8Error;
 
 pub use crate::limits::{MAX_HC_INPUT_BYTES, MAX_TODO_BYTES};
 
-/// The kind of hc JSON input being read.
+/// Which kind of hc JSON file is being read.
 #[derive(Debug, Clone, Copy)]
 pub enum HcInputKind {
     /// The `hc rewrite` plan.
     Rewrite,
-    /// The matching `hc log --json` evidence.
+    /// Matching output from `hc log --json`.
     Evidence,
 }
 
@@ -25,7 +25,7 @@ impl HcInputKind {
     }
 }
 
-/// Failure while reading one bounded hc JSON input.
+/// Error while reading an hc JSON file.
 #[must_use]
 #[derive(Debug, thiserror::Error)]
 pub enum HcInputError {
@@ -38,7 +38,7 @@ pub enum HcInputError {
         #[source]
         source: io::Error,
     },
-    /// The input exceeded the bounded read size.
+    /// The file is larger than the allowed size.
     #[error("{kind} exceeds the {MAX_HC_INPUT_BYTES}-byte limit")]
     TooLarge {
         /// Which hc input exceeded the limit.
@@ -56,7 +56,7 @@ pub enum HcInputError {
 }
 
 impl HcInputError {
-    /// Stable machine-readable error code for the CLI envelope.
+    /// Stable error code returned in JSON output.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -76,14 +76,14 @@ impl HcInputError {
     }
 }
 
-/// Failure while reading a bounded todo-list input.
+/// Error while reading a rebase todo file.
 #[must_use]
 #[derive(Debug, thiserror::Error)]
 pub enum InputError {
     /// The requested file could not be opened or read.
     #[error("could not read todo list: {0}")]
     Io(#[from] io::Error),
-    /// The input exceeded the bounded read size.
+    /// The file is larger than the allowed size.
     #[error("interactive-rebase todo exceeds the {MAX_TODO_BYTES}-byte limit")]
     TooLarge,
     /// The input was not UTF-8 text.
@@ -92,7 +92,7 @@ pub enum InputError {
 }
 
 impl InputError {
-    /// Stable machine-readable error code for the CLI envelope.
+    /// Stable error code returned in JSON output.
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
@@ -112,11 +112,11 @@ impl InputError {
     }
 }
 
-/// Read one todo-list file without allocating beyond the input limit.
+/// Read a todo file without reading past its size limit.
 ///
 /// # Errors
 ///
-/// Returns [`InputError::TooLarge`] when the file contains more than
+/// Returns [`InputError::TooLarge`] if the file contains more than
 /// [`MAX_TODO_BYTES`] bytes, or another [`InputError`] for filesystem and
 /// UTF-8 failures.
 pub fn read_todo(path: &Path) -> Result<String, InputError> {
@@ -130,11 +130,11 @@ pub fn read_todo(path: &Path) -> Result<String, InputError> {
     String::from_utf8(bytes).map_err(InputError::Utf8)
 }
 
-/// Read one hc JSON file without allocating beyond the per-file input limit.
+/// Read an hc JSON file without reading past its size limit.
 ///
 /// # Errors
 ///
-/// Returns [`HcInputError::TooLarge`] when the file contains more than
+/// Returns [`HcInputError::TooLarge`] if the file contains more than
 /// [`MAX_HC_INPUT_BYTES`] bytes, or another [`HcInputError`] for filesystem
 /// and UTF-8 failures.
 pub fn read_hc_input(path: &Path, kind: HcInputKind) -> Result<String, HcInputError> {

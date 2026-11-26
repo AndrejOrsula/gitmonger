@@ -1,4 +1,4 @@
-//! Repository-relative path normalization and symlink rejection.
+//! Normalizes repository paths and rejects symlinks.
 
 use std::fs;
 use std::io;

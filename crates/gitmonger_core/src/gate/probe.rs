@@ -1,4 +1,4 @@
-//! Language evidence shared by fresh gate executions and cache hits.
+//! Checks source files for fresh and saved results.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -12,26 +12,26 @@ use super::process::{self, ProcessResult};
 use super::rust::DepSnapshot;
 use super::{languages, rust};
 
-/// Evidence captured before an authored gate runs.
+/// Source files recorded before the command runs.
 #[must_use]
 #[derive(Debug)]
 pub struct ProbeBefore {
     rust: Result<DepSnapshot, String>,
 }
 
-/// Language evidence and diagnostics produced after a successful gate.
+/// Source files and findings after the command succeeds.
 #[must_use]
 #[derive(Debug)]
 pub struct ProbeOutcome {
-    /// Raw output of failed auxiliary language probes.
+    /// Output from failed language checks.
     pub results: Vec<ProcessResult>,
-    /// Source lists retained in the tree-keyed cache.
+    /// Source lists kept in the cache for each tree.
     pub evidence: Vec<SourceEvidence>,
-    /// Unit-independent diagnostics; the coordinator attaches the unit.
+    /// Findings shared by all units; the caller adds the unit number.
     pub findings: Vec<Finding>,
 }
 
-/// Capture available language metadata before running the exact gate argv.
+/// Record the available source files before running the command.
 pub fn capture_before(repository: &Path, argv: &[String]) -> ProbeBefore {
     capture_before_with_target_dir(repository, argv, None, None, process::DEFAULT_PROBE_TIMEOUT)
 }
@@ -53,7 +53,7 @@ pub(super) fn capture_before_with_target_dir(
     }
 }
 
-/// Complete probes after a successful authored gate.
+/// Check source files after the command succeeds.
 pub fn finish(
     before: ProbeBefore,
     repository: &Path,
@@ -163,7 +163,7 @@ fn append_language(
     });
 }
 
-/// Compare source evidence with the current unit, including on every cache hit.
+/// Check the current unit's source paths, including on each cache hit.
 #[must_use]
 pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -180,7 +180,7 @@ pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
                 (
                     "gate.vacuous",
                     Severity::Error,
-                    format!("{path} was not reached by the {} probe", record.language),
+                    format!("{path} was not found in the complete source list"),
                 )
             }
             Some(record) => (
@@ -189,12 +189,12 @@ pub fn evaluate(evidence: &[SourceEvidence], paths: &[String]) -> Vec<Finding> {
                 record
                     .reason
                     .clone()
-                    .unwrap_or_else(|| "probe evidence is incomplete".into()),
+                    .unwrap_or_else(|| "source check is incomplete".into()),
             ),
             None => (
                 "gate.unprobed",
                 Severity::Warn,
-                "no source reachability evidence for this path".into(),
+                "no source check is available for this path".into(),
             ),
         };
         findings.push(Finding {

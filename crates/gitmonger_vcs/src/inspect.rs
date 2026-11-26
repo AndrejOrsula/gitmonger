@@ -472,7 +472,7 @@ impl GitBackend {
             descendants
                 .try_reserve(1)
                 .map_err(|error| Error::InvalidRevision {
-                    message: format!("cannot allocate descendant evidence: {error}"),
+                    message: format!("cannot allocate descendant list: {error}"),
                     revision: current.to_string(),
                 })?;
             descendants.push(current.to_string());
@@ -1154,8 +1154,8 @@ type ExactKey<'a> = (
     &'a [u8],
 );
 
-/// Available sources for a tree or leaf rename. The preflight bounds the
-/// number and total path bytes of inputs. Both keys borrow the same path.
+/// Available sources for a tree or leaf rename. Input count and total path
+/// bytes are bounded. Both keys borrow the same path.
 struct ExactSources<'a, T> {
     available: std::collections::BTreeMap<ExactKey<'a>, (&'a [u8], T)>,
 }

@@ -49,7 +49,7 @@ mod tests {
             .join("commands.md");
         let content = docs::prose(&path).expect("commands documentation is readable");
         let expected = format!(
-            "Inputs are limited to {};",
+            "Inputs over {}",
             docs::binary_size(MAX_HC_INPUT_BYTES as u64)
         );
         assert!(

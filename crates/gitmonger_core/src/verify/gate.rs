@@ -1,4 +1,4 @@
-//! Gate reruns over the verified commits.
+//! Run check commands over the verified commits.
 
 use super::{BackendError, ChangedEntry, VcsBackend, VerifyError, VerifyReport};
 use crate::gate::session::GateCommit;
@@ -17,7 +17,7 @@ pub(super) fn run_gate<B: VcsBackend>(
     if state.dirty {
         return Err(VerifyError::Backend(BackendError::new(
             "repo.dirty",
-            "gated verification requires a clean working copy",
+            "verification with a check command requires a clean working copy",
         )));
     }
     let commits = gate_commits(backend, report)?;
@@ -38,14 +38,13 @@ pub(super) fn gate_commits<B: VcsBackend>(
     let target = backend
         .read_commit(&report.against)
         .map_err(VerifyError::Backend)?;
-    let capacity = report
-        .commits
-        .len()
-        .checked_add(2)
-        .ok_or_else(|| super::repeated::allocation_error("gate commit count overflow"))?;
+    let capacity =
+        report.commits.len().checked_add(2).ok_or_else(|| {
+            super::repeated::allocation_error("check command commit count overflow")
+        })?;
     let mut commits = Vec::new();
     commits.try_reserve_exact(capacity).map_err(|error| {
-        super::repeated::allocation_error(&format!("gate commit sequence: {error}"))
+        super::repeated::allocation_error(&format!("check command commit sequence: {error}"))
     })?;
     let descendant_start = super::reparent::discover_reparent_receipt(
         backend,
@@ -69,9 +68,9 @@ pub(super) fn gate_commits<B: VcsBackend>(
         paths: Vec::new(),
     });
     for (index, verified) in report.commits.iter().enumerate() {
-        let unit = index
-            .checked_add(1)
-            .ok_or_else(|| super::repeated::allocation_error("gate unit index overflow"))?;
+        let unit = index.checked_add(1).ok_or_else(|| {
+            super::repeated::allocation_error("check command unit index overflow")
+        })?;
         let record = backend
             .read_commit(&verified.oid)
             .map_err(VerifyError::Backend)?;

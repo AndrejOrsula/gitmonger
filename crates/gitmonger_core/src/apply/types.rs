@@ -7,7 +7,7 @@ use serde::Serialize;
 
 use crate::{CheckReport, Finding, Summary};
 
-/// Optional provenance trailer generated during replay.
+/// Optional commit message trailer generated during replay.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ApplyTrailer {
     /// Record the resolved original target in a `Split-from` trailer.
@@ -17,7 +17,7 @@ pub enum ApplyTrailer {
 /// Options supplied by the caller, separate from the authored plan.
 #[derive(Debug, Clone, Default)]
 pub struct ApplyOptions {
-    /// Explicit gate request. Preview validates argv but never executes it.
+    /// Explicit check command. Preview validates its arguments only.
     pub gate: Option<crate::GateOptions>,
     /// Persist the verified series. The default is a memory-only preview.
     pub write: bool,
@@ -65,9 +65,9 @@ pub struct AppliedDescendant {
 /// A verified series and its publication result.
 #[derive(Debug, Serialize)]
 pub struct ApplyReport {
-    /// Gate execution and restoration evidence, when requested while writing.
+    /// Check output and checkout restoration, when run during a write.
     pub gate: Option<crate::gate::session::GateReport>,
-    /// Findings from checking, publication policy and signature verification.
+    /// Validation, publication, and signature findings.
     pub findings: Vec<Finding>,
     /// Plan coverage counts.
     pub summary: Summary,
@@ -99,9 +99,10 @@ pub struct ApplyReport {
     pub backup_ref: Option<String>,
     /// Run slot, when persistent replay succeeded.
     pub run_ref: Option<String>,
-    /// Published provenance reference.
+    /// Reference to the commit containing the saved plan.
     pub plan_ref: Option<String>,
-    /// Published reparent receipt reference, when descendants were rewritten.
+    /// Reference to the reparent record containing the saved plan, when
+    /// descendants were rewritten.
     pub reparent_ref: Option<String>,
 }
 
@@ -109,14 +110,14 @@ pub struct ApplyReport {
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
 pub struct ApplyError {
-    /// Partial gate evidence, including output and restoration on failure.
+    /// Check output and checkout restoration after failure.
     pub gate: Option<Box<crate::gate::session::GateReport>>,
     code: String,
     status: u8,
     pub(super) message: String,
     #[source]
     source: Option<Box<BackendError>>,
-    /// Detailed findings, including invalid-plan path and unit information.
+    /// Findings with path and unit details.
     pub findings: Vec<Finding>,
     /// A retained run reference, when a failed build produced commits.
     pub run_ref: Option<String>,

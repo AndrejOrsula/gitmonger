@@ -57,7 +57,7 @@ impl Drop for RestoreCheckoutHookGuard {
     }
 }
 
-/// The repository state needed to restore `HEAD` after an in-place gate.
+/// The repository state needed to restore `HEAD` after an in-place check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CheckoutState {
     /// The full object id that `HEAD` named when the state was captured.
@@ -86,7 +86,7 @@ impl Writer {
     /// Return the current `HEAD` object and symbolic branch.
     ///
     /// This is read-only and is available for both persistent and memory
-    /// storage. An unborn `HEAD` cannot be used for an in-place gate.
+    /// storage. An unborn `HEAD` cannot be used for an in-place check.
     ///
     /// # Errors
     ///
@@ -142,7 +142,7 @@ impl Writer {
     /// The current branch reference is never updated. Tracked changes are
     /// rejected before Git is invoked; unrelated untracked and ignored files
     /// remain in place. Git hooks are disabled for this administrative
-    /// checkout so a hook cannot become an implicit second gate.
+    /// checkout so a hook cannot become an implicit second check.
     ///
     /// # Errors
     ///
@@ -491,7 +491,7 @@ impl Writer {
             return Err(BackendError::new(
                 "repo.head_changed",
                 format!(
-                    "HEAD changed during gate: expected `{}`, found `{}`",
+                    "HEAD changed during checks: expected `{}`, found `{}`",
                     state.branch.as_deref().unwrap_or("detached"),
                     branch.unwrap_or("detached")
                 ),

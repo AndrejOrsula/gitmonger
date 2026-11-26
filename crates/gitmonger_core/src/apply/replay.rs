@@ -10,7 +10,7 @@ use super::{ApplyError, ApplyOptions, ApplyReport};
 use crate::Plan;
 use crate::metadata::Timestamp;
 
-/// Replay a plan, verify its final tree, then publish any requested branch change.
+/// Replay a plan, verify its final tree, and publish the requested branch change.
 ///
 /// By default, replay hashes an unsigned series in memory. Set
 /// [`ApplyOptions::write`] to persist it.
@@ -35,10 +35,9 @@ pub fn apply(
         Storage::Memory
     };
     let mut backend = Writer::open(repository, storage).map_err(ApplyError::backend)?;
-    // The stable coordination guard is a persistent repository file. On a
-    // fresh repository, reject invalid requests before the first operation
-    // creates it. This is only a hint-based preflight: every successful write
-    // still acquires the lock and prepares again in `apply_backend`.
+    // On a fresh repository, reject invalid requests before creating the lock.
+    // This check uses snapshot hints; every write acquires the lock and prepares
+    // again in `apply_backend`.
     if options.write && backend.operation_lock_files_absent() {
         prepare::prepare(&backend, repository, plan, options)?;
     }

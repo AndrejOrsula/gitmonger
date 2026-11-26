@@ -111,7 +111,7 @@ pub enum BackupKind {
     Backup,
     /// A ref naming the current result of a replay run.
     Run,
-    /// A receipt proving a reparented replay.
+    /// A ref naming the reparent record for a replay with rewritten descendants.
     Reparent,
 }
 

@@ -1,8 +1,5 @@
-//! Bounded, read-only evidence for churn planning.
-//!
-//! The evidence is deliberately kept in the VCS crate.  It is obtained from
-//! endpoint trees, base-side blame, and a bounded first-parent walk; planner
-//! code only groups the resulting paths and never reads Git objects itself.
+//! Reads bounded path changes, blame origins, and first-parent history for churn planning.
+//! It never writes to the repository.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -50,12 +47,12 @@ pub struct CoChange {
     pub commits: Vec<String>,
 }
 
-/// A warning recorded while collecting otherwise usable churn evidence.
+/// A collection warning that still leaves usable churn results.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ChurnWarning {
     /// Stable machine-readable warning code.
     pub code: String,
-    /// Human-readable explanation.
+    /// Explanation.
     pub message: String,
 }
 
@@ -74,7 +71,7 @@ pub struct ChurnBounds {
     pub cochange_oid_text_bytes: usize,
     /// Maximum source bytes read for blame.
     pub source_bytes: usize,
-    /// Maximum historical blob bytes preflight for blame.
+    /// Maximum historical blob bytes checked before blame.
     pub blame_history_bytes: usize,
     /// Maximum bytes of one historical tree object examined for churn.
     pub history_tree_bytes: usize,
@@ -104,7 +101,7 @@ impl Default for ChurnBounds {
     }
 }
 
-/// Unit-named counts describing bounded evidence collection.
+/// Counts and byte totals for collection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ChurnStats {
     /// Number of net endpoint changed paths.
@@ -122,7 +119,7 @@ pub struct ChurnStats {
     pub cochange_observation_count: usize,
     /// Number of co-change commit-id text bytes retained.
     pub cochange_oid_text_byte_count: usize,
-    /// Number of historical blob bytes preflight for base-side blame.
+    /// Historical blob bytes checked before base-side blame.
     pub blame_history_byte_count: usize,
     /// Number of paths for which base-side blame returned usable origins.
     pub blamed_path_count: usize,
@@ -130,7 +127,7 @@ pub struct ChurnStats {
     pub base_origin_count: usize,
     /// Number of source bytes read for base-side blame.
     pub source_byte_count: usize,
-    /// Number of distinct historical tree bytes preflight for churn.
+    /// Distinct historical tree bytes checked for churn.
     pub history_tree_byte_count: usize,
     /// Number of historical tree entries decoded while probing selected paths.
     pub history_tree_visit_count: usize,
@@ -138,14 +135,14 @@ pub struct ChurnStats {
     pub path_text_byte_count: usize,
 }
 
-/// Typed, bounded evidence consumed by the churn planner.
+/// Bounded results used by the churn planner.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ChangedPaths {
     /// Resolved base commit id.
     pub base: String,
     /// Resolved target commit id.
     pub target: String,
-    /// Stable net endpoint path inventory.
+    /// Net-changed paths between endpoints, sorted by path.
     pub paths: Vec<PathEvidence>,
     /// Bounded first-parent historical commits before the base.
     pub history: Vec<HistoricalCommit>,
@@ -153,23 +150,23 @@ pub struct ChangedPaths {
     pub cochanges: Vec<CoChange>,
     /// Non-fatal gaps and explicit history-stop reasons.
     pub warnings: Vec<ChurnWarning>,
-    /// Applied resource bounds.
+    /// Limits used during collection.
     pub bounds: ChurnBounds,
-    /// Unit-named evidence counts.
+    /// Counts and byte totals.
     pub stats: ChurnStats,
 }
 
-/// Errors that prevent bounded churn evidence from being represented.
+/// Errors while collecting churn data.
 #[derive(Debug, ThisError)]
 #[must_use]
 pub enum ChurnError {
     /// A repository operation failed.
     #[error(transparent)]
     Backend(#[from] BackendError),
-    /// A bounded resource was exceeded.
+    /// A limit was exceeded.
     #[error("{code}: {message}")]
     Resource {
-        /// Stable resource error code.
+        /// Stable error code.
         code: &'static str,
         /// Human-readable detail.
         message: String,
@@ -177,7 +174,7 @@ pub enum ChurnError {
 }
 
 impl ChurnError {
-    /// Return the stable machine-readable error code.
+    /// Stable machine-readable error code.
     #[must_use]
     pub fn code(&self) -> &str {
         match self {
@@ -187,7 +184,7 @@ impl ChurnError {
     }
 }
 
-/// Read bounded changed-path, blame, and co-change evidence from a repository.
+/// Read changed paths, blame origins, and co-changes from a repository.
 ///
 /// `target` is a commit or the strict `base..head` range accepted by the
 /// existing inspector. `base` is normally `"auto"`; an explicit base must
@@ -196,8 +193,8 @@ impl ChurnError {
 ///
 /// # Errors
 ///
-/// Returns a typed repository or bounded-resource error. A blame failure for
-/// one path is retained as a warning so co-change evidence remains usable.
+/// Returns a repository or limit error. A blame failure becomes a
+/// warning; co-change results remain available.
 pub fn changed_paths(
     repository: &Path,
     target: &str,
@@ -207,16 +204,15 @@ pub fn changed_paths(
     backend.changed_paths(target, base)
 }
 
-/// Read bounded churn evidence through an already-open gix writer.
+/// Read bounded churn data through an already-open gix writer.
 impl Writer {
-    /// Collect endpoint, blame, and first-parent co-change evidence without
-    /// writing objects, refs, index state, or working-copy files.
+    /// Collect endpoint changes, blame origins, and first-parent co-changes
+    /// without writing objects, refs, index state, or working-copy files.
     ///
     /// # Errors
     ///
-    /// Returns a typed repository or bounded-resource error. A blame failure
-    /// for one path is represented as a warning and does not discard
-    /// co-change evidence.
+    /// Returns a repository or limit error. A blame failure for one
+    /// path becomes a warning; co-change results remain available.
     pub fn changed_paths(&self, target: &str, base: &str) -> Result<ChangedPaths, ChurnError> {
         let snapshot = VcsBackend::inspect(self, target, base)?;
         collect(self, snapshot)
@@ -434,7 +430,7 @@ fn history_tree_limit_warning(bounds: &ChurnBounds) -> ChurnWarning {
     ChurnWarning {
         code: "churn.history_diff".to_owned(),
         message: format!(
-            "historical tree traversal omitted one or more diffs after the {}-byte per-tree, {}-byte aggregate tree, or {}-entry visit limit; co-change evidence is incomplete",
+            "historical tree scan omitted diffs after the {}-byte per-tree, {}-byte aggregate tree, or {}-entry visit limit; co-change data is incomplete",
             bounds.history_tree_bytes, bounds.history_tree_total_bytes, bounds.history_tree_visits
         ),
     }
@@ -444,7 +440,7 @@ fn blame_tree_limit_warning(bounds: &ChurnBounds) -> ChurnWarning {
     ChurnWarning {
         code: "churn.blame_source_limit".to_owned(),
         message: format!(
-            "base-side blame omitted because historical tree objects exceed the {}-byte per-tree, {}-byte aggregate tree, or {}-entry visit limit; co-change evidence remains",
+            "base-side blame skipped: historical trees exceed the {}-byte per-tree, {}-byte aggregate tree, or {}-entry visit limit; co-change data remains",
             bounds.history_tree_bytes, bounds.history_tree_total_bytes, bounds.history_tree_visits
         ),
     }
@@ -570,7 +566,7 @@ fn first_parent_history(
         warnings.push(ChurnWarning {
             code: "churn.blame_history_limit".to_owned(),
             message: format!(
-                "base-side blame omitted because the bounded first-parent history did not reach a root within {} commits; co-change evidence remains",
+                "base-side blame skipped: first-parent history did not reach a root within {} commits; co-change data remains",
                 bounds.history_commits
             ),
         });
@@ -725,7 +721,7 @@ fn preflight_blame(
                     warning: Some(ChurnWarning {
                         code: "churn.blame_source_limit".to_owned(),
                         message: format!(
-                            "base-side blame omitted because bounded historical blobs exceed {} aggregate bytes or {} bytes per blob; co-change evidence remains",
+                            "base-side blame skipped: historical blobs exceed {} aggregate bytes or {} bytes per blob; co-change data remains",
                             bounds.blame_history_bytes, bounds.source_bytes
                         ),
                     }),
@@ -778,7 +774,7 @@ fn blame_path(
                 warning: Some(ChurnWarning {
                     code: "churn.blame_unavailable".to_owned(),
                     message: format!(
-                        "base-side gix blame unavailable for `{path}`; co-change evidence remains, but no blame grouping is claimed: {error}"
+                        "base-side blame failed for `{path}`; no blame grouping is claimed, but co-change data remains: {error}"
                     ),
                 }),
             });
@@ -793,7 +789,7 @@ fn blame_path(
                 outside_warning = Some(ChurnWarning {
                     code: "churn.blame_origin_outside_history".to_owned(),
                     message: format!(
-                        "base-side blame for `{path}` produced origin `{oid}` outside the bounded first-parent history; origin omitted"
+                        "base-side blame for `{path}` found origin `{oid}` outside first-parent history; origin omitted"
                     ),
                 });
             }
@@ -851,7 +847,7 @@ fn repeated_cochanges(
                     warnings.push(ChurnWarning {
                         code: "churn.cochange_limit".to_owned(),
                         message: format!(
-                            "historical co-change evidence stopped at {} observations and {} commit-id text bytes",
+                            "co-change data stopped at {} observations and {} commit-id text bytes",
                             bounds.cochange_observations, bounds.cochange_oid_text_bytes
                         ),
                     });
@@ -865,7 +861,7 @@ fn repeated_cochanges(
                         warnings.push(ChurnWarning {
                             code: "churn.cochange_limit".to_owned(),
                             message: format!(
-                                "historical co-change evidence stopped at {} distinct pairs",
+                                "co-change data stopped at {} distinct pairs",
                                 bounds.cochange_pairs
                             ),
                         });
@@ -885,7 +881,7 @@ fn repeated_cochanges(
                     )?;
                 }
                 // Count the observation only once it is certain to be
-                // retained, so the statistics match the evidence.
+                // retained, so the statistics match the results.
                 observation_count = next_observation_count;
                 oid_text_byte_count = next_oid_text_byte_count;
                 let commits = candidates.entry(key).or_default();
@@ -987,9 +983,12 @@ fn base_origins(
                 warnings.push(warning);
             }
         }
-        output
-            .try_reserve(1)
-            .map_err(|_| resource("churn.resources", "cannot reserve path evidence".to_owned()))?;
+        output.try_reserve(1).map_err(|_| {
+            resource(
+                "churn.resources",
+                "cannot reserve changed path data".to_owned(),
+            )
+        })?;
         output.push(PathEvidence {
             path: path.clone(),
             base_origins: origins,

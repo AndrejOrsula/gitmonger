@@ -25,7 +25,7 @@ env:
 
 jobs:
   gate:
-    name: Gate (${{ matrix.name }})
+    name: Checks (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -57,7 +57,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --all-targets --locked
-      - name: Generated schema
+      - name: Check schema
         run: cargo dev schema --check
       - name: Documentation tests
         run: cargo test --workspace --doc
@@ -70,7 +70,7 @@ jobs:
         run: |
           pipx run --spec mdformat==1.0.0 mdformat --number --check CHANGELOG.md README.md docs
           cargo dev links --check
-      - name: Dependency policy
+      - name: Dependency checks
         env:
           VERSION: 0.22.1
           ARCH: ${{ matrix.arch }}
@@ -82,7 +82,7 @@ jobs:
           printf '%s  %s\n' "$SHA256" "$archive" | sha256sum --check --strict -
           tar -xzf "$archive" -C "$RUNNER_TEMP" "$name/cargo-deny"
           "$RUNNER_TEMP/$name/cargo-deny" check
-      - name: Check committed and working-tree whitespace
+      - name: Whitespace check
         run: |
           git diff --check "$(git hash-object -t tree /dev/null)" HEAD
           git diff --check

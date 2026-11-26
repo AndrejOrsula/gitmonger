@@ -1,4 +1,4 @@
-//! Git-notes storage for the gate cache.
+//! Git-notes storage for cached checks.
 
 use std::cell::Cell;
 use std::fmt::Display;
@@ -9,28 +9,20 @@ use crate::limits::{
 };
 use crate::write::{BackendError, Signature, Storage, Writer};
 
-/// The notes namespace is intentionally fixed so cache entries are easy to inspect.
+/// Both readers and writers use this ref, regardless of `core.notesRef`.
 const GATE_NOTES_REF: &str = "refs/notes/gitmonger/gate";
 
-/// A snapshot of the notes ref used for compare-and-swap publication.
-///
-/// Only [`Writer::notes_snapshot`] builds one, after checking the root tree's
-/// header against [`MAX_NOTES_TREE_BYTES`]; the notes plumbing then loads every
-/// tree, the root and each fanout subtree, through [`BoundedNotesObjects`].
+/// [`Writer::notes_snapshot`] checks the root tree size and records the ref
+/// so concurrent changes can be detected before writing.
 struct NotesSnapshot {
     root_tree: gix::ObjectId,
     parent: Option<gix::ObjectId>,
     update_ref: gix::refs::FullName,
 }
 
-/// The object database as the notes plumbing sees it: a tree over
-/// `tree_bytes`, or one that would take the trees loaded so far past
-/// `loaded_bytes`, is refused from its header before it is read.
-///
-/// `gix_note::State` loads fanout subtrees lazily through the object database
-/// it is given, so this bounds every load, not only the root's. The plumbing
-/// wraps the errors it returns, so the refusal is also kept here for
-/// [`Self::outcome`] to report as `repo.resources`.
+/// Check each tree header and the total size before loading the root or a
+/// subtree. Save refusals so [`Self::outcome`] can report `repo.resources`
+/// even when gitoxide wraps the error.
 struct BoundedNotesObjects<'repo> {
     repo: &'repo gix::Repository,
     tree_bytes: u64,
@@ -58,7 +50,7 @@ impl<'repo> BoundedNotesObjects<'repo> {
     fn admit(&self, id: &gix::oid, size: u64) -> Result<(), String> {
         if size > self.tree_bytes {
             return Err(format!(
-                "gate notes tree `{id}` has {size} bytes; limit is {} bytes",
+                "check cache tree `{id}` has {size} bytes; limit is {} bytes",
                 self.tree_bytes
             ));
         }
@@ -68,7 +60,7 @@ impl<'repo> BoundedNotesObjects<'repo> {
                 Ok(())
             }
             _ => Err(format!(
-                "gate notes trees loaded by one operation exceed {} bytes",
+                "check cache trees loaded by one operation exceed {} bytes",
                 self.loaded_bytes
             )),
         }
@@ -145,10 +137,7 @@ impl gix::objs::Write for BoundedNotesObjects<'_> {
 }
 
 impl Writer {
-    /// Read the raw gate-cache note associated with an exact tree object.
-    ///
-    /// The notes reference is selected explicitly, independent of the
-    /// repository's `core.notesRef` and display configuration.
+    /// Read the raw check cache note associated with an exact tree object.
     ///
     /// # Errors
     ///
@@ -160,23 +149,20 @@ impl Writer {
         let objects = BoundedNotesObjects::new(&self.repo);
         let found = gix::note::plumbing::State::new(snapshot.root_tree, &objects)
             .and_then(|mut notes| notes.get(tree.as_ref(), &objects));
-        let Some(note_blob) = objects.outcome(found, "could not read gate notes")? else {
+        let Some(note_blob) = objects.outcome(found, "could not read check cache")? else {
             return Ok(None);
         };
         let note = match self.read_blob_bounded(&note_blob.to_string(), MAX_NOTE_BYTES) {
             Ok(note) => note,
             Err(error) if error.code() == "repo.resources" => return Err(error),
-            Err(error) => return Err(notes_error("could not read gate note blob", error)),
+            Err(error) => return Err(notes_error("could not read check cache note", error)),
         };
         Ok(Some(note))
     }
 
-    /// Replace the raw gate-cache note associated with an exact tree object.
+    /// Replace the raw check cache note associated with an exact tree object.
     ///
-    /// The note tree is edited with gitoxide's notes plumbing, preserving all
-    /// unrelated note entries and Git's existing fanout. The notes ref is
-    /// updated with compare-and-swap semantics, so a concurrent update is
-    /// reported instead of overwritten.
+    /// Preserve other notes and Git's existing fanout. Refuse a concurrent update.
     ///
     /// # Errors
     ///
@@ -192,14 +178,14 @@ impl Writer {
         if self.storage == Storage::Memory {
             return Err(BackendError::Unsupported {
                 operation: "gate notes".to_owned(),
-                message: "gate notes are unavailable in memory storage".to_owned(),
+                message: "check cache is unavailable in memory storage".to_owned(),
             });
         }
         if note.len() > MAX_NOTE_BYTES {
             return Err(BackendError::new(
                 "repo.resources",
                 format!(
-                    "gate note has {} bytes; limit is {MAX_NOTE_BYTES} bytes",
+                    "check cache note has {} bytes; limit is {MAX_NOTE_BYTES} bytes",
                     note.len()
                 ),
             ));
@@ -240,11 +226,11 @@ impl Writer {
         let fixed_name: gix::refs::FullName = GATE_NOTES_REF
             .to_owned()
             .try_into()
-            .map_err(|source| notes_error("invalid gate notes reference", source))?;
+            .map_err(|source| notes_error("invalid check cache ref", source))?;
         let Some(reference) = self
             .repo
             .try_find_reference(GATE_NOTES_REF)
-            .map_err(|source| notes_error("could not find gate notes reference", source))?
+            .map_err(|source| notes_error("could not find check cache ref", source))?
         else {
             return Ok(NotesSnapshot {
                 root_tree: gix::ObjectId::empty_tree(self.repo.object_hash()),
@@ -257,7 +243,7 @@ impl Writer {
             gix::refs::TargetRef::Object(parent) => parent.to_owned(),
             gix::refs::TargetRef::Symbolic(target) => {
                 return Err(notes_error(
-                    "gate notes reference must be direct",
+                    "check cache ref must be direct",
                     format!("{GATE_NOTES_REF} points symbolically to `{target}`"),
                 ));
             }
@@ -265,28 +251,28 @@ impl Writer {
         let header = self
             .repo
             .find_header(parent)
-            .map_err(|source| notes_error("gate notes reference does not name a commit", source))?;
+            .map_err(|source| notes_error("check cache ref does not name a commit", source))?;
         if header.size() > MAX_COMMIT_BYTES {
             return Err(BackendError::new(
                 "repo.resources",
                 format!(
-                    "gate notes commit `{parent}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
+                    "check cache commit `{parent}` has {} bytes; limit is {MAX_COMMIT_BYTES} bytes",
                     header.size()
                 ),
             ));
         }
         if header.kind() != gix::objs::Kind::Commit {
             return Err(notes_error(
-                "gate notes reference does not name a commit",
+                "check cache ref does not name a commit",
                 format!("object `{parent}` is {}, expected commit", header.kind()),
             ));
         }
         let root_tree = self
             .repo
             .find_commit(parent)
-            .map_err(|source| notes_error("could not read gate notes tree", source))?
+            .map_err(|source| notes_error("could not read check cache tree", source))?
             .tree_id()
-            .map_err(|source| notes_error("could not read gate notes tree", source))?
+            .map_err(|source| notes_error("could not read check cache tree", source))?
             .detach();
         self.ensure_notes_root(root_tree)?;
         Ok(NotesSnapshot {
@@ -296,17 +282,15 @@ impl Writer {
         })
     }
 
-    /// Refuse a notes root tree above [`MAX_NOTES_TREE_BYTES`] from its
-    /// header, before the notes plumbing loads and indexes every entry; a
-    /// refused write leaves the notes ref and object store unchanged.
+    /// Check the tree size before reading entries or writing objects.
     fn ensure_notes_root(&self, root_tree: gix::ObjectId) -> Result<(), BackendError> {
         let header = self
             .repo
             .find_header(root_tree)
-            .map_err(|source| notes_error("could not read gate notes tree", source))?;
+            .map_err(|source| notes_error("could not read check cache tree", source))?;
         if header.kind() != gix::objs::Kind::Tree {
             return Err(notes_error(
-                "could not read gate notes tree",
+                "could not read check cache tree",
                 format!("object `{root_tree}` is {}, expected tree", header.kind()),
             ));
         }
@@ -314,7 +298,7 @@ impl Writer {
             return Err(BackendError::new(
                 "repo.resources",
                 format!(
-                    "gate notes tree `{root_tree}` has {} bytes; limit is \
+                    "check cache tree `{root_tree}` has {} bytes; limit is \
                      {MAX_NOTES_TREE_BYTES} bytes",
                     header.size()
                 ),
@@ -323,9 +307,7 @@ impl Writer {
         Ok(())
     }
 
-    /// Write one note against an already-observed notes root. Keeping this
-    /// step separate makes the CAS boundary explicit and lets the unit tests
-    /// deterministically exercise a stale snapshot.
+    /// Write the note only if the ref still matches the snapshot.
     fn write_gate_note_at_snapshot(
         &self,
         tree: gix::ObjectId,
@@ -338,19 +320,19 @@ impl Writer {
         // leaves the object store unchanged.
         let note_blob =
             gix::objs::compute_hash(self.repo.object_hash(), gix::objs::Kind::Blob, note)
-                .map_err(|source| notes_error("could not hash gate note blob", source))?;
+                .map_err(|source| notes_error("could not hash cache note blob", source))?;
         let objects = BoundedNotesObjects::new(&self.repo);
         let edited = gix::note::plumbing::State::new(snapshot.root_tree, &objects)
             .and_then(|mut notes| notes.replace(tree, note_blob, &objects));
-        let edit = objects.outcome(edited, "could not edit gate notes tree")?;
+        let edit = objects.outcome(edited, "could not edit check cache tree")?;
         let written = self
             .repo
             .write_blob(note)
-            .map_err(|source| notes_error("could not write gate note blob", source))?
+            .map_err(|source| notes_error("could not write cache note blob", source))?
             .detach();
         if written != note_blob {
             return Err(notes_error(
-                "could not write gate note blob",
+                "could not write cache note blob",
                 format!("blob was written as `{written}`, expected `{note_blob}`"),
             ));
         }
@@ -368,7 +350,7 @@ impl Writer {
                     edit.tree,
                     snapshot.parent,
                 )
-                .map_err(|source| notes_error("could not write gate notes commit", source))?
+                .map_err(|source| notes_error("could not write check cache commit", source))?
                 .id
         };
 
@@ -405,15 +387,13 @@ impl Writer {
             )
             .map_err(|source| BackendError::Repository {
                 code: "repo.ref_prepare".to_owned(),
-                message: format!("could not prepare gate notes reference update: {source}"),
+                message: format!("could not prepare check cache ref update: {source}"),
             })?
             .commit(Some(reflog_actor))
             .map(|_| ())
             .map_err(|source| BackendError::Repository {
                 code: "repo.ref_commit".to_owned(),
-                message: format!(
-                    "gate notes reference update was only partially applied: {source}"
-                ),
+                message: format!("check cache ref update was only partially applied: {source}"),
             })
     }
 }
@@ -498,7 +478,7 @@ mod tests {
         Ok(tree)
     }
 
-    /// Point the gate notes ref at a commit of `tree` and return the commit.
+    /// Point the check cache ref at a commit of `tree` and return the commit.
     fn notes_commit(repository: &GitRepository, tree: &str) -> Result<String> {
         let commit = repository.git(&["commit-tree", tree, "-m", "sized notes"])?;
         let commit = commit.trim().to_owned();
@@ -506,7 +486,7 @@ mod tests {
         Ok(commit)
     }
 
-    /// Point the gate notes ref at a commit whose root tree has
+    /// Point the check cache ref at a commit whose root tree has
     /// [`MAX_NOTES_TREE_BYTES`] plus `extra` bytes, and return the commit.
     fn sized_notes_root(
         writer: &Writer,
@@ -553,7 +533,7 @@ mod tests {
             assert_eq!(writer.gate_note(&first_tree)?, None);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -566,7 +546,7 @@ mod tests {
             let root = root_with_fanout(&writer, &first_tree, &subtree)?;
             let commit = notes_commit(&repository, &root)?;
             let expected = format!(
-                "gate notes tree `{subtree}` has {} bytes; limit is {MAX_NOTES_TREE_BYTES} bytes",
+                "check cache tree `{subtree}` has {} bytes; limit is {MAX_NOTES_TREE_BYTES} bytes",
                 MAX_NOTES_TREE_BYTES + 1
             );
 
@@ -586,7 +566,7 @@ mod tests {
             assert_eq!(all_objects(&repository)?, before);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -610,7 +590,7 @@ mod tests {
                 );
                 let found = gix::note::plumbing::State::new(root, &objects)
                     .and_then(|mut notes| notes.get(annotated.as_ref(), &objects));
-                objects.outcome(found, "could not read gate notes")
+                objects.outcome(found, "could not read check cache")
             };
 
             assert_eq!(lookup(total)?, None);
@@ -619,13 +599,13 @@ mod tests {
             assert_eq!(
                 error.message(),
                 format!(
-                    "gate notes trees loaded by one operation exceed {} bytes",
+                    "check cache trees loaded by one operation exceed {} bytes",
                     total - 1
                 )
             );
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -637,7 +617,7 @@ mod tests {
             assert_eq!(writer.gate_note(&first_tree)?, None);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -649,7 +629,7 @@ mod tests {
             let commit = sized_notes_root(&writer, &repository, 1)?;
             let tree = repository.tree_oid(&commit)?;
             let expected = format!(
-                "gate notes tree `{tree}` has {} bytes; limit is {MAX_NOTES_TREE_BYTES} \
+                "check cache tree `{tree}` has {} bytes; limit is {MAX_NOTES_TREE_BYTES} \
                  bytes",
                 MAX_NOTES_TREE_BYTES + 1
             );
@@ -670,7 +650,7 @@ mod tests {
             assert_eq!(all_objects(&repository)?, before);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -714,11 +694,11 @@ mod tests {
             let reference = writer
                 .repo
                 .try_find_reference(GATE_NOTES_REF)?
-                .ok_or("gate notes reference was not created")?;
+                .ok_or("check cache ref was not created")?;
             assert_eq!(reference.name().as_bstr(), GATE_NOTES_REF);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -734,7 +714,7 @@ mod tests {
             assert_eq!(writer.gate_note(&first_tree)?, None);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -751,7 +731,7 @@ mod tests {
             assert_eq!(writer.gate_note(&first_tree)?, None);
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -765,11 +745,11 @@ mod tests {
             let committer = writer.runner()?;
             let error = writer
                 .write_gate_note(&first_tree, b"redirected\n", &committer)
-                .expect_err("symbolic gate notes refs must be rejected");
+                .expect_err("symbolic check cache refs must be rejected");
             assert_eq!(error.code(), "repo.notes");
             let read_error = writer
                 .gate_note(&first_tree)
-                .expect_err("symbolic gate notes refs must be rejected for reads");
+                .expect_err("symbolic check cache refs must be rejected for reads");
             assert_eq!(read_error.code(), "repo.notes");
             assert_eq!(repository.head_oid()?, original_head);
             assert_eq!(
@@ -778,7 +758,7 @@ mod tests {
             );
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 
     #[test]
@@ -800,6 +780,6 @@ mod tests {
             assert_eq!(writer.gate_note(&first_tree)?, Some(b"newer\n".to_vec()));
             Ok(())
         })()
-        .expect("gate notes fixture");
+        .expect("cache notes fixture");
     }
 }

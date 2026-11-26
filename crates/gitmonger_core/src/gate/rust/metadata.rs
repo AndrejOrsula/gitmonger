@@ -1,4 +1,4 @@
-//! Cargo metadata discovery and workspace package scopes.
+//! Finds Cargo packages and their workspace paths.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -81,12 +81,12 @@ pub(super) fn cargo_metadata(
     ) {
         Ok(supervised) if supervised.timed_out => {
             return Err(format!(
-                "Cargo metadata probe timed out after {} ms",
+                "Cargo metadata command timed out after {} ms",
                 timeout.as_millis()
             ));
         }
         Ok(supervised) => supervised.result,
-        Err(error) => return Err(format!("Cargo metadata probe failed: {error}")),
+        Err(error) => return Err(format!("Cargo metadata command failed: {error}")),
     };
     if !output.status.success {
         return Err(format!(
@@ -95,7 +95,7 @@ pub(super) fn cargo_metadata(
         ));
     }
     if output.stdout_truncated {
-        return Err("Cargo metadata output exceeded the probe bound".to_owned());
+        return Err("Cargo metadata output exceeded its size limit".to_owned());
     }
     match serde_json::from_slice(&output.stdout) {
         Ok(metadata) => Ok(metadata),
@@ -164,7 +164,7 @@ pub(super) fn cargo_target_roots(
             };
             if roots.len() >= MAX_CARGO_TARGET_ROOTS && !roots.contains(&root) {
                 return Err(format!(
-                    "Cargo metadata target roots exceeded {MAX_CARGO_TARGET_ROOTS}"
+                    "Cargo metadata listed more than {MAX_CARGO_TARGET_ROOTS} target roots"
                 ));
             }
             roots.insert(root);

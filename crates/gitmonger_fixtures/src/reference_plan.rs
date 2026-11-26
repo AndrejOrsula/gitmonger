@@ -1,4 +1,4 @@
-//! Reference plan data and deterministic TOML rendering.
+//! Reference plans for fixture repositories, rendered as deterministic TOML.
 
 use std::path::PathBuf;
 

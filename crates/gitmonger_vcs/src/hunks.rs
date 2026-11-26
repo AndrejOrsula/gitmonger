@@ -1,8 +1,7 @@
-//! Pure byte-oriented unified hunk catalogues and reconstruction.
+//! Builds zero-context unified hunks from bounded byte diffs.
 //!
-//! Hunk boundaries come from the same bounded line diff used by the rest
-//! of the VCS crate.  The catalogue keeps the two endpoint blobs so applying
-//! a subset never needs a path, repository, or external process.
+//! Each catalogue stores both versions, so selected hunks can be applied
+//! without reading files or launching Git.
 
 use std::collections::BTreeSet;
 use std::ops::Range;

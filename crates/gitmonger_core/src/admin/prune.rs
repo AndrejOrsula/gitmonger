@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// Selects the refs that `backups --prune` removes.
 ///
 /// Retain the newest `keep` slots and the newest `keep` slots with both refs
-/// per branch. Undo validates their trees and provenance separately.
+/// per branch. Undo validates their trees and saved plan commits separately.
 pub(super) fn select_prune(
     groups: &BTreeMap<SlotKey, Vec<&SlotRef>>,
     keep: usize,

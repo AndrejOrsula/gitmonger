@@ -1,4 +1,4 @@
-//! Serial, in-place gate execution over a commit series.
+//! Runs the check on each commit and restores the original checkout.
 
 use std::fs;
 use std::io;
@@ -15,48 +15,48 @@ use super::{CacheMode, GateOptions, GateStage, cache, languages, probe, process}
 
 static TARGET_DIR_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// One commit and its source paths in a gate session.
+/// A commit and its changed paths for one check.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GateCommit {
-    /// Position of this commit in the baseline/series sequence.
+    /// Which commit this check runs on.
     pub stage: GateStage,
     /// Commit object id to check out.
     pub oid: String,
     /// Root tree object id used by the cache.
     pub tree: String,
-    /// Paths added or changed by this unit for reachability checks.
+    /// Paths added or changed by this unit, compared with the files the command used.
     pub paths: Vec<String>,
 }
 
-/// One executed or cached gate result.
+/// A fresh or saved command result.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct GateRun {
-    /// Position of this result in the gate sequence.
+    /// Which commit this result describes.
     pub stage: GateStage,
     /// Commit object id that was checked out.
     pub oid: String,
     /// Root tree object id used by the cache.
     pub tree: String,
-    /// Whether the raw process result came from the repository cache.
+    /// Whether this result came from the repository cache.
     pub cached: bool,
-    /// Raw authored-gate result. Auxiliary probe results are in
+    /// Command result. For source checks, see
     /// [`Self::probe_results`].
     pub result: Option<process::ProcessResult>,
-    /// Raw results from language-specific reachability probes.
+    /// Raw results from language-specific source checks.
     pub probe_results: Vec<process::ProcessResult>,
-    /// Reachability evidence retained for this result.
+    /// Source paths retained for this result.
     pub evidence: Vec<cache::SourceEvidence>,
 }
 
-/// Complete gate findings and restoration evidence.
+/// Findings, command results and whether the original checkout was restored.
 #[must_use]
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct GateReport {
-    /// Stable findings produced by the gate, probes, cache, and restoration.
+    /// Problems from commands, source checks, caching or checkout restoration.
     pub findings: Vec<Finding>,
-    /// Ordered raw and cached gate runs.
+    /// Fresh and saved results in run order.
     pub runs: Vec<GateRun>,
-    /// Untracked or ignored output left by the gate or its probes.
+    /// Untracked or ignored files left by the command or source checks.
     pub untracked: Vec<PathBuf>,
     /// Whether the original checkout was restored successfully.
     pub restored: bool,
@@ -76,20 +76,19 @@ impl GateReport {
     }
 }
 
-/// Execute a gate over the base, target, and ordered unit commits.
+/// Run the command on the base, target and each unit commit in order.
 ///
-/// The caller holds the session lock. Restoration is attempted after capture,
-/// including on gate, probe, or backend failure; cache notes are written only
-/// after restoration succeeds. One host fingerprint scopes session cache
-/// notes. If fingerprinting fails, caching is disabled with a
-/// `gate.cache_read` warning.
+/// The caller holds the session lock. After each run, it checks and tries to
+/// restore the original checkout, even if the command or a source check fails.
+/// It saves cache entries only after restoration succeeds. Cache use is disabled
+/// with a `gate.cache_read` warning if host or build settings cannot be checked.
 pub fn execute<B: VcsBackend>(
     backend: &mut B,
     commits: &[GateCommit],
     options: &GateOptions,
     cache_actor: Option<&Signature>,
 ) -> GateReport {
-    // A first interrupt stops the running gate; restoration still completes.
+    // A first interrupt stops the current command; restoration still completes.
     let _section = crate::process::interrupt::Section::enter();
     let mut report = GateReport::default();
     if !reserve_report(&mut report, commits) {
@@ -169,7 +168,7 @@ pub fn execute<B: VcsBackend>(
     {
         push_resource_finding(
             &mut coordinator.report,
-            "could not reserve gate cache entries",
+            "could not reserve space for saved check results",
         );
         restore_original(
             coordinator.backend,
@@ -186,8 +185,7 @@ struct Coordinator<'a, B> {
     report: GateReport,
     options: &'a GateOptions,
     argv_hash: String,
-    /// Host fingerprint for this session; `None` disables cache reads and
-    /// writes.
+    /// Host and build settings; `None` disables cache reads and writes.
     host: Option<cache::HostFingerprint>,
     work_dir: PathBuf,
     original: CheckoutState,
@@ -205,9 +203,9 @@ impl<B: VcsBackend> Coordinator<'_, B> {
                 break;
             }
         }
-        // An interrupt after the last gate passed still keeps the caller from
+        // An interrupt after the last check passed still keeps the caller from
         // publishing the series.
-        record_pending_interrupt(&mut self.report, "interrupted after the gates ran");
+        record_pending_interrupt(&mut self.report, "interrupted after the checks ran");
         if self.unsafe_restore {
             self.report.restored = false;
         } else {
@@ -235,7 +233,7 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             push_interrupted_finding(
                 &mut self.report,
                 commit.stage.unit(),
-                "interrupted before this gate ran",
+                "interrupted before this check ran",
             );
             return false;
         }
@@ -279,7 +277,7 @@ impl<B: VcsBackend> Coordinator<'_, B> {
         let stage_findings = self.report.findings.get(findings_start..);
         let unit_failed =
             stage_findings.is_some_and(|findings| report_has_stage_error(findings, &commit.stage));
-        // Reordering units cannot shorten a gate that ran out of time or was
+        // Reordering units cannot fix a check that ran out of time or was
         // interrupted, and an interrupt stops the series even with keep-going.
         let has_code = |code: &str| {
             stage_findings
@@ -397,7 +395,10 @@ impl<B: VcsBackend> Coordinator<'_, B> {
             run.evidence.clone(),
         );
         if self.pending_cache.try_reserve(1).is_err() {
-            push_resource_finding(&mut self.report, "could not reserve gate cache entry");
+            push_resource_finding(
+                &mut self.report,
+                "could not reserve space for a saved check result",
+            );
             *stopped = true;
         } else {
             self.pending_cache.push((commit.tree.clone(), entry));
@@ -437,7 +438,7 @@ fn run_process(
                 push_orphaned_output_warning(report, &commit.stage);
             }
             let result = supervised.result;
-            // A gate that exits in the instant its deadline is enforced still
+            // A command that exits just as its deadline is enforced still
             // ran past the limit; never let that race read as a pass.
             let success = result.status.success && !supervised.timed_out && !supervised.interrupted;
             let mut evidence = Vec::new();
@@ -459,7 +460,7 @@ fn run_process(
                 push_interrupted_finding(
                     report,
                     commit.stage.unit(),
-                    "the gate was interrupted; its process group was killed",
+                    "check interrupted, its process group was killed",
                 );
             } else if supervised.timed_out {
                 push_timeout_findings(report, &commit.stage, options.timeout);
@@ -541,7 +542,7 @@ fn reserve_report(report: &mut GateReport, commits: &[GateCommit]) -> bool {
     if report.runs.try_reserve_exact(commits.len()).is_err()
         || report.findings.try_reserve(finding_capacity).is_err()
     {
-        push_resource_finding(report, "could not reserve bounded gate report");
+        push_resource_finding(report, "not enough space for the check report");
         return false;
     }
     true
@@ -572,7 +573,7 @@ fn checkout_for_gate<B: VcsBackend>(
         return Err(BackendError::new(
             "repo.head_changed",
             format!(
-                "gate checkout did not leave detached `{}` at `{}`",
+                "checkout did not leave detached `{}` at `{}`",
                 commit.stage_name(),
                 commit.oid
             ),
@@ -605,7 +606,7 @@ fn inspect_and_restore_dirty<B: VcsBackend>(
                     severity: Severity::Error,
                     path: Some(path.to_string_lossy().into_owned()),
                     unit: stage.unit(),
-                    message: format!("gate changed tracked path `{}`", path.to_string_lossy()),
+                    message: format!("check changed tracked path `{}`", path.to_string_lossy()),
                 },
             );
         }
@@ -657,7 +658,7 @@ fn check_gate_head<B: VcsBackend>(backend: &B, expected: &str) -> Result<(), Bac
         return Err(BackendError::new(
             "repo.head_changed",
             format!(
-                "gate changed HEAD: expected detached `{expected}`, found `{}`",
+                "check changed HEAD: expected detached `{expected}`, found `{}`",
                 state.head
             ),
         ));
@@ -683,8 +684,8 @@ fn check_branch<B: VcsBackend>(backend: &B, original: &CheckoutState) -> Result<
     Ok(())
 }
 
-/// Fingerprint the host for this session's cache, or report why the cache is
-/// disabled. The gates run either way.
+/// Check whether host settings allow cache use. The command still runs if
+/// these settings cannot be checked.
 fn session_host(work_dir: &Path, report: &mut GateReport) -> Option<cache::HostFingerprint> {
     usable_host(cache::host_fingerprint(work_dir), report)
 }
@@ -705,7 +706,7 @@ fn session_cache_host(
                 severity: Severity::Warn,
                 path: None,
                 unit: None,
-                message: "gate cache disabled for this session: command-line Cargo configuration or working-directory override cannot be fingerprinted".into(),
+                message: "cache disabled for this run: cannot check Cargo command-line settings or working directory".into(),
             },
         );
         return None;
@@ -713,8 +714,7 @@ fn session_cache_host(
     session_host(work_dir, report)
 }
 
-/// Keep a host fingerprint for the session's cache, or report why it failed
-/// and disable the cache.
+/// Return host settings for cache use, or explain why cache use is disabled.
 fn usable_host(
     fingerprint: Result<cache::HostFingerprint, cache::FingerprintError>,
     report: &mut GateReport,
@@ -730,7 +730,7 @@ fn usable_host(
                     path: None,
                     unit: None,
                     message: format!(
-                        "gate cache disabled for this session: no host fingerprint: {error}"
+                        "cache disabled for this run: cannot check host and build settings: {error}"
                     ),
                 },
             );
@@ -756,7 +756,7 @@ fn read_cache<B: VcsBackend>(
                     severity: Severity::Warn,
                     path: None,
                     unit: commit.stage.unit(),
-                    message: format!("gate cache ignored: {error}"),
+                    message: format!("could not read saved check result: {error}"),
                 },
             );
             return None;
@@ -829,8 +829,8 @@ fn push_orphaned_output_warning(report: &mut GateReport, stage: &GateStage) {
             severity: Severity::Warn,
             path: None,
             unit: stage.unit(),
-            message: "a process started by the gate kept its output open after the gate exited; \
-                      the gate's process group was killed"
+            message: "a child process kept output open after the command exited; \
+                      Gitmonger killed its process group"
                 .to_owned(),
         },
     );
@@ -844,7 +844,7 @@ fn push_cache_write_warning(report: &mut GateReport, message: impl Into<String>)
             severity: Severity::Warn,
             path: None,
             unit: None,
-            message: format!("gate cache write ignored: {}", message.into()),
+            message: format!("could not save check result: {}", message.into()),
         },
     );
 }
@@ -856,7 +856,7 @@ fn append_untracked(report: &mut GateReport, paths: &[PathBuf], unit: Option<usi
             false
         } else {
             if report.untracked.try_reserve(1).is_err() {
-                push_resource_finding(report, "could not reserve untracked gate paths");
+                push_resource_finding(report, "not enough space to list untracked files");
                 return;
             }
             report.untracked.push(path.clone());
@@ -870,7 +870,7 @@ fn append_untracked(report: &mut GateReport, paths: &[PathBuf], unit: Option<usi
                     severity: Severity::Warn,
                     path: Some(path.to_string_lossy().into_owned()),
                     unit,
-                    message: format!("gate left untracked output `{}`", path.to_string_lossy()),
+                    message: format!("check left untracked output `{}`", path.to_string_lossy()),
                 },
             );
         }
@@ -884,11 +884,11 @@ fn push_failure_finding(
 ) {
     let message = match stage {
         GateStage::Descendant { descendant } => format!(
-            "descendant {descendant} gate exited with {}",
+            "check for descendant {descendant} exited with {}",
             display_status(&result.status)
         ),
         GateStage::Base | GateStage::Target | GateStage::Unit { .. } => {
-            format!("gate exited with {}", display_status(&result.status))
+            format!("check exited with {}", display_status(&result.status))
         }
     };
     push_finding(
@@ -903,8 +903,8 @@ fn push_failure_finding(
     );
 }
 
-/// Fail the session because an interrupt was requested: during a gate, before
-/// one started, or after the last one passed.
+/// Report an interrupt during a command, before it starts, or after the last
+/// command passes.
 fn push_interrupted_finding(report: &mut GateReport, unit: Option<usize>, message: &str) {
     push_finding(
         report,
@@ -918,16 +918,16 @@ fn push_interrupted_finding(report: &mut GateReport, unit: Option<usize>, messag
     );
 }
 
-/// Fail a stage whose gate outlived its timeout, then name the cause with a
-/// `gate.timeout` warning so the stage's failure code keeps its exit status.
+/// Report a timed-out command with the stage failure code and a `gate.timeout`
+/// warning. The warning explains that its process group was killed.
 fn push_timeout_findings(report: &mut GateReport, stage: &GateStage, timeout: Option<Duration>) {
     let limit = timeout.map_or_else(|| "its timeout".to_owned(), display_duration);
     let message = match stage {
         GateStage::Descendant { descendant } => {
-            format!("descendant {descendant} gate timed out after {limit}")
+            format!("check for descendant {descendant} timed out after {limit}")
         }
         GateStage::Base | GateStage::Target | GateStage::Unit { .. } => {
-            format!("gate timed out after {limit}")
+            format!("check timed out after {limit}")
         }
     };
     push_finding(
@@ -948,7 +948,7 @@ fn push_timeout_findings(report: &mut GateReport, stage: &GateStage, timeout: Op
             path: None,
             unit: stage.unit(),
             message: format!(
-                "the gate was still running after {limit}; its process group was killed"
+                "the command was still running after {limit}; its process group was killed"
             ),
         },
     );
@@ -989,7 +989,10 @@ fn display_status(status: &process::ProcessStatus) -> String {
 
 fn append_findings(report: &mut GateReport, findings: Vec<Finding>) {
     if report.findings.try_reserve(findings.len()).is_err() {
-        push_resource_finding(report, "could not reserve gate findings");
+        push_resource_finding(
+            report,
+            "not enough space to record check failures and warnings",
+        );
         return;
     }
     report.findings.extend(findings);
@@ -1063,7 +1066,7 @@ fn push_run(report: &mut GateReport, run: GateRun) {
         report.runs.push(run);
     } else {
         report.resource_failure = true;
-        push_resource_finding(report, "could not reserve gate run");
+        push_resource_finding(report, "not enough space to record the check");
     }
 }
 
@@ -1322,9 +1325,7 @@ mod tests {
         assert_eq!(finding.code, "gate.cache_read");
         assert_eq!(finding.severity, Severity::Warn);
         assert!(
-            finding
-                .message
-                .contains("gate cache disabled for this session")
+            finding.message.contains("cache disabled for this run")
                 && finding.message.contains(&MAX_BUILD_ENV_BYTES.to_string()),
             "{}",
             finding.message
@@ -1369,7 +1370,7 @@ mod tests {
             assert!(
                 finding
                     .message
-                    .contains("command-line Cargo configuration or working-directory override"),
+                    .contains("cannot check Cargo command-line settings or working directory"),
                 "{}",
                 finding.message
             );

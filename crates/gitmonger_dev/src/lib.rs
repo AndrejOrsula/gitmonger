@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Schema, link, and interoperability development commands.
+//! Check the plan schema, local links and git-absorb interoperability.
 
 pub mod absorb;
 mod command;

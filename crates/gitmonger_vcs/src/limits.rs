@@ -1,4 +1,4 @@
-//! Resource limits enforced by the VCS backend.
+//! Limits enforced by the VCS backend.
 //!
 //! Each bound is defined once here; modules import it, while [`crate::churn`]
 //! and core re-export limits at their established paths. Tests keep the values
@@ -76,16 +76,16 @@ pub(crate) const MAX_GIT_PATH_RECORDS: usize = 100_000;
 /// reach twice the endpoint blob limit.
 pub const MAX_TEXT_DIFF_SIDE_BYTES: usize = 32 * 1024 * 1024;
 
-/// Bytes of one serialized gate-cache note read from or written to the notes
+/// Bytes of one note for the check cache, read from or written to the notes
 /// ref.
 pub const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
-/// Bytes of one gate-notes tree object, the root or a fanout subtree, checked
+/// Bytes of one check cache tree object, the root or a fanout subtree, checked
 /// from its header before the notes plumbing loads and indexes it. Git and
 /// gix-note move notes into two-hex-digit fanout subtrees as a tree fills, so
 /// a tree they maintain holds at most 256 subtrees (about 11 KiB with SHA-256
 /// ids) plus a few hundred flat notes before the next fanout level begins.
 pub(crate) const MAX_NOTES_TREE_BYTES: u64 = 1024 * 1024;
-/// Bytes of gate-notes tree objects one read or write may load in total. A
+/// Bytes of check cache tree objects one read or write may load in total. A
 /// fanout change can load every subtree of one level; 256 of them stay far
 /// below this when Git or gix-note maintains them.
 pub(crate) const MAX_NOTES_LOADED_TREE_BYTES: u64 = 64 * 1024 * 1024;
@@ -94,17 +94,17 @@ pub(crate) const MAX_LOCK_PAYLOAD_BYTES: u64 = 4096;
 
 /// Maximum number of historical first-parent commits inspected.
 pub const MAX_HISTORY_COMMITS: usize = 128;
-/// Maximum number of net endpoint changed paths retained in evidence.
+/// Maximum number of net changed paths between endpoints.
 pub const MAX_CHANGED_PATHS: usize = 1_000;
 /// Maximum number of distinct historical co-change pairs retained.
 pub const MAX_COCHANGE_PAIRS: usize = 1_000_000;
 /// Maximum number of historical path-pair observations retained.
 pub const MAX_COCHANGE_OBSERVATIONS: usize = 1_000_000;
-/// Maximum bytes of historical commit-id text retained for co-change evidence.
+/// Maximum historical commit-id text bytes kept for co-change pairs.
 pub const MAX_COCHANGE_OID_TEXT_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum bytes of source blobs read for base-side blame.
 pub const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum aggregate bytes of historical blobs preflight for base-side blame.
+/// Maximum historical blob bytes checked before base-side blame.
 pub const MAX_BLAME_HISTORY_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum bytes of one historical tree object examined for churn.
 pub const MAX_HISTORY_TREE_BYTES: usize = 16 * 1024 * 1024;
@@ -139,23 +139,24 @@ mod tests {
         );
         let records = gitmonger_fixtures::docs::grouped(MAX_GIT_PATH_RECORDS as u64);
         for quoted in [
-            "processes that still hold its output get two seconds to finish".to_owned(),
+            "Processes holding output get two seconds after exit.".to_owned(),
             format!(
-                "A revision may request at most {} ancestry steps,",
+                "A revision can request at most {} ancestry steps across `~N` and `^N` suffixes.",
                 gitmonger_fixtures::docs::grouped(MAX_REVISION_ANCESTRY_STEPS as u64)
             ),
             format!(
-                "Each created commit object, signature included, is limited to {} bytes;",
+                "Commit objects, including signatures, are limited to {} bytes;",
                 gitmonger_fixtures::docs::grouped(MAX_COMMIT_OBJECT_BYTES as u64)
             ),
             format!(
-                "Their stdout is capped at {} and stderr at {}.",
+                "Git subprocess output is capped at {} stdout and {} stderr.",
                 gitmonger_fixtures::docs::binary_size(MAX_GIT_STDOUT_BYTES as u64),
                 gitmonger_fixtures::docs::binary_size(MAX_GIT_STDERR_BYTES as u64)
             ),
             format!(
-                "collects at most {records} path records in total across its Git outputs and \
-                 retains at most {records} dirty paths."
+                "Each checkout or restoration scan of the working copy or target tree collects \
+                 at most {records} path records across Git outputs and retains at most {records} \
+                 dirty paths."
             ),
         ] {
             assert!(

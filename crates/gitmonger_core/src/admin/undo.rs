@@ -1,5 +1,4 @@
-//! Undo of a completed run, with publication rollback and working-tree
-//! restore.
+//! Undo a completed run and restore its working tree.
 
 use super::{AdminError, BackupKind, Completed, SlotKey, SlotRef, UndoReport};
 use crate::check::Finding;
@@ -8,9 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-/// Disposition when recovery touched neither the branch nor the work-tree.
-/// Disposition when recovery leaves the ref alone. Undo has already checked
-/// out the backup tree by then, so the working tree is not where it started.
+/// Disposition when recovery leaves the ref unchanged.
+/// The backup tree remains checked out.
 fn untouched(completed: &Completed) -> String {
     format!("ref left untouched; {}", not_moved_back(completed))
 }
@@ -22,15 +20,14 @@ fn not_moved_back(completed: &Completed) -> String {
         completed.backup.oid
     )
 }
-/// Safe next step after a failed undo, matching the documented recovery.
+/// Next step after a failed undo.
 const RECOVERY_STEP: &str = "keep backup and run refs; inspect branch, HEAD, working copy and `gitmonger backups` before retrying";
 
-/// Restore the newest completed replay slot for the current branch.
+/// Restore the newest completed replay for the current branch.
 ///
-/// The default is a read-only preview.  A write first checks out the backup
-/// tree while `HEAD` still names the run result, then performs one expected
-/// value branch update.  If that compare-and-swap fails, the tree is restored
-/// only when the repository still permits a safe owned cleanup.
+/// Preview by default. A write checks out the backup tree, then updates the
+/// branch only if it still points to the run result. If the update fails, the
+/// run tree is restored only when cleanup is safe.
 ///
 /// # Errors
 ///
@@ -44,8 +41,8 @@ pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
         Storage::Memory
     };
     let mut backend = Writer::open(repository, storage).map_err(AdminError::from)?;
-    // Hold the lock before reading state, inventory, or provenance so an undo
-    // cannot race a persistent apply or prune between its snapshots and CAS.
+    // Hold the lock before reading state, inventory, or saved plan commits
+    // so undo cannot race a persistent apply or prune between snapshots and CAS.
     let _operation_lock = if write {
         Some(backend.acquire_operation_lock().map_err(AdminError::from)?)
     } else {
@@ -54,12 +51,10 @@ pub fn undo(repository: &Path, write: bool) -> Result<UndoReport, AdminError> {
     undo_backend(&mut backend, write)
 }
 
-/// Work-tree checkout consumed by undo publication and rollback.
+/// Checkout used by undo and rollback.
 ///
-/// The public [`VcsBackend`] trait has no tree-to-tree checkout, and adding a
-/// required method would break custom backends.  This crate-private seam keeps
-/// production on [`Writer::checkout_tree`] while letting in-memory test
-/// backends inject publication and rollback failures.
+/// Keep tree-to-tree checkout internal so custom [`VcsBackend`] implementations
+/// do not need a new method. Tests can inject checkout failures.
 pub(super) trait UndoBackend: VcsBackend {
     /// Move the index and work-tree from tree `from` to tree `to`.
     ///
@@ -71,8 +66,7 @@ pub(super) trait UndoBackend: VcsBackend {
 
 impl UndoBackend for Writer {
     fn checkout_tree(&mut self, from: &str, to: &str) -> Result<(), BackendError> {
-        // Inherent methods take precedence, so this delegates rather than
-        // recursing.
+        // Call Writer's inherent checkout method.
         Self::checkout_tree(self, from, to)
     }
 }

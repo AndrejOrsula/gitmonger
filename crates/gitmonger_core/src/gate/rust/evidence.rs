@@ -1,4 +1,4 @@
-//! Assembly of fresh dep-info records into Rust reachability evidence.
+//! Reads new dep-info files to find Rust source paths.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -41,7 +41,7 @@ pub(super) fn collect_fresh_evidence(
         reason: scan.reason,
     };
     if fresh.records.try_reserve(file_count).is_err() {
-        fresh.reason = Some("could not reserve bounded dep-info evidence records".to_owned());
+        fresh.reason = Some("could not reserve space for dep-info records".to_owned());
         return fresh;
     }
     for (path, current) in scan.files {
@@ -84,7 +84,7 @@ pub(super) fn collect_fresh_evidence(
             if let Some(source) = paths::normalize_source(repository, &dependency) {
                 if fresh.sources.len() >= MAX_RUST_SOURCE_PATHS {
                     fresh.reason = Some(format!(
-                        "fresh dep-info source evidence exceeded {MAX_RUST_SOURCE_PATHS} paths"
+                        "new dep-info listed more than {MAX_RUST_SOURCE_PATHS} source paths"
                     ));
                     return fresh;
                 }
@@ -120,16 +120,14 @@ pub(super) fn finish_fresh_evidence(
         };
     }
     if fresh.fresh_files == 0 || fresh.parseable_files == 0 {
-        return RustEvidence::unprobed(
-            "no fresh usable Cargo dep-info files were produced by the gate",
-        );
+        return RustEvidence::unprobed("Cargo wrote no usable new dep-info files");
     }
     if fresh.unusable_files != 0 {
         return RustEvidence {
             sources: fresh.sources,
             negative_paths: BTreeSet::new(),
             complete: false,
-            reason: Some("one or more fresh Cargo dep-info files were unusable".to_owned()),
+            reason: Some("one or more new Cargo dep-info files could not be used".to_owned()),
         };
     }
     let negative_paths = match negative::negative_coverage(

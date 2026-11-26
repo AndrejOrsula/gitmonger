@@ -12,8 +12,7 @@ use super::evidence;
 use super::invocation::{self, CargoInvocation};
 use super::metadata::{self, PackageScope};
 
-/// A bounded failure that prevented the probe from producing reliable
-/// evidence.
+/// A failure that kept the source check from completing.
 #[derive(Debug, Error)]
 pub enum ProbeError {
     /// The repository path does not name an existing directory.
@@ -22,7 +21,7 @@ pub enum ProbeError {
         /// Path supplied by the caller.
         path: PathBuf,
     },
-    /// The repository path could not be canonicalized.
+    /// The repository path could not be resolved.
     #[error("could not resolve repository {path}: {source}")]
     RepositoryIo {
         /// Path supplied by the caller.
@@ -33,7 +32,7 @@ pub enum ProbeError {
     },
 }
 
-/// Snapshot used to distinguish gate-produced dep-info from ambient files.
+/// Dep-info files present before the command ran.
 #[derive(Clone, Debug)]
 pub struct DepSnapshot {
     pub(super) repository: PathBuf,
@@ -44,18 +43,16 @@ pub struct DepSnapshot {
     pub(super) reason: Option<String>,
 }
 
-/// Rust source reachability evidence from one direct Cargo gate.
+/// Rust sources used by a direct Cargo command.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RustEvidence {
-    /// Repository-relative source paths mentioned by fresh dep-info files.
+    /// Repository-relative source paths listed in new or changed dep-info.
     pub sources: BTreeSet<String>,
-    /// Current gate input paths proven absent from every fresh target in their
-    /// uniquely owning Cargo package.
+    /// Requested files missing from every new target in their Cargo package.
     pub negative_paths: BTreeSet<String>,
-    /// Whether at least one fresh, usable dep-info file was observed and the
-    /// complete scan succeeded.
+    /// Whether a usable new dep-info file was found and the full scan passed.
     pub complete: bool,
-    /// Explanation when the probe is unavailable or incomplete.
+    /// Why the source check was unavailable or incomplete.
     pub reason: Option<String>,
 }
 
@@ -70,16 +67,13 @@ impl RustEvidence {
     }
 }
 
-/// Capture the dep-info state before a direct Cargo gate.
+/// Record dep-info files before running Cargo.
 ///
-/// This standalone entry point cannot establish ownership of an ambient Cargo
-/// target directory, so direct Cargo commands produce incomplete evidence.
-/// Gate sessions use a private target directory through the internal capture
-/// seam. Only `cargo check`, `cargo test`, and `cargo build` are eligible.
+/// This entry point cannot verify who owns the target directory. A complete
+/// result requires a private target directory and a direct `cargo check`,
+/// `cargo test` or `cargo build`.
 ///
-/// Unsupported commands and ordinary discovery failures are represented in
-/// the returned snapshot. They become incomplete evidence in
-/// [`DepSnapshot::after`] instead of being mistaken for a successful probe.
+/// [`DepSnapshot::after`] reports unsupported commands and discovery failures.
 ///
 /// # Errors
 ///
@@ -93,8 +87,7 @@ pub fn capture_before(repository: &Path, argv: &[String]) -> Result<DepSnapshot,
     )
 }
 
-/// Capture dep-info while matching the target directory assigned to the gate
-/// child. The caller must ensure the child uses this directory.
+/// Record dep-info in the target directory the caller assigned to the child.
 pub(in crate::gate) fn capture_before_with_target_dir(
     repository: &Path,
     argv: &[String],
@@ -109,7 +102,9 @@ pub(in crate::gate) fn capture_before_with_target_dir(
             packages: Vec::new(),
             target_roots: BTreeSet::new(),
             before: BTreeMap::new(),
-            reason: Some("gate is not a direct cargo check, test, or build command".to_owned()),
+            reason: Some(
+                "only direct cargo check, test, or build commands list Rust sources".to_owned(),
+            ),
         });
     };
     let Some(target_dir_override) = target_dir_override else {
@@ -119,9 +114,7 @@ pub(in crate::gate) fn capture_before_with_target_dir(
             packages: Vec::new(),
             target_roots: BTreeSet::new(),
             before: BTreeMap::new(),
-            reason: Some(
-                "Rust reachability requires a session-owned Cargo target directory".to_owned(),
-            ),
+            reason: Some("Rust source check requires a private Cargo target directory".to_owned()),
         });
     };
 
@@ -188,11 +181,11 @@ pub(in crate::gate) fn capture_before_with_target_dir(
 }
 
 impl DepSnapshot {
-    /// Collect fresh dep-info files after the gate and return source evidence.
+    /// Collect new or changed dep-info files after the command.
     ///
-    /// Existing files are accepted only when their bytes or modification time
-    /// changed. A missing, stale, unreadable, symlinked, encoded, or otherwise
-    /// unparseable file cannot make the result complete.
+    /// An existing file counts only if its contents or modification time
+    /// changed. Missing, old, unreadable, linked, encoded or unparseable files
+    /// leave the check incomplete.
     ///
     /// # Errors
     ///
@@ -201,8 +194,7 @@ impl DepSnapshot {
         self.after_for_paths(repository, &[])
     }
 
-    /// Collect fresh dep-info and prove absence only for the current gate paths
-    /// whose Cargo target scope is unambiguous and fully fresh.
+    /// Use new dep-info to check changed files with a known Cargo package and target.
     ///
     /// # Errors
     ///
@@ -215,7 +207,7 @@ impl DepSnapshot {
         let repository = repository_root(repository)?;
         if repository != self.repository {
             return Ok(RustEvidence::unprobed(
-                "probe repository changed between gate snapshots",
+                "the repository changed between source checks",
             ));
         }
         if let Some(reason) = self.reason {

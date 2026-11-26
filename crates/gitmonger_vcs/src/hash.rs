@@ -1,4 +1,4 @@
-//! Content hashing shared by hunk identities and gate cache keys.
+//! Content hashing shared by hunk identities and cached check keys.
 
 use crate::BackendError;
 use gix::hash::Kind;

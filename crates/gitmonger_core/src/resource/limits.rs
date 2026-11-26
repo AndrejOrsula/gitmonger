@@ -1,7 +1,7 @@
 //! Resource limits of the core library, one definition per bounded surface.
 //!
-//! Every fixed bound core enforces on plans, replay, provenance, verification,
-//! gates and analysis is defined here once, or re-exported from
+//! Every fixed bound core enforces on plans, replay, saved plan records,
+//! verification, checks and analysis is defined here once, or re-exported from
 //! [`gitmonger_vcs::limits`] where core enforces the backend's bound on the
 //! same surface. The private `resource` module hosts this module, which the
 //! crate root re-exports; modules import their limits from here, and
@@ -23,13 +23,13 @@ pub const MAX_PLAN_PATH_BYTES: usize = 64 * 1024 * 1024;
 /// Bytes of one timestamp schedule file, checked before parsing.
 pub(crate) const MAX_SCHEDULE_FILE_BYTES: usize = MAX_COMMIT_OBJECT_BYTES;
 
-/// Commits walked along one provenance parent chain, and refs read under one
+/// Commits walked through one saved plan chain, and refs read under one
 /// `refs/gitmonger/` prefix.
 pub(crate) const MAX_PROVENANCE_COMMITS: usize = 4096;
-/// Bytes of one stored `plan.toml` provenance blob, written by apply and read
+/// Bytes of one stored `plan.toml` plan record, written by apply and read
 /// by undo, backups and verify.
 pub(crate) const MAX_PROVENANCE_PLAN_BYTES: usize = 64 * 1024 * 1024;
-/// Bytes of one provenance tree object read by undo and backups.
+/// Bytes of one plan-record tree read by undo and backups.
 pub(crate) const MAX_PROVENANCE_TREE_BYTES: usize = 16 * 1024 * 1024;
 /// Message bytes of one descendant commit above a target.
 pub(crate) const MAX_DESCENDANT_MESSAGE_BYTES: usize = 1024 * 1024;
@@ -102,7 +102,7 @@ pub(crate) const MAX_GO_MODULES: usize = 1000;
 /// Bytes of one Go module manifest.
 pub(crate) const MAX_GO_MODULE_BYTES: usize = 1024 * 1024;
 
-/// Maximum number of bytes retained from either gate output stream.
+/// Maximum bytes retained from either check command's output stream.
 ///
 /// Excess bytes are drained and discarded, and the corresponding truncation
 /// flag in [`ProcessResult`](crate::gate::process::ProcessResult) is set.
@@ -113,40 +113,40 @@ pub const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 /// Maximum length of the `rustc -vV` release, commit-hash and host values in a
 /// [`HostFingerprint`](crate::gate::cache::HostFingerprint).
 pub const MAX_FINGERPRINT_FIELD_BYTES: usize = 256;
-/// Wall-clock limit of the `rustc -vV` probe behind the gate host fingerprint.
+/// Time limit for the `rustc -vV` probe used to record check cache host settings.
 pub(crate) const RUSTC_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bytes retained from each output stream of the `rustc -vV` probe.
 pub(crate) const MAX_RUSTC_PROBE_OUTPUT_BYTES: usize = 4 * 1024;
-/// Bytes of one Cargo configuration file read for the gate host fingerprint.
+/// Bytes of one Cargo configuration file read for check cache host settings.
 pub(crate) const MAX_CARGO_CONFIG_BYTES: u64 = 1024 * 1024;
-/// `.cargo` directories searched for configuration files for the gate host
+/// `.cargo` directories searched for configuration files for check cache host
 /// fingerprint: the working copy, its ancestors and `CARGO_HOME`.
 pub(crate) const MAX_CARGO_CONFIG_DIRECTORIES: usize = 256;
 /// Aggregate bytes of the names and values of the environment variables the
-/// gate host fingerprint digests: every `CARGO_*`, `RUSTC*` and `RUSTDOC*`
+/// check cache host record digests: every `CARGO_*`, `RUSTC*` and `RUSTDOC*`
 /// variable, `RUSTFLAGS`, `CARGO`, `RUSTUP_TOOLCHAIN`, `LD_PRELOAD` and the C
 /// toolchain variables. Above it the session reads and writes no notes.
 pub(crate) const MAX_BUILD_ENV_BYTES: usize = 1024 * 1024;
-/// Evidence entries in one gate-cache note.
+/// Evidence entries in one check cache note.
 pub(crate) const MAX_GATE_EVIDENCE_ENTRIES: usize = 100_000;
-/// Source paths of one gate-cache evidence entry.
+/// Source paths in one check cache evidence entry.
 pub(crate) const MAX_GATE_SOURCES_PER_EVIDENCE: usize = 100_000;
-/// Source paths across all evidence of one gate-cache note.
+/// Source paths across all evidence in one check cache note.
 pub(crate) const MAX_GATE_TOTAL_SOURCES: usize = 100_000;
 
-/// Bytes of one Cargo dep-info file read by the Rust gate probe.
+/// Bytes of one Cargo dep-info file read by the Rust check.
 pub(crate) const MAX_DEP_INFO_BYTES: usize = 8 * 1024 * 1024;
 /// [`MAX_DEP_INFO_BYTES`] as a `u64`, for bounded file reads.
 pub(crate) const MAX_DEP_INFO_BYTES_U64: u64 = MAX_DEP_INFO_BYTES as u64;
-/// Aggregate dep-info bytes read by one Rust gate scan.
+/// Aggregate dep-info bytes read by one Rust check scan.
 pub(crate) const MAX_TOTAL_DEP_INFO_BYTES: usize = 128 * 1024 * 1024;
-/// Filesystem entries one Rust gate dep-info scan visits.
+/// Filesystem entries visited by one Rust dep-info scan.
 pub(crate) const MAX_DEP_INFO_SCAN_ENTRIES: usize = 100_000;
-/// Dep-info files one Rust gate scan reads.
+/// Dep-info files read by one Rust scan.
 pub(crate) const MAX_DEP_INFO_FILES: usize = 16_384;
-/// Source paths in Rust gate evidence, per dep-info file and in total.
+/// Source paths found by the Rust check, per dep-info file and in total.
 pub(crate) const MAX_RUST_SOURCE_PATHS: usize = 100_000;
-/// Paths checked for Rust gate negative coverage.
+/// Paths checked for missing-source coverage by the Rust check.
 pub(crate) const MAX_RUST_NEGATIVE_PATHS: usize = 100_000;
 /// Ancestor directories searched for a path's Cargo manifest.
 pub(crate) const MAX_CARGO_MANIFEST_DEPTH: usize = 256;
@@ -175,28 +175,28 @@ mod tests {
         );
         for quoted in [
             format!(
-                "Schedule files are limited to {} bytes;",
+                "Schedules over {} bytes fail with `plan.schedule` before parsing.",
                 grouped(MAX_SCHEDULE_FILE_BYTES as u64)
             ),
             format!(
-                "with a {}-second limit and {} output captures.",
+                "{}-second limit, {} per output stream)",
                 RUSTC_PROBE_TIMEOUT.as_secs(),
                 binary_size(MAX_RUSTC_PROBE_OUTPUT_BYTES as u64)
             ),
             format!(
-                "configuration file exists but cannot be read, exceeds {} or cannot be parsed,",
+                "present config file that is unreadable, over {} or unparsable",
                 binary_size(MAX_CARGO_CONFIG_BYTES)
             ),
             format!(
-                "if the names and values of those variables together exceed {},",
+                "If the combined size of selected variable names and values exceeds {}, caching is disabled too.",
                 binary_size(MAX_BUILD_ENV_BYTES as u64)
             ),
             format!(
-                "Administrative refs are read at most {} per prefix, symbolic refs included.",
+                "At most {} administrative refs per prefix are read, including symbolic refs.",
                 grouped(MAX_PROVENANCE_COMMITS as u64)
             ),
             format!(
-                "refuses to add a slot once any of them already holds {} refs,",
+                "At {} refs for any prefix, apply refuses new slots;",
                 grouped(MAX_PROVENANCE_COMMITS as u64)
             ),
         ] {

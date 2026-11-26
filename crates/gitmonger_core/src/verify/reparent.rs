@@ -1,5 +1,4 @@
-//! Reparent verification: the receipt, the source suffix and the rewritten
-//! outputs.
+//! Reparent verification: the saved plan, source suffix and rewritten commits.
 
 use super::{
     AuditedRecords, BTreeMap, BTreeSet, ChangedEntry, CommitPathChange, Finding, HashSet,
@@ -139,7 +138,7 @@ pub(super) fn validate_reparent_counts(
             Severity::Error,
             None,
             None,
-            "matching reparent receipt has an empty source suffix".to_owned(),
+            "saved reparent plan has an empty source suffix".to_owned(),
         ));
     }
     let expected_count = split_count
@@ -152,7 +151,7 @@ pub(super) fn validate_reparent_counts(
             None,
             None,
             format!(
-                "reparent output contains {output_count} commits; captured plan expects {expected_count}"
+                "reparent output contains {output_count} commits; saved plan expects {expected_count}"
             ),
         ));
     }
@@ -450,7 +449,7 @@ pub(super) fn discover_reparent_receipt<B: VcsBackend>(
                 return Ok(Some(ReparentReceipt {
                     plan: None,
                     error: Some(format!(
-                        "matching reparent receipt {} is unreadable: {error}",
+                        "saved reparent plan record {} is unreadable: {error}",
                         reference.name
                     )),
                 }));
@@ -465,7 +464,7 @@ pub(super) fn discover_reparent_receipt<B: VcsBackend>(
             return Ok(Some(ReparentReceipt {
                 plan: None,
                 error: Some(format!(
-                    "matching reparent receipt {} has an unexpected parent",
+                    "saved reparent plan record {} has an unexpected parent",
                     reference.name
                 )),
             }));
@@ -479,7 +478,7 @@ pub(super) fn discover_reparent_receipt<B: VcsBackend>(
                     return Ok(Some(ReparentReceipt {
                         plan: None,
                         error: Some(format!(
-                            "matching reparent receipt {} resolves to a different base",
+                            "saved reparent plan record {} resolves to a different base",
                             reference.name
                         )),
                     }));
@@ -506,23 +505,23 @@ pub(super) fn read_plan_from_receipt<B: VcsBackend>(
 ) -> Result<Plan, String> {
     let entries = backend
         .read_tree_bounded(&receipt.tree, MAX_TREE_OBJECT_BYTES)
-        .map_err(|error| format!("receipt tree is unreadable: {error}"))?;
+        .map_err(|error| format!("saved plan tree is unreadable: {error}"))?;
     if entries.len() != 1 {
-        return Err("receipt tree must contain exactly one entry".to_owned());
+        return Err("saved plan tree must contain exactly one entry".to_owned());
     }
     let Some((path, entry)) = entries.first() else {
-        return Err("receipt tree has no plan.toml entry".to_owned());
+        return Err("saved plan tree has no plan.toml entry".to_owned());
     };
     if path != "plan.toml" || entry.mode != 0o100_644 {
-        return Err("receipt tree must contain exactly one regular plan.toml".to_owned());
+        return Err("saved plan tree must contain exactly one regular plan.toml".to_owned());
     }
     let bytes = backend
         .read_blob_bounded(&entry.oid, MAX_PROVENANCE_PLAN_BYTES)
-        .map_err(|error| format!("receipt plan.toml is unreadable: {error}"))?;
+        .map_err(|error| format!("saved plan.toml is unreadable: {error}"))?;
     let text = std::str::from_utf8(&bytes)
-        .map_err(|error| format!("receipt plan.toml is not UTF-8: {error}"))?;
+        .map_err(|error| format!("saved plan.toml is not UTF-8: {error}"))?;
     model::parse(text, PlanFormat::Toml)
-        .map_err(|error| format!("receipt plan.toml is invalid: {error}"))
+        .map_err(|error| format!("saved plan.toml is invalid: {error}"))
 }
 
 pub(super) fn compare_reparent_suffix<B: VcsBackend>(

@@ -1,10 +1,9 @@
-//! Diagnostic logs of the command-line binary.
+//! Logging for the command-line program.
 //!
-//! Library crates emit `tracing` events and spans; the binary installs the
-//! only subscriber. It writes to stderr, so stdout carries nothing but command
-//! output. [`PRIMARY`] selects the filter and overrides [`FALLBACK`]; without
-//! either the filter is [`DEFAULT_LEVEL`]. A filter is a comma-separated list
-//! of `level` and `target=level` directives.
+//! Library crates emit logs; this program writes them to stderr so stdout
+//! contains only command output. [`PRIMARY`] takes priority over [`FALLBACK`].
+//! Without either setting, logs use [`DEFAULT_LEVEL`]. A filter is a
+//! comma-separated list of `level` and `target=level` entries.
 
 use std::ffi::OsStr;
 use std::io;
@@ -26,11 +25,11 @@ struct Rejected {
     reason: String,
 }
 
-/// Install the stderr subscriber as the global default.
+/// Set up logging to stderr.
 ///
 /// An invalid filter value never stops the command: the default level
-/// applies and one warning names the ignored variable. If a global
-/// subscriber already exists, it is kept.
+/// applies and one warning names the ignored variable. Keep any logging
+/// setup that is already active.
 pub fn install() {
     use std::io::IsTerminal;
 
@@ -63,7 +62,7 @@ pub fn install() {
     }
 }
 
-/// Choose the filter from the [`PRIMARY`] and [`FALLBACK`] values.
+/// Choose a filter from the [`PRIMARY`] and [`FALLBACK`] values.
 ///
 /// The first non-blank value wins, so an invalid [`PRIMARY`] falls back to
 /// [`DEFAULT_LEVEL`], not to [`FALLBACK`].
@@ -97,9 +96,8 @@ fn is_blank(value: &OsStr) -> bool {
     })
 }
 
-/// Parse `level` and `target=level` directives, ignoring surrounding
-/// whitespace and empty directives. An empty directive would otherwise name
-/// the empty target, which matches every target at `trace`.
+/// Parse `level` and `target=level` entries, ignoring surrounding whitespace
+/// and empty entries. An empty entry would match every target at `trace`.
 fn parse(value: &OsStr) -> Result<Targets, String> {
     let value = value
         .to_str()

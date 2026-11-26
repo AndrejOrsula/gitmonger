@@ -1,4 +1,4 @@
-//! Deterministic generated CLI text.
+//! Render shell completions and CLI man pages.
 
 use std::collections::BTreeMap;
 use std::io;

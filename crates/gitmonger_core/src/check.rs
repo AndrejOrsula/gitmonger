@@ -1,9 +1,5 @@
-//! Pure validation of a plan against a read-only repository snapshot.
-//!
-//! This module deliberately has no repository access.  The VCS backend resolves
-//! the repository state first and hands the resulting [`Snapshot`] to
-//! [`check`].  Keeping the two steps separate makes the checker deterministic
-//! and keeps a plan check from changing Git state.
+//! Validate plans against snapshots and report findings and path coverage.
+//! Repository checks read hunk data without changing Git.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,17 +8,17 @@ use serde::{Deserialize, Serialize};
 use crate::model::{MessageStyle, Plan, Policy, Timestamps, Unit};
 use gitmonger_vcs::Snapshot;
 
-/// Severity of a check finding.
+/// Finding severity.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     /// The plan cannot be applied safely.
     Error,
-    /// The plan is usable, but deserves the reviewer's attention.
+    /// Review this finding. Warnings still allow apply.
     Warn,
 }
 
-/// One stable, machine-readable check result.
+/// One validation finding.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Finding {
     /// Stable finding code.
@@ -37,7 +33,7 @@ pub struct Finding {
     pub message: String,
 }
 
-/// Counts accompanying a check report.
+/// Plan coverage counts.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Summary {
     /// Number of units in the plan.
@@ -48,7 +44,7 @@ pub struct Summary {
     pub assigned: usize,
 }
 
-/// Complete result of checking a plan.
+/// Findings and coverage counts for a plan.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CheckReport {
     /// Findings in deterministic plan and path order.
@@ -58,7 +54,7 @@ pub struct CheckReport {
 }
 
 impl CheckReport {
-    /// Return `true` when no error finding was produced.
+    /// Whether the report contains no error finding.
     #[must_use]
     pub fn ok(&self) -> bool {
         self.findings
@@ -92,13 +88,13 @@ pub(crate) fn report_exit_code(findings: &[Finding]) -> u8 {
     }
 }
 
-/// Check a plan against a repository snapshot without reading or writing state.
+/// Check a plan against a snapshot.
 #[must_use]
 pub fn check(plan: &Plan, snapshot: &Snapshot) -> CheckReport {
     check_impl(plan, snapshot, None)
 }
 
-/// Read endpoint hunk evidence and check a plan without changing the repository.
+/// Read hunk evidence and check a plan without changing the repository.
 ///
 /// # Errors
 ///
@@ -116,7 +112,7 @@ pub fn check_repository(
     Ok(check_with_catalog(plan, &snapshot, &catalog))
 }
 
-/// Check a plan using a hunk catalog derived from the snapshot's endpoints.
+/// Check a plan using its endpoint hunk catalog.
 ///
 /// The caller must construct the catalog from the same resolved base and
 /// target; no repository access or mutation occurs during this check.

@@ -1,21 +1,21 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-/// Whether an explicitly requested gate may reuse repository-local evidence.
+/// Whether a check can reuse this repository's saved results.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheMode {
     /// Read and, during apply, update tree-keyed Git notes.
     #[default]
     Use,
-    /// Execute every gate without reading or updating notes.
+    /// Run each check without reading or writing notes.
     Bypass,
 }
 
-/// Explicit gate request, resolved by the caller from flags or plan policy.
+/// Command options from the flags or saved plan.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct GateOptions {
-    /// Executable followed by its literal arguments; never shell input.
+    /// Program and arguments, run without a shell.
     pub argv: Vec<String>,
     /// Continue after unit failures, while still refusing publication.
     pub keep_going: bool,
@@ -23,11 +23,11 @@ pub struct GateOptions {
     pub cache: CacheMode,
     /// Per-invocation wall-clock limit. On expiry, the process group is killed
     /// and the stage gets a `gate.timeout` warning. `None` waits indefinitely.
-    /// The limit does not affect the cached gate identity.
+    /// The limit does not affect which cached result is selected.
     pub timeout: Option<Duration>,
 }
 
-/// Position of a gate invocation in the baseline/series sequence.
+/// Which commit the command checked.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GateStage {
@@ -58,7 +58,7 @@ impl GateStage {
         }
     }
 
-    /// Failure code for a nonzero raw subprocess status at this stage.
+    /// Failure code for this stage.
     #[must_use]
     pub const fn failure_code(&self) -> &'static str {
         match self {

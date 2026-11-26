@@ -1,4 +1,4 @@
-//! Direct, serial gate execution and reachability evidence.
+//! Checks source use by configured commands.
 
 mod api;
 pub mod cache;

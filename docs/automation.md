@@ -1,27 +1,26 @@
 # Automation guide
 
-Keep plans and run records outside the target worktree.
+<a name="1--the-json-envelope"></a>
 
 <a name="1--json-output"></a>
 
-<a name="1--the-json-envelope"></a>
-
 ## 1 — JSON output
 
-`--format json` writes one `gitmonger.result.v1` object to stdout. Keep stderr and the process status separately. Help and version output are plain text.
+`--format json` writes one `gitmonger.result.v1` object to stdout. Save stderr
+and exit status separately; help and version stay plain text.
 
-Check `schema`, `command`, `ok`, `findings` and `summary`. Branch on finding `code`. Messages can change. `path` and `unit` may be null or absent.
+Read `schema`, `command`, `ok`, `findings` and `summary`. Identify findings by `code`. Messages can change. `path` and `unit` may be null or absent.
 
-| Command | Accept |
+| Command | Success means |
 | --- | --- |
 | `plan`, `plan-jj`, `import-todo`, `import-hc` | Exit 0 with `ok: true` includes a plan. Exit 2 with `ok: false` can include a draft to repair. [Save the plan if present](#save-a-json-plan). |
 | `check`, `explain` | Exit 0 and `ok: true`. |
 | `apply` preview | Exit 0, `ok: true`, `applied: false`, `unsigned_preview: true`, `gate: null`. |
-| `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. Check trees and gates below. |
+| `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. Check trees and test results below. |
 | `verify` | Exit 0, `ok: true`, `matches: true`. |
 | `undo --apply` | Exit 0, `ok: true`, `applied: true`, and `to` equal to the intended commit. |
 
-Reject malformed envelopes and unexpected status/result pairs.
+Reject invalid result objects or exit/status mismatches.
 
 <a name="2--exit-codes"></a>
 
@@ -32,14 +31,14 @@ Reject malformed envelopes and unexpected status/result pairs.
 | 0 | Success, possibly with warnings |
 | 1 | Usage error or unreadable input |
 | 2 | Invalid plan or malformed/unsupported input |
-| 3 | Requested gate failed |
+| 3 | Requested check failed |
 | 4 | Tree, signature or descendant verification failed |
-| 5 | Unsuitable repository state, including a failed base or target gate |
+| 5 | Unsuitable repository state, including a failed base or target check |
 | 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM |
 
 ## Save a JSON plan
 
-Keep stdout, stderr and the exit code in a fresh directory. Save `split.json` only when the response contains a plan.
+Save stdout, stderr and exit status together. Write `split.json` only if the response contains a plan.
 
 ```console
 python3 - <<'PY'

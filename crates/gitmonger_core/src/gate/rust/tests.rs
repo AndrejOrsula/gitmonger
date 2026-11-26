@@ -1,4 +1,4 @@
-//! End-to-end probe tests over real Cargo invocations and the cache.
+//! Tests source checks with Cargo commands and the cache.
 
 use super::CargoInvocation;
 use crate::gate::cache;
@@ -17,7 +17,7 @@ fn standalone_cargo_probe_does_not_claim_ambient_target_ownership() {
     assert!(!evidence.complete);
     assert_eq!(
         evidence.reason.as_deref(),
-        Some("Rust reachability requires a session-owned Cargo target directory")
+        Some("Rust source check requires a private Cargo target directory")
     );
 }
 

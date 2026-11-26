@@ -51,7 +51,7 @@ mod tests {
             report["findings"][0]["message"]
                 .as_str()
                 .expect("usage message")
-                .contains("gate command is empty")
+                .contains("check command is empty")
         );
 
         let verify = cli(
@@ -75,7 +75,7 @@ mod tests {
             report["findings"][0]["message"]
                 .as_str()
                 .expect("usage message")
-                .contains("gate command is empty")
+                .contains("check command is empty")
         );
     }
 
@@ -156,7 +156,7 @@ mod tests {
         let text = String::from_utf8(human.stderr).expect("human diagnostics");
         assert!(text.contains("stdout:"), "{text}");
         assert!(text.contains("stderr:"), "{text}");
-        assert!(text.contains("gate restored=true"), "{text}");
+        assert!(text.contains("check restored=true"), "{text}");
     }
 
     /// Count the cached runs of a successful gated apply and return the codes

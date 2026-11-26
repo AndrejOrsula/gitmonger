@@ -1,4 +1,4 @@
-//! Command-line gate selection and policy resolution.
+//! Command-line selection for check commands.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ pub enum GatePreset {
     /// Run locked `cargo test`.
     #[value(name = "cargo-test")]
     CargoTest,
-    /// Run pytest to first failure.
+    /// Run pytest and stop at the first failure.
     #[value(name = "pytest")]
     Pytest,
     /// Run `npm run build`.
@@ -42,7 +42,7 @@ impl GatePreset {
     }
 }
 
-/// Gate options for `apply` and `verify`.
+/// Check commands for `apply` and `verify`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 #[command(
     group(
@@ -58,38 +58,39 @@ impl GatePreset {
     )
 )]
 pub struct GateArgs {
-    /// Run the plan's gate or a quoted command directly.
+    /// Run COMMAND directly; quote words with shell-style syntax.
+    /// On apply, omit COMMAND to use the command saved in the plan.
     #[arg(long, value_name = "COMMAND", num_args = 0..=1)]
     #[allow(clippy::option_option)]
     pub gate: Option<Option<String>>,
-    /// Select a built-in gate command.
+    /// Choose a built-in check command.
     #[arg(long, value_enum)]
     pub gate_from: Option<GatePreset>,
-    /// Continue after a unit's gate fails.
+    /// Continue after a unit's check command fails.
     #[arg(long)]
     pub keep_going: bool,
-    /// Bypass the local gate cache.
+    /// Run the check even when a cached result is available.
     #[arg(long)]
     pub no_gate_cache: bool,
-    /// Stop the gate and fail its stage after this many seconds.
+    /// Stop the check command after this many seconds.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub gate_timeout: Option<u64>,
 }
 
 impl GateArgs {
-    /// Resolve the requested gate against the plan's gate policy.
+    /// Choose the requested command, using the plan's saved command when needed.
     ///
     /// # Errors
     ///
-    /// Returns an error when gate sources conflict, a selected command is
-    /// empty or malformed, or a command argument contains a NUL byte.
+    /// Returns an error if command choices conflict, the command is empty or
+    /// malformed, or an argument contains a NUL byte.
     pub fn resolve(&self, policy: &[String]) -> Result<Option<GateOptions>, String> {
         let argv = match (&self.gate, self.gate_from) {
             (Some(_), Some(_)) => {
-                return Err("--gate and --gate-from are mutually exclusive".to_owned());
+                return Err("use either --gate or --gate-from, not both".to_owned());
             }
             (Some(Some(command)), None) => shell_words::split(command)
-                .map_err(|error| format!("invalid --gate command: {error}"))?,
+                .map_err(|error| format!("cannot read --gate command: {error}"))?,
             (Some(None), None) => policy.to_vec(),
             (None, Some(preset)) => preset.argv(),
             (None, None) => {
@@ -105,13 +106,13 @@ impl GateArgs {
         };
 
         let Some((executable, arguments)) = argv.split_first() else {
-            return Err("gate command is empty".to_owned());
+            return Err("check command is empty".to_owned());
         };
         if executable.is_empty() {
-            return Err("gate executable is empty".to_owned());
+            return Err("check command has no program name".to_owned());
         }
         if executable.contains('\0') || arguments.iter().any(|argument| argument.contains('\0')) {
-            return Err("gate command contains a NUL byte".to_owned());
+            return Err("check command contains a NUL byte".to_owned());
         }
 
         Ok(Some(GateOptions {
@@ -175,7 +176,7 @@ mod tests {
     fn bare_gate_requires_a_nonempty_plan_policy() {
         let args = parse(["test", "--gate"]);
         let error = args.resolve(&[]).expect_err("bare gate needs policy");
-        assert_eq!(error, "gate command is empty");
+        assert_eq!(error, "check command is empty");
     }
 
     #[test]
@@ -184,7 +185,7 @@ mod tests {
         assert_eq!(
             args.resolve(&[])
                 .expect_err("an empty command should be rejected"),
-            "gate command is empty"
+            "check command is empty"
         );
     }
 
@@ -320,7 +321,7 @@ mod tests {
     fn malformed_shell_words_are_rejected() {
         let args = parse(["test", "--gate", "printf 'unterminated"]);
         let error = args.resolve(&[]).expect_err("unterminated quote must fail");
-        assert!(error.contains("invalid --gate command"));
+        assert!(error.contains("cannot read --gate command"));
     }
 
     #[test]
@@ -329,6 +330,6 @@ mod tests {
         let error = args
             .resolve(&["printf".to_owned(), "bad\0argument".to_owned()])
             .expect_err("NUL bytes cannot reach a subprocess");
-        assert_eq!(error, "gate command contains a NUL byte");
+        assert_eq!(error, "check command contains a NUL byte");
     }
 }

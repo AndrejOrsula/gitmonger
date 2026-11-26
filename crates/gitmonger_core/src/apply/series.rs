@@ -1,4 +1,4 @@
-//! Building and gating the split series and the rewritten descendants.
+//! Building the split series and checking the rewritten descendants.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -37,7 +37,7 @@ pub(super) fn run_gate<B: VcsBackend>(
         .len()
         .checked_add(series.descendants.len())
         .and_then(|count| count.checked_add(2))
-        .ok_or_else(|| ApplyError::new("repo.resources", 5, "gate series too large"))?;
+        .ok_or_else(|| ApplyError::new("repo.resources", 5, "check series too large"))?;
     commits
         .try_reserve_exact(count)
         .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
@@ -100,7 +100,7 @@ pub(super) fn run_gate<B: VcsBackend>(
         let mut error = ApplyError::new(
             first.map_or("gate.failed", |finding| finding.code.as_str()),
             report.exit_code(),
-            first.map_or("gate execution failed", |finding| finding.message.as_str()),
+            first.map_or("check command failed", |finding| finding.message.as_str()),
         );
         error.findings.clone_from(&report.findings);
         error.gate = Some(Box::new(report));

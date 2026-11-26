@@ -1,8 +1,7 @@
-//! Read-only import of one hc rewrite entry with matching hc log evidence.
+//! Imports an hc rewrite entry and matches it to the corresponding log record.
 //!
-//! hc addresses its Git-diff hunks with zero-based indices and short hashes.
-//! This module proves each such address against the local endpoint catalogue
-//! before emitting gitmonger's one-based hunk references.
+//! Checks zero-based hunk indices and hashes against the endpoint catalogue
+//! before emitting one-based references.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

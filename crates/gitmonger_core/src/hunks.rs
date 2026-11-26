@@ -1,8 +1,6 @@
-//! Read-only catalogues of bounded text hunk evidence.
-//!
-//! The catalogue is deliberately separate from replay.  It keeps the endpoint
-//! tree entries and text diff object available to core while exposing only the
-//! stable address information needed by plans and command output.
+//! List changed paths and bounded hunk positions and fingerprints from the
+//! base-to-target diff. Hunks cover regular text files with unchanged modes;
+//! Git state is unchanged.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;

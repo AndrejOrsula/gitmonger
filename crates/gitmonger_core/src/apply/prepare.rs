@@ -322,7 +322,7 @@ fn canonical_plan_text_with_limit(
     if text.len() > limit {
         return Err(plan_provenance_size_error(
             limit,
-            &format!("canonical plan provenance has {} bytes", text.len()),
+            &format!("saved plan has {} bytes", text.len()),
         ));
     }
     Ok(text)

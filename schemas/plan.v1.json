@@ -10,7 +10,7 @@
           "$ref": "#/$defs/LinesHunkSchema"
         }
       ],
-      "description": "A stable reference to one hunk in a path's target diff.\n\nIndices are one-based within the path's diff.  The fingerprint is the\nfirst eight lowercase hexadecimal characters of the hunk content's SHA-256\ndigest.  A new-side line range is accepted as a reserved sugar form and\ncarried in `lines` until checking resolves it to an index.  Hunk\napplication is intentionally outside this read-only model phase."
+      "description": "A hunk in a path's target diff. `index` is its one-based position;\n`fingerprint` is the first eight lowercase hexadecimal digits of SHA-256\nover the hunk content. Alternatively, `lines` names a new-side range that\nchecking resolves to a hunk index."
     },
     "IndexedHunkSchema": {
       "additionalProperties": false,
@@ -82,7 +82,7 @@
       "properties": {
         "base": {
           "default": "auto",
-          "description": "Parent or range base.  `auto` selects the target's parent.",
+          "description": "Parent or range base. `auto` selects the target's parent.",
           "minLength": 1,
           "type": "string"
         },
@@ -94,7 +94,7 @@
           ]
         },
         "target": {
-          "description": "Commit or range being split.",
+          "description": "Commit or range to split.",
           "minLength": 1,
           "type": "string"
         },
@@ -111,7 +111,7 @@
     },
     "Policy": {
       "additionalProperties": false,
-      "description": "Commit policy and gate configuration.",
+      "description": "Commit policy and optional command run on the base, target, and split\ncommits.",
       "properties": {
         "author": {
           "description": "Author selector for a multi-author range: `head`, `base`, or `Name <email>`.",
@@ -148,7 +148,7 @@
         },
         "gate": {
           "default": [],
-          "description": "Gate command argv, passed directly without a shell.",
+          "description": "Command and arguments, run without a shell.",
           "items": {
             "type": "string"
           },
@@ -163,7 +163,7 @@
           "type": "array"
         },
         "sign": {
-          "description": "Whether signing is explicitly enabled or disabled.  `None` follows\nGit's signing configuration.",
+          "description": "Signing choice. `None` follows Git configuration.",
           "type": [
             "boolean",
             "null"
@@ -182,7 +182,7 @@
         "style": {
           "$ref": "#/$defs/MessageStyle",
           "default": "none",
-          "description": "Subject style to enforce during checking."
+          "description": "Subject style to enforce."
         },
         "subject_max": {
           "default": 0,
@@ -219,7 +219,7 @@
         },
         {
           "const": "now",
-          "description": "Use the creation clock, clamped monotonically by the replayer.",
+          "description": "Use the creation clock, kept monotonic by replay.",
           "type": "string"
         },
         {
@@ -242,7 +242,7 @@
         },
         "hunks": {
           "default": [],
-          "description": "Hunk references.  Checking resolves them against the target diff;\nregular text paths with unchanged modes are accepted. Additions,\ndeletions, mode changes, binary files, symlinks, and gitlinks remain\nwhole-path changes.",
+          "description": "Hunk references resolved against the target diff. Only regular text\nfiles with unchanged modes support hunks; other changes use whole paths.",
           "items": {
             "$ref": "#/$defs/Hunk"
           },
@@ -289,7 +289,7 @@
         "style": "none",
         "subject_max": 0
       },
-      "description": "Commit and gate policy.  Omitted policy uses [`Policy::default`]."
+      "description": "Commit policy. Omitted policy uses [`Policy::default`]."
     },
     "unit": {
       "description": "Ordered units.  The wire key is singular `unit` to match TOML's\n`[[unit]]` array-of-tables syntax.",

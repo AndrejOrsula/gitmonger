@@ -1,7 +1,7 @@
 # gitmonger
 
-Split a commit or range into reviewable commits. Preview the plan.
-Gitmonger checks the final tree before it moves your branch.
+Split a commit or range into reviewable commits. Gitmonger checks the final
+tree before updating your branch.
 
 ## Install
 
@@ -11,7 +11,7 @@ Install from the source root with Rust 1.95+, Git and a C compiler.
 cargo install --locked --path crates/gitmonger_cli
 ```
 
-Tested on x86_64 and aarch64 Linux. Add Cargo’s `bin` directory to `PATH` if needed.
+Tested on x86_64 and aarch64 Linux. Add Cargo's `bin` to `PATH` if needed.
 
 ## Split one commit
 

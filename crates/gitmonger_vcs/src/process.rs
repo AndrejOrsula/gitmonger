@@ -1,21 +1,17 @@
-//! Supervised subprocess execution for Git, gates, and planner commands.
+//! Runs subprocesses for Git, checks, and planning.
 //!
-//! [`run`] captures bounded output prefixes concurrently,
-//! enforces an optional deadline, and cleans up after exit, timeout, stopping
-//! overflow, or errors. On Unix it starts a process group and attempts to kill
-//! the group; failure to kill an active child returns [`Error::Kill`] without
-//! reaping it.
+//! [`run`] captures bounded output prefixes concurrently, enforces optional
+//! deadlines, and cleans up on exit, timeout, overflow, or error.
+//! On Unix it starts a process group and tries to stop it during cleanup. If
+//! it cannot kill an active child, it returns [`Error::Kill`] without reaping it.
 //!
-//! Descendants holding a pipe after child exit get [`Options::drain_grace`] to
-//! finish. The supervisor then attempts group cleanup; on Unix, it also wakes
-//! and joins readers blocked by pipes held outside the group.
-//! [`Outcome::orphaned`] reports a pipe still open after the grace period.
-//! Other platforms kill only the child; a reader may remain blocked on a
-//! pipe held by a surviving descendant.
+//! After child exit, descendants with open pipes get [`Options::drain_grace`]
+//! to finish. Unix then retries group cleanup. [`Outcome::orphaned`] reports
+//! pipes still open. Unix wakes and joins readers held by outside pipes; other
+//! platforms kill only the child, so surviving descendants may leave readers blocked.
 //!
-//! Since the child's Unix process group does not receive terminal interrupts,
-//! [`interrupt`] forwards caller requests to runs with
-//! [`Options::interruptible`].
+//! Unix groups do not receive terminal interrupts, so [`interrupt`] forwards
+//! caller requests to [`Options::interruptible`] runs.
 
 #[path = "process/api.rs"]
 mod api;

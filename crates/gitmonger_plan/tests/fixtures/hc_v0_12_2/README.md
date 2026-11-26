@@ -1,7 +1,9 @@
-# hc v0.12.2 runtime log fixtures
+<a name="hc-v0122-runtime-log-fixtures"></a>
+
+# hc v0.12.2 log captures
 
 Captured on Linux x86_64 on 2026-10-07 with `hc log base..target --json`
-and its `--files-only` variant. The executable matched the
+and `--files-only`. Its checksum matched the
 [v0.12.2 release checksum](https://github.com/deligoez/hc/releases/tag/v0.12.2).
 
 | Item | Value |
@@ -11,8 +13,8 @@ and its `--files-only` variant. The executable matched the
 | Version | `hc version 0.12.2` |
 | Recorded target prefix | `aa6986b7ba60` |
 
-Tests recreate two replacements in `ordinary.txt`, CRLF and a missing final
-newline in `line-endings.txt`, and a new `added.txt`. They substitute the
-local target ID for the recorded prefix. Preserve both JSON captures byte
-for byte. Hunk indices, spans, fingerprints, and files-only counts and empty
-hunk arrays are compatibility evidence.
+The tests recreate two replacements in `ordinary.txt`, CRLF and a missing
+final newline in `line-endings.txt`, and a new `added.txt`. They replace the
+recorded target prefix with the local target ID. Keep the JSON captures
+byte-for-byte unchanged: tests check hunk indices, spans, fingerprints,
+files-only counts, and empty hunk arrays.

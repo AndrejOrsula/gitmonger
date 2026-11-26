@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Planner backend boundary and built-in planning strategies.
+//! Build Git split plans from repository data or imported plans.
 
 mod dependency;
 pub use dependency::{Dependency, DependencyPlan, dependency};

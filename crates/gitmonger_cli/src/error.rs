@@ -1,20 +1,20 @@
-//! Typed CLI error and process-exit classification.
+//! CLI errors and their process exit statuses.
 
 use clap::Error;
 use clap::error::ErrorKind;
 
-/// Stable classes used to select a process exit status.
+/// Error types that determine the process exit status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     /// The operation completed successfully.
     Success,
     /// Arguments, syntax, or an unreadable input were rejected.
     Usage,
-    /// The plan is parseable but invalid.
+    /// The plan file can be read but its contents are invalid.
     Invalid,
-    /// A gate command failed.
+    /// A check command failed.
     Gate,
-    /// Verification found a tree mismatch.
+    /// The checked commits do not match the target files.
     Verify,
     /// The repository state is unsuitable.
     Repo,
@@ -48,7 +48,7 @@ impl ErrorCode {
     }
 }
 
-/// Process exit statuses used by the command-line contract.
+/// Process exit statuses used by the CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExitCode {
@@ -56,9 +56,9 @@ pub enum ExitCode {
     Success = 0,
     /// Usage or input syntax failure.
     Usage = 1,
-    /// Parseable plan failed semantic validation.
+    /// The plan file could be read but its contents are invalid.
     Invalid = 2,
-    /// A gate command failed.
+    /// A check command failed.
     Gate = 3,
     /// Verification failed.
     Verify = 4,
@@ -92,7 +92,7 @@ impl From<ExitCode> for std::process::ExitCode {
     }
 }
 
-/// Map an error class to its stable process status.
+/// Map an error type to its process exit status.
 #[must_use]
 pub const fn exit_for(code: ErrorCode) -> ExitCode {
     match code {
@@ -111,10 +111,10 @@ impl From<ErrorCode> for ExitCode {
     }
 }
 
-/// Classify a clap parse error for the command runner.
+/// Classify a command-line parsing error.
 ///
-/// clap's own `Error::exit_code` returns 2 for invalid usage. The CLI reserves
-/// 2 for semantic plan failures, so all parse failures map to 1. Help and
+/// clap's `Error::exit_code` returns 2 for invalid arguments. The CLI uses
+/// 2 for invalid plans, so argument errors return 1. Help and
 /// version are successful control-flow responses and map to 0.
 #[must_use]
 pub fn clap_exit_for(error: &Error) -> ExitCode {

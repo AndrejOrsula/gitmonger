@@ -1,4 +1,4 @@
-//! Shared validation and resource accounting for write operations.
+//! Shared validation and size checks for write operations.
 
 use crate::inspect::TreeEntry;
 use crate::limits::MAX_COMMIT_BYTES;

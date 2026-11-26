@@ -1,5 +1,4 @@
-//! Cargo command-line recognition, metadata argv rewriting, and target
-//! directory resolution.
+//! Recognizes Cargo commands and sets their metadata and target-directory arguments.
 
 use std::env;
 use std::path::Path;
@@ -7,8 +6,8 @@ use std::path::PathBuf;
 
 use super::paths;
 
-/// Return whether this Cargo invocation can safely receive an owned target
-/// directory without changing its authored command-line behavior.
+/// Whether this Cargo command can use its own target directory without
+/// changing the requested command.
 #[must_use]
 pub(in crate::gate) fn can_isolate_target_dir(argv: &[String]) -> bool {
     let Some(invocation) = CargoInvocation::parse(argv) else {

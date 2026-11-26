@@ -1,5 +1,4 @@
-//! Negative coverage: gate paths proven absent from every fresh target of
-//! their uniquely owning Cargo package.
+//! Finds requested files missing from every new target in their Cargo package.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -19,7 +18,7 @@ pub(super) fn negative_coverage(
     fresh_sources: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>, &'static str> {
     if paths.len() > MAX_RUST_NEGATIVE_PATHS {
-        return Err("Rust negative-coverage path count exceeded its bound");
+        return Err("Rust source path list exceeded its size limit");
     }
     if records.iter().any(|record| record.target_roots.is_none()) {
         return Ok(BTreeSet::new());
@@ -50,7 +49,7 @@ pub(super) fn negative_coverage(
         {
             let remaining = MAX_RUST_SOURCE_PATHS.saturating_sub(fresh_sources.len());
             if covered.len() >= remaining {
-                return Err("Rust positive and negative evidence exceeded its path bound");
+                return Err("Rust source path list exceeded its size limit");
             }
             covered.insert(path.clone());
         }

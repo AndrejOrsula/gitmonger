@@ -1,4 +1,4 @@
-//! Bounded dep-info discovery, fingerprints, and freshness comparison.
+//! Finds dep-info files, records their contents and checks for changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -14,7 +14,7 @@ use crate::limits::{
     MAX_TOTAL_DEP_INFO_BYTES,
 };
 
-/// Identity of one dep-info file captured before a gate.
+/// State of one dep-info file recorded before a gate.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct DepFingerprint {
     pub(super) length: u64,
@@ -150,13 +150,13 @@ pub(super) fn record_dep_info(
     *bytes_seen = next_bytes;
     let digest = gitmonger_vcs::hash::sha256([bytes.as_slice()]).map_err(|error| {
         ScanError::Bound(format!(
-            "could not fingerprint dep-info {}: {error}",
+            "could not read dep-info details for {}: {error}",
             path.display()
         ))
     })?;
     let length = u64::try_from(bytes.len()).map_err(|_| {
         ScanError::Bound(format!(
-            "dep-info file is too large to fingerprint: {}",
+            "dep-info file is too large to check: {}",
             path.display()
         ))
     })?;
@@ -232,7 +232,10 @@ pub(super) fn read_dep_info(path: &Path) -> Result<Vec<u8>, ScanError> {
         if next_len > MAX_DEP_INFO_BYTES {
             return Err(ScanError::Io(
                 path.to_owned(),
-                io::Error::new(io::ErrorKind::InvalidData, "dep-info exceeds probe bound"),
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "dep-info exceeds its size limit",
+                ),
             ));
         }
         bytes.try_reserve_exact(read).map_err(|_| {

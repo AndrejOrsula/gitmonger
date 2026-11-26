@@ -1,4 +1,5 @@
-//! range fixtures for endpoint-only path coverage and authorship checks.
+//! Build deterministic ranges to test endpoint path coverage and author
+//! selection.
 
 use crate::process::{GIT_LIMITS, capture};
 use crate::{Error, GitRepository, Result};

@@ -2,7 +2,7 @@ use super::process;
 use crate::{Finding, Severity};
 use gitmonger_vcs::BackendError;
 
-/// Hash the exact gate argv, preserving argument boundaries with NUL separators.
+/// Hash the command, preserving argument boundaries.
 ///
 /// # Errors
 ///
@@ -12,8 +12,8 @@ pub fn argv_hash(argv: &[String]) -> Result<String, BackendError> {
     process::validate_argv(argv)
         .map_err(|error| BackendError::new(error.code(), error.to_string()))?;
     gitmonger_vcs::hash::sha256(
-        // Bump the gate identity when reachability evidence semantics change;
-        // old notes may contain dep-info attributed from a shared target dir.
+        // Bump this version when source checks change. Older notes can include
+        // dep-info from a shared target directory.
         std::iter::once(b"gitmonger-gate-argv-v2\0".as_slice()).chain(
             argv.iter()
                 .flat_map(|argument| [argument.as_bytes(), b"\0".as_slice()]),
@@ -21,7 +21,7 @@ pub fn argv_hash(argv: &[String]) -> Result<String, BackendError> {
     )
 }
 
-/// Classify gate findings according to the documented baseline precedence.
+/// Return the exit code, giving baseline failures priority.
 #[must_use]
 pub fn exit_code(findings: &[Finding]) -> u8 {
     let mut status = 0;

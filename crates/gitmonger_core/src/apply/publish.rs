@@ -33,7 +33,7 @@ pub(super) fn ensure_plan_budget<B: VcsBackend>(
             return Err(ApplyError::new(
                 "repo.provenance",
                 5,
-                format!("provenance commit {} is not single-parent", current.oid),
+                format!("saved-plan commit {} is not single-parent", current.oid),
             ));
         };
         if parent == target {
@@ -46,7 +46,7 @@ pub(super) fn ensure_plan_budget<B: VcsBackend>(
         "repo.resources",
         5,
         format!(
-            "provenance parent chain does not reach {target} within {} commits",
+            "saved-plan commit chain does not reach {target} within {} commits",
             crate::limits::MAX_PROVENANCE_COMMITS
         ),
     ))
@@ -292,10 +292,10 @@ fn rollback_publication<B: VcsBackend>(
                 false
             }
         };
-        // The branch comes first. While it may still name the replay, its
-        // provenance stays published so `undo` can recognize the run.
+        // The branch comes first. While it may still name the replay, keep
+        // the saved plan commit published so `undo` can recognize the run.
         if !restored && name == publication.branch {
-            let _ = write!(error.message, "; provenance kept for undo");
+            let _ = write!(error.message, "; saved plan commit kept for undo");
             return;
         }
     }

@@ -1,4 +1,4 @@
-//! Coupling for endpoint changes that replace a leaf with a directory or vice versa.
+//! Group endpoint paths that would conflict if split across commits.
 
 use gitmonger_vcs::Snapshot;
 

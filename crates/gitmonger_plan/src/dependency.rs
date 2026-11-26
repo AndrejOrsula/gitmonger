@@ -1,10 +1,7 @@
-//! Deterministic dependency planner.
+//! Groups changed files or hunks tied by dependencies, then puts prerequisites
+//! first.
 //!
-//! The dependency planner turns the endpoint hunk catalogue into the smallest
-//! useful set of atoms, joins atoms that must move together, then lets core's
-//! ordering report choose a stable topological order.  It never creates file
-//! content: every path and hunk in the returned plan comes from the endpoint
-//! snapshot or catalogue.
+//! Paths and hunks come from the endpoint snapshot and hunk catalogue.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Display;

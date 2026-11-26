@@ -70,7 +70,7 @@ pub trait VcsBackend {
     /// # Errors
     /// Writing or signing the commit failed.
     fn commit(&mut self, spec: &CommitSpec) -> Result<String, BackendError>;
-    /// Write an unsigned plan-provenance commit below `parent`.
+    /// Write an unsigned commit recording the plan below `parent`.
     ///
     /// # Errors
     /// Writing the plan commit failed.
@@ -258,17 +258,17 @@ pub trait VcsBackend {
             message: "working-copy restoration is unsupported by this backend".to_owned(),
         })
     }
-    /// Read the raw gate-cache note for a tree.
+    /// Read the raw check cache note for a tree.
     ///
     /// # Errors
     /// The default returns [`BackendError::Unsupported`].
     fn gate_note(&self, _tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
         Err(BackendError::Unsupported {
             operation: "gate_note".to_owned(),
-            message: "gate notes are unsupported by this backend".to_owned(),
+            message: "backend does not support the check cache".to_owned(),
         })
     }
-    /// Replace the raw gate-cache note for a tree.
+    /// Replace the raw check cache note for a tree.
     ///
     /// # Errors
     /// The default returns [`BackendError::Unsupported`].
@@ -280,7 +280,7 @@ pub trait VcsBackend {
     ) -> Result<(), BackendError> {
         Err(BackendError::Unsupported {
             operation: "write_gate_note".to_owned(),
-            message: "gate notes are unsupported by this backend".to_owned(),
+            message: "backend does not support the check cache".to_owned(),
         })
     }
     /// Take the exclusive repository operation lock.
