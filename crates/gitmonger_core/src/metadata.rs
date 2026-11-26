@@ -1,8 +1,7 @@
 //! Timestamp preparation for replay.
 //!
-//! This module deliberately receives schedule contents and date parsing as
-//! inputs.  Loading a schedule file and choosing the production RFC 3339
-//! parser belong to the caller that owns the VCS boundary.
+//! Callers provide schedule contents and a date parser, keeping file I/O and
+//! production date syntax outside this module.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -105,12 +104,12 @@ pub struct PreparedDates {
 impl PreparedDates {
     /// Validate timestamp metadata and prepare all schedule dates.
     ///
-    /// The caller supplies schedule contents and a date parser so this method
-    /// performs no I/O and does not commit to a particular date syntax.
+    /// Schedule contents and date parsing are supplied by the caller; this
+    /// method performs no I/O and accepts the caller's date syntax.
     ///
     /// # Errors
     ///
-    /// Rejects inconsistent policy inputs, malformed schedules, invalid dates,
+    /// Rejects inconsistent inputs, malformed schedules, invalid dates,
     /// duplicate or missing units, and dates that move backwards.
     pub fn prepare(
         meta: &Meta,
@@ -152,14 +151,13 @@ impl PreparedDates {
 
     /// Return timestamps for the next unit.
     ///
-    /// Preserve returns the source pair unchanged.  Now invokes `clock` once
-    /// for the unit, clamps UTC seconds to the prior generated value, and
-    /// uses that timestamp for both author and committer.  Schedule returns
-    /// the validated row for the unit for both fields.
+    /// Preserve returns source timestamps unchanged. Now calls `clock` once,
+    /// clamps UTC seconds to the previous value, and uses the result for both
+    /// fields. Schedule uses the validated row for both fields.
     ///
     /// # Errors
     ///
-    /// Returns an error when the clock fails or all prepared units were consumed.
+    /// Returns an error if the clock fails or all prepared units were consumed.
     pub fn next(
         &mut self,
         source: CommitTimes,

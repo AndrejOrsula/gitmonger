@@ -5,12 +5,10 @@
 pub(crate) const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of nodes in one source blob's syntax tree.
 ///
-/// Every traversal checks it on its own. The syntax-error pass in
-/// `extract_with_tree_sitter` rejects a larger tree before any extractor runs.
-/// Each extractor then makes a fixed number of passes over the tree (one, or
-/// two for Python, whose first pass collects import aliases). Total work per
-/// blob is therefore a small constant multiple of this bound, without a shared
-/// budget that would shrink the accepted tree size.
+/// Each traversal enforces this bound, and the syntax-error pass rejects an
+/// oversized tree before extraction. Extractors make one pass, or two for
+/// Python's import-alias collection, keeping total work a small multiple of
+/// this bound without shrinking the accepted tree size through a shared budget.
 pub(crate) const MAX_NODES: usize = 1_000_000;
 /// Children of one syntax node walked by the C, Go and TypeScript extractors.
 pub(crate) const MAX_CHILDREN_PER_NODE: u32 = 1024;

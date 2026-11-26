@@ -1,14 +1,8 @@
-//! Resource limits of the importers and subprocesses, one definition per bounded
-//! surface.
+//! Fixed resource limits for importers, subprocesses and outputs.
 //!
-//! Every fixed bound this crate enforces on importer input, `jj` commands,
-//! forge and jj output is defined here once;
-//! modules import their limits from this module. Plans the importers and
-//! planners produce are also held to core's plan bounds in
-//! [`gitmonger_core::limits`], which this crate uses directly. The facade
-//! re-exports the importer input limits for frontends that read those files.
-//! `docs/commands.md` and `docs/automation.md` quote some of these numbers; the
-//! tests below keep both in step.
+//! Plans also obey core's bounds in [`gitmonger_core::limits`]. The facade
+//! re-exports importer input limits for frontends; tests keep documented
+//! values in sync.
 
 use std::time::Duration;
 

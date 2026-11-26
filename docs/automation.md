@@ -8,20 +8,20 @@ Keep plans and run records outside the target worktree.
 
 ## 1 — JSON output
 
-`--format json` writes one `gitmonger.result.v1` object to stdout. Keep stderr and the exit status separately. Help and version output are plain text.
+`--format json` writes one `gitmonger.result.v1` object to stdout. Keep stderr and the process status separately. Help and version output are plain text.
 
-Check `schema`, the requested `command`, boolean `ok`, the `findings` array and the `summary` object. Branch on finding `code`. Messages can change. `path` and `unit` may be null or absent.
+Check `schema`, `command`, `ok`, `findings` and `summary`. Branch on finding `code`. Messages can change. `path` and `unit` may be null or absent.
 
 | Command | Accept |
 | --- | --- |
-| `plan`, `plan-jj`, `import-todo`, `import-hc` | A `plan` object. Exit 0 with `ok: true` succeeds. Exit 2 with `ok: false` yields a draft to repair. [Save only the plan payload](#save-a-json-plan). |
+| `plan`, `plan-jj`, `import-todo`, `import-hc` | Exit 0 with `ok: true` includes a plan. Exit 2 with `ok: false` can include a draft to repair. [Save the plan if present](#save-a-json-plan). |
 | `check`, `explain` | Exit 0 and `ok: true`. |
 | `apply` preview | Exit 0, `ok: true`, `applied: false`, `unsigned_preview: true`, `gate: null`. |
-| `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. Check trees and requested gates below. |
+| `apply --apply` | Exit 0, `ok: true`, `applied: true`, `unsigned_preview: false`. Check trees and gates below. |
 | `verify` | Exit 0, `ok: true`, `matches: true`. |
 | `undo --apply` | Exit 0, `ok: true`, `applied: true`, and `to` equal to the intended commit. |
 
-Reject missing fields, malformed envelopes and other exit/result combinations.
+Reject malformed envelopes and unexpected status/result pairs.
 
 <a name="2--exit-codes"></a>
 
@@ -30,16 +30,16 @@ Reject missing fields, malformed envelopes and other exit/result combinations.
 | Exit | Meaning |
 | --- | --- |
 | 0 | Success, possibly with warnings |
-| 1 | Usage error or unreadable/unparseable plan |
-| 2 | Invalid plan or malformed/unsupported hc input |
+| 1 | Usage error or unreadable input |
+| 2 | Invalid plan or malformed/unsupported input |
 | 3 | Requested gate failed |
 | 4 | Tree, signature or descendant verification failed |
 | 5 | Unsuitable repository state, including a failed base or target gate |
-| 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM, respectively |
+| 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM |
 
 ## Save a JSON plan
 
-This example keeps raw output and extracts a successful or repairable draft to a fresh directory outside the worktree. Review its findings before applying.
+Keep stdout, stderr and the exit code in a fresh directory. Save `split.json` only when the response contains a plan.
 
 ```console
 python3 - <<'PY'
@@ -68,14 +68,18 @@ if not (
     and result.get("command") == "plan"
     and isinstance(result.get("findings"), list)
     and isinstance(result.get("summary"), dict)
-    and isinstance(result.get("plan"), dict)
-    and ((run.returncode == 0 and result.get("ok") is True)
-         or (run.returncode == 2 and result.get("ok") is False))
+    and run.returncode in (0, 2)
+    and result.get("ok") is (run.returncode == 0)
 ):
     print(f"Rejected plan result. See {out}", file=sys.stderr)
     raise SystemExit(run.returncode or 1)
-plan = out / "split.json"
-plan.write_text(json.dumps(result["plan"], indent=2) + "\n", encoding="utf-8")
-print(plan)
+for finding in result["findings"]:
+    print(finding, file=sys.stderr)
+if not isinstance(result.get("plan"), dict):
+    print(f"Missing plan. See {out}", file=sys.stderr)
+    raise SystemExit(run.returncode or 1)
+output = out / "split.json"
+output.write_text(json.dumps(result["plan"], indent=2) + "\n", encoding="utf-8")
+print(output)
 PY
 ```

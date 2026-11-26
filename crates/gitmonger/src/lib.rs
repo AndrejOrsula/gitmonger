@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
-//! Public facade for gitmonger.
-//!
-//! Re-exports the plan model, checker, replay and verification entry points of
-//! `gitmonger_core` and the planners of `gitmonger_plan`, so library users need
-//! only one dependency.
+//! Plan parsing, planning, checking, replay, and verification APIs.
 //!
 //! # Read and convert a plan
 //!
@@ -51,11 +47,10 @@
 //!
 //! # Check and preview against a repository
 //!
-//! [`check_repository`] resolves a plan against a repository without changing
-//! it. [`apply()`] with the default [`ApplyOptions`] replays the series in
-//! memory and verifies its final tree without moving the branch; setting
-//! [`ApplyOptions::write`] publishes it. The example needs a Git repository, so
-//! it is compiled but not run:
+//! [`check_repository`] resolves a plan without changing the repository.
+//! Default [`apply()`] replays and verifies in memory; setting
+//! [`ApplyOptions::write`] publishes the result. This example requires a Git
+//! repository:
 //!
 //! ```no_run
 //! use std::path::Path;

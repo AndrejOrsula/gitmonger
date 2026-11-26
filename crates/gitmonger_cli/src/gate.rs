@@ -5,16 +5,16 @@ use std::time::Duration;
 use clap::{ArgGroup, Args, ValueEnum};
 use gitmonger::{CacheMode, GateOptions};
 
-/// A built-in command used by `--gate-from`.
+/// Built-in command for `--gate-from`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum GatePreset {
-    /// Run `cargo check --locked`.
+    /// Run locked `cargo check`.
     #[value(name = "cargo-check")]
     CargoCheck,
-    /// Run `cargo test --locked`.
+    /// Run locked `cargo test`.
     #[value(name = "cargo-test")]
     CargoTest,
-    /// Run pytest until the first failure.
+    /// Run pytest to first failure.
     #[value(name = "pytest")]
     Pytest,
     /// Run `npm run build`.
@@ -42,7 +42,7 @@ impl GatePreset {
     }
 }
 
-/// Gate-related options shared by `apply` and `verify`.
+/// Gate options for `apply` and `verify`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Args)]
 #[command(
     group(
@@ -58,20 +58,20 @@ impl GatePreset {
     )
 )]
 pub struct GateArgs {
-    /// Run the plan's gate or the quoted command directly.
+    /// Run the plan's gate or a quoted command directly.
     #[arg(long, value_name = "COMMAND", num_args = 0..=1)]
     #[allow(clippy::option_option)]
     pub gate: Option<Option<String>>,
     /// Select a built-in gate command.
     #[arg(long, value_enum)]
     pub gate_from: Option<GatePreset>,
-    /// Continue running units after a gate failure.
+    /// Continue after a unit's gate fails.
     #[arg(long)]
     pub keep_going: bool,
-    /// Bypass the repository-local gate cache.
+    /// Bypass the local gate cache.
     #[arg(long)]
     pub no_gate_cache: bool,
-    /// Stop a gate after this many seconds and fail its stage.
+    /// Stop the gate and fail its stage after this many seconds.
     #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     pub gate_timeout: Option<u64>,
 }

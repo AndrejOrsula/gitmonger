@@ -1,11 +1,8 @@
-//! In-place working-copy checkout used by administrative replay operations.
+//! In-place working-copy checkout for administrative replay.
 //!
-//! The object and reference writer owns this operation because checking out a
-//! tree is the one VCS operation that intentionally changes files outside the
-//! object database.  It is deliberately implemented with Git's `read-tree`
-//! command: this keeps index/work-tree semantics identical to Git while the
-//! repository and work-tree paths remain explicitly bound to the opened
-//! repository.
+//! The writer owns it because checkout changes files as well as Git objects.
+//! Git's `read-tree` preserves index and work-tree behavior; explicit
+//! repository and work-tree paths bind commands to the opened repository.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;

@@ -1,25 +1,22 @@
 # gitmonger
 
-Split one committed change into reviewable commits. Edit the plan, preview
-the split, then apply it. Gitmonger checks the final tree before moving
-your branch.
+Split a commit or range into reviewable commits. Preview the plan.
+Gitmonger checks the final tree before it moves your branch.
 
 ## Install
 
-Install from the source directory with Rust 1.95 or newer, Git and a C compiler.
+Install from the source root with Rust 1.95+, Git and a C compiler.
 
 ```console
 cargo install --locked --path crates/gitmonger_cli
 ```
 
-Tested on x86_64 and aarch64 Linux. Add Cargo's `bin` directory to your
-`PATH` if needed.
+Tested on x86_64 and aarch64 Linux. Add Cargo’s `bin` directory to `PATH` if needed.
 
 ## Split one commit
 
-On a clean branch with a single-parent `HEAD`, [preview your first
-split](docs/commands.md#preview-your-first-split). When the plan looks
-right, [apply it with your tests](docs/commands.md#apply-the-reviewed-split).
+1. [Preview the split](docs/commands.md#preview-your-first-split) on a clean branch.
+2. [Apply it with your tests](docs/commands.md#apply-the-reviewed-split).
 
 ## Documentation
 
@@ -29,4 +26,4 @@ right, [apply it with your tests](docs/commands.md#apply-the-reviewed-split).
 
 ## License
 
-MIT or Apache-2.0, at your option.
+MIT or Apache-2.0.

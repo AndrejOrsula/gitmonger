@@ -1,12 +1,8 @@
-//! Resource limits of the VCS backend, one definition per bounded surface.
+//! Resource limits enforced by the VCS backend.
 //!
-//! Every fixed bound the backend enforces on repository objects, Git
-//! subprocesses, gate notes, lock files and churn evidence is defined here
-//! once; modules import their limits from this module. [`crate::churn`]
-//! re-exports the churn evidence limits at their established paths, and core
-//! re-exports the public limits it enforces on the same surfaces.
-//! `docs/commands.md` quotes some of these numbers; the test below keeps both
-//! in step.
+//! Each bound is defined once here; modules import it, while [`crate::churn`]
+//! and core re-export limits at their established paths. Tests keep the values
+//! quoted in `docs/commands.md` in sync.
 
 use crate::inspect::TreeDiffBounds;
 

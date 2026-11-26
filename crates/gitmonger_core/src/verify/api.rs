@@ -169,20 +169,17 @@ impl VerifyError {
     }
 }
 
-/// Verify range against the independent target commit against.
+/// Verify `range` against the independent target commit `against`.
 ///
-/// The backend uses an in-memory writer storage mode unless an explicit gate is
-/// requested. Gated verification uses persistent storage only for temporary
-/// checkout and restores the original working-copy state before returning.
+/// Uses in-memory storage unless a gate is requested. Gated verification
+/// checks out commits temporarily and restores the original working copy.
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError`] when the repository or requested objects cannot be
-/// read or the range cannot be resolved as a linear first-parent history. It
-/// returns [`VerifyError::InvalidTree`] when tree structure is invalid, and
-/// [`VerifyError::Resources`] when the bounded audit exceeds its limits or
-/// cannot allocate required state. It also returns a usage error for invalid
-/// gate arguments or conflicting signature-policy options.
+/// Returns [`VerifyError`] if repository data cannot be read, the range is not
+/// a linear first-parent history, tree data is invalid, or audit limits or
+/// allocations fail. Invalid gate arguments and conflicting signature
+/// policies are usage errors.
 pub fn verify(
     path: &Path,
     range: &str,
@@ -215,12 +212,10 @@ pub fn verify(
 ///
 /// # Errors
 ///
-/// Returns [`VerifyError`] when a requested object cannot be read or the range
-/// is empty, non-ancestral, or contains a merge commit. It returns
-/// [`VerifyError::InvalidTree`] when tree structure is invalid, and
-/// [`VerifyError::Resources`] when the bounded audit exceeds its limits or
-/// cannot allocate required state. It also returns a usage error when the
-/// options request an unsupported gate or conflicting signature policies.
+/// Returns [`VerifyError`] if repository data cannot be read, the range is
+/// empty, non-ancestral, or contains a merge commit, tree data is invalid, or
+/// audit limits or allocations fail. Requesting a gate or conflicting
+/// signature policies is a usage error.
 pub fn verify_with_backend<B: VcsBackend>(
     backend: &B,
     range: &str,

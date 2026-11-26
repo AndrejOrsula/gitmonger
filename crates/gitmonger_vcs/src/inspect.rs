@@ -1624,7 +1624,7 @@ pub enum RangeSyntax<'a> {
     Malformed,
 }
 
-/// Classify `range` under the strict two-dot range grammar.
+/// Classify an argument as a revision, two-dot range, or malformed range.
 ///
 /// ```
 /// use gitmonger_vcs::inspect::{RangeSyntax, range_syntax};

@@ -4,17 +4,14 @@ use std::process::ExitCode;
 
 use crate::{absorb, links};
 
-/// Run development commands, including schema regeneration, drift and link
-/// checks.
+/// Run the `cargo dev` subcommand from process arguments.
 #[must_use = "return the development command's exit status to the caller"]
 pub fn run() -> ExitCode {
     run_with(std::env::args_os().skip(1))
 }
 
-/// Run one development command from `args`, which exclude the program name.
-///
-/// A missing or unknown subcommand prints every usage line and fails, so a CI
-/// step with a typo cannot pass.
+/// Run a `cargo dev` subcommand. `args` excludes the program name; invalid
+/// usage fails.
 #[must_use = "check the exit status or return it to the caller"]
 pub fn run_with(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     const SCHEMA_USAGE: &str = "Usage: cargo dev schema [--check]";

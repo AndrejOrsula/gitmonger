@@ -1,19 +1,15 @@
-//! Exclusive repository operation lock.
+//! Exclusive lock for persistent apply, undo, backup pruning, and gated verify.
 //!
-//! Persistent `apply`, `undo`, `backups --prune --apply` and gated `verify`
-//! hold this lock for their whole run. It lives in Git's common directory,
-//! next to the refs and notes it protects, so linked worktrees of one
-//! repository exclude each other. The file name predates the rename from
-//! "gate lock" and is kept so a lock left by an older release is still seen.
+//! Those operations hold it for their whole run. It lives beside the refs and
+//! notes in Git's common directory, so linked worktrees exclude one another.
+//! Its filename is retained so older releases' locks are still detected.
 //!
-//! The lock file records its owner: process ID and, where the platform
-//! exposes them, the process start time, the boot ID and the host name. A lock
-//! whose owner provably exited can be removed with [`remove_stale_lock`]; one
-//! whose owner is running, or cannot be checked, cannot.
+//! Owner identity includes the process ID and, where available, start time,
+//! boot ID, and host. [`remove_stale_lock`] removes a lock only when its owner
+//! provably exited; running or unverifiable owners cannot be removed.
 //!
-//! A stable sibling guard file serializes every lock-file creation, removal
-//! and release. It is retained after use so waiters and linked worktrees lock
-//! the same filesystem object.
+//! A stable sibling guard serializes lock creation, removal, and release. It
+//! remains after use so waiters and linked worktrees lock the same file.
 
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;

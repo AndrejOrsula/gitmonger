@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Deterministic repositories used by gitmonger tests.
-//!
-//! The fixtures are created in temporary directories and are deliberately
-//! built through the `git` binary.  Each repository has an isolated config,
-//! fixed identity, fixed dates, and no hooks, so its object ids do not depend
-//! on the developer's global Git configuration.
+//! Deterministic test repositories built through Git in temporary directories.
+//! Isolated config, fixed identity and dates, and no hooks keep object IDs
+//! independent of the developer's global Git configuration.
 
 pub mod docs;
 pub mod ranges;

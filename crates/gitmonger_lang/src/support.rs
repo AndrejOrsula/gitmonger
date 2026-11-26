@@ -194,11 +194,8 @@ pub(crate) fn resource(message: impl Into<String>) -> ExtractError {
     }
 }
 
-/// A byte limit rendered for a resource message: whole binary units, as in
-/// `16 KiB` or `64 MiB`, else grouped bytes.
-///
-/// Extractor messages format their limit constants with this rather than
-/// spelling the values, so the text follows the constant.
+/// Render byte limits in binary units when exact (`16 KiB`, `64 MiB`), else as
+/// grouped bytes.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct BinarySize(pub(crate) usize);
 

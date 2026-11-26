@@ -12,8 +12,6 @@ use super::{
 };
 
 /// Object and reference operations used by replay.
-///
-/// Methods return [`BackendError`] for repository, input, and process failures.
 pub trait VcsBackend {
     /// Inspect a target and base revision without writing repository state.
     ///

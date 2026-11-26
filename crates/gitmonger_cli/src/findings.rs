@@ -45,7 +45,7 @@ const CATALOG: &[CodeExplanation] = &[
     entry(
         "churn.blame_history_limit",
         "Base-side blame stopped at the first-parent history limit before reaching a root.",
-        "Use remaining co-change evidence and review grouping manually.",
+        "Use remaining co-change evidence; review grouping manually.",
     ),
     entry(
         "churn.blame_origin_outside_history",
@@ -60,7 +60,7 @@ const CATALOG: &[CodeExplanation] = &[
     entry(
         "churn.blame_source_limit",
         "Base-side blame exceeded the historical source-blob limit.",
-        "Use remaining co-change evidence and review grouping manually.",
+        "Use remaining co-change evidence; review grouping manually.",
     ),
     entry(
         "churn.blame_unavailable",
@@ -145,7 +145,7 @@ const CATALOG: &[CodeExplanation] = &[
     entry(
         "coverage.split_pair",
         "A coupled path pair is assigned to different units.",
-        "Review the split and keep coupled files together when they must change together.",
+        "Keep coupled files in one unit.",
     ),
     entry(
         "coverage.split_rename",

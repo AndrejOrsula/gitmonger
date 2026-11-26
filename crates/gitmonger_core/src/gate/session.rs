@@ -1,4 +1,4 @@
-//! Serial, in-place execution of an authored gate over a commit series.
+//! Serial, in-place gate execution over a commit series.
 
 use std::fs;
 use std::io;
@@ -78,11 +78,11 @@ impl GateReport {
 
 /// Execute a gate over the base, target, and ordered unit commits.
 ///
-/// The caller owns the session lock. Checkout restoration is attempted after
-/// capture even when a gate, probe, or backend fails; cache notes are written
-/// only after successful restoration. With caching enabled, one host
-/// fingerprint scopes all session notes. If fingerprinting fails, caching is
-/// disabled and a `gate.cache_read` warning is reported.
+/// The caller holds the session lock. Restoration is attempted after capture,
+/// including on gate, probe, or backend failure; cache notes are written only
+/// after restoration succeeds. One host fingerprint scopes session cache
+/// notes. If fingerprinting fails, caching is disabled with a
+/// `gate.cache_read` warning.
 pub fn execute<B: VcsBackend>(
     backend: &mut B,
     commits: &[GateCommit],

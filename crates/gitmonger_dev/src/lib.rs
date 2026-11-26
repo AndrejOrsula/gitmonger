@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Development tooling and generated documentation support.
+//! Schema, link, and interoperability development commands.
 
 pub mod absorb;
 mod command;

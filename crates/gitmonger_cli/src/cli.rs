@@ -6,29 +6,29 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::gate::GateArgs;
 
-/// The output format selected for a command.
+/// Command output format.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Format {
-    /// Human-readable text.
+    /// Human-readable output.
     #[default]
     Human,
-    /// One JSON result envelope.
+    /// JSON result envelope.
     Json,
 }
 
-/// The planner available in the command surface.
+/// Plan generation strategy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Strategy {
     /// Group paths by directory.
     #[default]
     Dir,
-    /// Group paths by extracted dependencies.
+    /// Group paths by dependencies.
     Dep,
-    /// Group paths by commit churn evidence.
+    /// Group paths by commit churn.
     Churn,
 }
 
-/// Review provider used by the forge command.
+/// Forge review provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ForgeProvider {
     /// Print GitHub `gh pr create` commands.
@@ -37,7 +37,7 @@ pub enum ForgeProvider {
     Gitlab,
 }
 
-/// The optional trailer policy for applied commits.
+/// Trailer added to applied commits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Trailer {
     /// Add a `Split-from` trailer with the source target.
@@ -47,16 +47,16 @@ pub enum Trailer {
 /// The commands implemented by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Draft a split plan on stdout (TOML by default).
+    /// Draft a plan (TOML by default).
     Plan {
-        /// Commit or range (default: HEAD).
+        /// Commit or range (default HEAD).
         #[arg(value_name = "COMMIT|RANGE")]
         commit: Option<String>,
-        /// Planner to use.
+        /// Planning strategy.
         #[arg(long, value_enum, default_value_t = Strategy::Dir)]
         strategy: Strategy,
     },
-    /// Import a bounded interactive-rebase todo file as a read-only plan.
+    /// Import a bounded rebase todo as a read-only plan.
     ImportTodo {
         /// Todo-list file to import.
         #[arg(value_name = "TODO")]
@@ -65,7 +65,7 @@ pub enum Command {
         #[arg(long, required = true, value_name = "RANGE")]
         range: String,
     },
-    /// Import one hc rewrite entry with matching log evidence.
+    /// Import an hc rewrite entry with matching log evidence.
     ImportHc {
         /// hc rewrite JSON file.
         #[arg(value_name = "REWRITE")]
@@ -74,7 +74,7 @@ pub enum Command {
         #[arg(long, required = true, value_name = "PATH")]
         evidence: PathBuf,
     },
-    /// Print branch, push and review-request commands.
+    /// Print branch, push and review commands.
     Forge {
         /// Linear source range.
         #[arg(value_name = "RANGE")]
@@ -82,16 +82,16 @@ pub enum Command {
         /// Review provider.
         #[arg(long, value_enum, default_value_t = ForgeProvider::Github)]
         provider: ForgeProvider,
-        /// Remote for each `git push` command.
+        /// Remote for `git push`.
         #[arg(long, default_value = "origin")]
         remote: String,
-        /// Base branch for the first review request.
+        /// Base branch for the first review.
         #[arg(long, required = true, value_name = "BRANCH")]
         base: String,
         /// Generated branch prefix.
         #[arg(long, default_value = "gitmonger")]
         branch_prefix: String,
-        /// Cherry-pick each unit onto the base for a separate request.
+        /// Cherry-pick each unit onto the base for a separate review.
         #[arg(long)]
         independent: bool,
     },
@@ -102,36 +102,36 @@ pub enum Command {
     },
     /// Write the root manual page to stdout.
     Man,
-    /// Resolve a Jujutsu change ID to a Git commit ID.
+    /// Resolve a Jujutsu change ID to a Git commit.
     ResolveJj {
-        /// Change ID or unambiguous prefix.
+        /// Change ID or unique prefix.
         #[arg(value_name = "CHANGE")]
         change: String,
         /// Jujutsu executable.
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// Plan a Jujutsu change with the directory planner.
+    /// Plan a Jujutsu change by directory.
     PlanJj {
-        /// Change ID or unambiguous prefix.
+        /// Change ID or unique prefix.
         #[arg(value_name = "CHANGE")]
         change: String,
         /// Jujutsu executable.
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// Print-only Jujutsu split script for a checked plan.
+    /// Print a Jujutsu split script for a checked plan.
     ExportJj {
         /// Plan file to export.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
-        /// Jujutsu executable.
+        /// Jujutsu executable path.
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// List bounded hunks in eligible text files changed by a commit or range.
+    /// List bounded hunks in eligible changed text files.
     Hunks {
-        /// Commit or range to inspect.
+        /// Commit or range.
         #[arg(value_name = "COMMIT|RANGE")]
         commit: String,
     },
@@ -147,15 +147,15 @@ pub enum Command {
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
     },
-    /// Show per-unit diff statistics for a plan.
+    /// Show diff stats for each plan unit.
     Explain {
         /// Plan file.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
     },
-    /// Preview a split. With `--apply`, write commits and move the branch.
+    /// Preview a split. Use `--apply` to write commits and move the branch.
     Apply {
-        /// Plan file.
+        /// Plan file to apply.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
         /// Select and configure the gate.
@@ -170,11 +170,11 @@ pub enum Command {
         /// Require good signatures on created commits.
         #[arg(long)]
         require_good_signature: bool,
-        /// Add a provenance trailer to created commits.
+        /// Add a `Split-from` trailer with the source target.
         #[arg(long, value_enum)]
         trailer: Option<Trailer>,
     },
-    /// Verify that a history range reproduces a target.
+    /// Verify a history range against a target tree.
     Verify {
         /// History range.
         #[arg(value_name = "RANGE")]
@@ -182,7 +182,7 @@ pub enum Command {
         /// Select and configure the gate.
         #[command(flatten)]
         gate: GateArgs,
-        /// Commit whose tree the range must reproduce.
+        /// Target commit whose tree the range must match.
         #[arg(long, required = true, value_name = "COMMIT")]
         against: String,
         /// Require good signatures on all commits.
@@ -192,7 +192,7 @@ pub enum Command {
         #[arg(long, conflicts_with = "require_good_signature")]
         allow_unsigned: bool,
     },
-    /// Preview restoring the newest backup; `--apply` restores it.
+    /// Preview restoring the latest backup. Use `--apply` to restore it.
     Undo {
         /// Restore the backup and move the current branch.
         #[arg(long)]
@@ -200,19 +200,19 @@ pub enum Command {
     },
     /// Inspect the operation lock. Use `--apply` to remove an abandoned lock.
     Unlock {
-        /// Remove the lock only when its owner provably exited.
+        /// Remove only if the lock owner is known to have exited.
         #[arg(long)]
         apply: bool,
     },
-    /// List backup and run refs or preview pruning with `--prune`.
+    /// List backup/run refs. `--prune` previews removal.
     Backups {
-        /// Preview pruning old backup and run refs.
+        /// Preview pruning old refs.
         #[arg(long)]
         prune: bool,
-        /// Newest slots and completed backup/run pairs to keep per branch.
+        /// Newest slots and backup/run pairs to keep per branch.
         #[arg(long, default_value_t = 3)]
         keep: usize,
-        /// Remove selected refs.
+        /// Remove selected refs (requires `--prune`).
         #[arg(long, requires = "prune")]
         apply: bool,
     },
@@ -222,13 +222,13 @@ pub enum Command {
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
 #[command(name = "gitmonger", version, about = "Split commits for review")]
 pub struct Cli {
-    /// Output format: human text or JSON.
+    /// Output format.
     #[arg(long, global = true, value_enum, default_value = "human")]
     pub format: Format,
-    /// Explain a stable finding or error code without opening a repository.
+    /// Explain a finding or error code without a repository.
     #[arg(long, global = true, value_name = "CODE")]
     pub explain: Option<String>,
-    /// Command to run.
+    /// Command.
     #[command(subcommand)]
     pub command: Option<Command>,
 }

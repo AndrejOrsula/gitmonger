@@ -5,10 +5,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Selects the refs that `backups --prune` removes.
 ///
-/// Per branch, retention keeps the newest `keep` slots and the newest
-/// `keep` completed backup/run pairs.  Counting slots alone would let run-only
-/// slots left by failed applies push the only pair that `undo` can restore
-/// out of the retained window.
+/// Retain the newest `keep` slots and the newest `keep` slots with both refs
+/// per branch. Undo validates their trees and provenance separately.
 pub(super) fn select_prune(
     groups: &BTreeMap<SlotKey, Vec<&SlotRef>>,
     keep: usize,
@@ -23,9 +21,7 @@ pub(super) fn select_prune(
         }
         let paired = super::is_pair(members);
         for entry in members {
-            // A backup-only orphan is retained for diagnosis.  A run-only
-            // object is a failed build result and can be pruned once its
-            // object is proven readable; malformed refs never reach here.
+            // Preserve backup-only orphans for diagnosis.
             let safe = (paired || matches!(entry.kind, BackupKind::Run | BackupKind::Reparent))
                 && valid.contains(&entry.name);
             if safe {
