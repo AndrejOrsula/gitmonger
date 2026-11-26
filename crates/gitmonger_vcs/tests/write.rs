@@ -387,37 +387,23 @@ fn writer_signing_modes_create_readable_good_ssh_signatures() {
         assert!(writer.signing_default()?);
         let source = writer.read_commit(&target)?;
 
-        let native = signed_spec(&source, SignMode::Native);
-        let native_oid = writer.commit(&native)?;
-        let native_record = writer.read_commit(&native_oid)?;
-        assert_eq!(native_record.tree, native.tree);
-        assert_eq!(native_record.parents, native.parents);
-        assert_eq!(native_record.author, native.author);
-        assert_eq!(native_record.committer, native.committer);
-        assert_eq!(native_record.message, native.message);
-        assert!(
-            native_record
-                .extra_headers
-                .iter()
-                .any(|(name, _)| name == "gpgsig")
-        );
-        assert_eq!(writer.signature_state(&native_oid)?, 'G');
-
-        let git_binary = signed_spec(&source, SignMode::GitBinary);
-        let git_binary_oid = writer.commit(&git_binary)?;
-        let git_binary_record = writer.read_commit(&git_binary_oid)?;
-        assert_eq!(git_binary_record.tree, git_binary.tree);
-        assert_eq!(git_binary_record.parents, git_binary.parents);
-        assert_eq!(git_binary_record.author, git_binary.author);
-        assert_eq!(git_binary_record.committer, git_binary.committer);
-        assert_eq!(git_binary_record.message, git_binary.message);
-        assert!(
-            git_binary_record
-                .extra_headers
-                .iter()
-                .any(|(name, _)| name == "gpgsig")
-        );
-        assert_eq!(writer.signature_state(&git_binary_oid)?, 'G');
+        for mode in [SignMode::Native, SignMode::GitBinary] {
+            let spec = signed_spec(&source, mode);
+            let oid = writer.commit(&spec)?;
+            let record = writer.read_commit(&oid)?;
+            assert_eq!(record.tree, spec.tree);
+            assert_eq!(record.parents, spec.parents);
+            assert_eq!(record.author, spec.author);
+            assert_eq!(record.committer, spec.committer);
+            assert_eq!(record.message, spec.message);
+            assert!(
+                record
+                    .extra_headers
+                    .iter()
+                    .any(|(name, _)| name == "gpgsig")
+            );
+            assert_eq!(writer.signature_state(&oid)?, 'G');
+        }
         Ok(())
     })();
     assert!(result.is_ok(), "{result:?}");

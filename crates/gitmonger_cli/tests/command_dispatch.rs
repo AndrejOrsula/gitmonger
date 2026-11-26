@@ -1,18 +1,11 @@
 //! command dispatch at the process boundary.
 #![forbid(unsafe_code)]
 
-use std::path::Path;
-use std::process::Command;
-use std::process::Output;
+#[path = "support/runner.rs"]
+mod runner;
+use runner::cli;
 
 use serde_json::Value;
-
-fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_gitmonger"))
-        .current_dir(repository)
-        .args(args)
-        .output()
-}
 
 #[test]
 fn apply_dry_run_reports_series_without_writing_refs() {

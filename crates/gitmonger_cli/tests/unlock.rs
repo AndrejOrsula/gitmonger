@@ -1,18 +1,14 @@
 //! Operation-lock recovery through `gitmonger unlock` at the process boundary.
 #![forbid(unsafe_code)]
 
-use std::path::Path;
 use std::process::{Command, Output};
+
+#[path = "support/runner.rs"]
+mod runner;
+use runner::cli;
 
 use gitmonger_fixtures::GitRepository;
 use serde_json::Value;
-
-fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_gitmonger"))
-        .current_dir(repository)
-        .args(args)
-        .output()
-}
 
 fn json(output: &Output) -> serde_json::Result<Value> {
     serde_json::from_slice(&output.stdout)

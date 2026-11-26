@@ -1,21 +1,16 @@
 //! gate selection and report rendering at the process boundary.
 #![forbid(unsafe_code)]
 
+#[path = "support/runner.rs"]
+mod runner;
+
 #[cfg(test)]
 mod tests {
-
     use std::path::Path;
-    use std::process::Command;
-    use std::process::Output;
+    use std::process::{Command, Output};
 
+    use super::runner::cli;
     use serde_json::Value;
-
-    fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
-        Command::new(env!("CARGO_BIN_EXE_gitmonger"))
-            .current_dir(repository)
-            .args(args)
-            .output()
-    }
 
     fn json_report(output: &Output) -> Value {
         serde_json::from_slice(&output.stdout).expect("JSON command output")

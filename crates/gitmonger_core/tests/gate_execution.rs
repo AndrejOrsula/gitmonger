@@ -203,6 +203,22 @@ if stage in fail:
         }
     }
 
+    fn apply_gate(
+        fixture: &ThreeUnitFixture,
+        log: &GateLog,
+        config: GateConfig,
+    ) -> Result<gitmonger_core::ApplyReport, ApplyError> {
+        gitmonger_core::apply(
+            fixture.repository.path(),
+            &plan(fixture),
+            &ApplyOptions {
+                write: true,
+                gate: Some(gate_options(fixture, log, config)),
+                ..ApplyOptions::default()
+            },
+        )
+    }
+
     fn files(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
         fn visit(
             root: &Path,
@@ -298,20 +314,12 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        fail: &[0],
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                fail: &[0],
+                ..GateConfig::default()
             },
         )
         .expect_err("base failure");
@@ -339,20 +347,12 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        fail: &[4],
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                fail: &[4],
+                ..GateConfig::default()
             },
         )
         .expect_err("target failure");
@@ -380,21 +380,13 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        fail: &[1, 3],
-                        keep_going: true,
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                fail: &[1, 3],
+                keep_going: true,
+                ..GateConfig::default()
             },
         )
         .expect_err("unit failures");
@@ -429,20 +421,12 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        fail: &[2],
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                fail: &[2],
+                ..GateConfig::default()
             },
         )
         .expect_err("unit two failure");
@@ -476,20 +460,12 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        mutate: Some(1),
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                mutate: Some(1),
+                ..GateConfig::default()
             },
         )
         .expect_err("tracked gate mutation");
@@ -520,20 +496,12 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        staged_add: Some(1),
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                staged_add: Some(1),
+                ..GateConfig::default()
             },
         )
         .expect_err("staged gate addition must fail gate isolation");
@@ -584,20 +552,12 @@ if stage in fail:
         }
         let fixture = three_unit_fixture();
         let log = GateLog::new();
-        let report = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        output: Some(1),
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let report = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                output: Some(1),
+                ..GateConfig::default()
             },
         )
         .expect("untracked gate output");
@@ -784,16 +744,8 @@ if stage in fail:
             .expect("dirty tracked file");
         let before_files = files(fixture.repository.path()).expect("dirty files");
 
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(&fixture, &log, GateConfig::default())),
-                ..ApplyOptions::default()
-            },
-        )
-        .expect_err("dirty repository");
+        let error =
+            apply_gate(&fixture, &log, GateConfig::default()).expect_err("dirty repository");
 
         assert_eq!(error.code(), "plan.invalid");
         assert_eq!(error.exit_code(), 5);
@@ -886,20 +838,12 @@ if stage in fail:
         }
         let fixture = three_unit_fixture();
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        move_branch: Some(1),
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                move_branch: Some(1),
+                ..GateConfig::default()
             },
         )
         .expect_err("moved branch must not be overwritten");
@@ -934,20 +878,12 @@ if stage in fail:
         let fixture = three_unit_fixture();
         let before = files(fixture.repository.path()).expect("before files");
         let log = GateLog::new();
-        let error = gitmonger_core::apply(
-            fixture.repository.path(),
-            &plan(&fixture),
-            &ApplyOptions {
-                write: true,
-                gate: Some(gate_options(
-                    &fixture,
-                    &log,
-                    GateConfig {
-                        foreign_checkout: true,
-                        ..GateConfig::default()
-                    },
-                )),
-                ..ApplyOptions::default()
+        let error = apply_gate(
+            &fixture,
+            &log,
+            GateConfig {
+                foreign_checkout: true,
+                ..GateConfig::default()
             },
         )
         .expect_err("unexpected gate checkout must stop the session");

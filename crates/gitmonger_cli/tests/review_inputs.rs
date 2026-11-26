@@ -3,19 +3,15 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
+
+#[path = "support/runner.rs"]
+mod runner;
+use runner::cli;
 
 use serde_json::Value;
 
 const MAX_PLAN_BYTES: usize = 8 * 1024 * 1024;
-
-fn cli(repository: &Path, args: &[&OsStr]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_gitmonger"))
-        .current_dir(repository)
-        .args(args)
-        .output()
-}
 
 fn json(output: &Output) -> serde_json::Result<Value> {
     serde_json::from_slice(&output.stdout)

@@ -1,46 +1,17 @@
 //! acceptance at the actual process boundary, including repository immutability.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+#[path = "support/state.rs"]
+mod repository_state;
+#[path = "support/runner.rs"]
+mod runner;
+use repository_state::state;
+use runner::cli;
+
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
 
 use gitmonger::{Hunk, Plan};
 use serde_json::Value;
-
-fn cli(repository: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_gitmonger"))
-        .current_dir(repository)
-        .args(args)
-        .output()
-}
-
-fn state(root: &Path) -> std::io::Result<BTreeMap<PathBuf, Vec<u8>>> {
-    fn visit(directory: &Path, entries: &mut BTreeMap<PathBuf, Vec<u8>>) -> std::io::Result<()> {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let path = entry.path();
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                visit(&path, entries)?;
-            } else if kind.is_symlink() {
-                let target = fs::read_link(&path)?;
-                let mut bytes = b"link\0".to_vec();
-                bytes.extend_from_slice(target.as_os_str().as_encoded_bytes());
-                entries.insert(path, bytes);
-            } else {
-                let mut bytes = b"file\0".to_vec();
-                bytes.extend_from_slice(&fs::read(&path)?);
-                entries.insert(path, bytes);
-            }
-        }
-        Ok(())
-    }
-    let mut entries = BTreeMap::new();
-    visit(root, &mut entries)?;
-    Ok(entries)
-}
 
 #[test]
 fn complete_and_dropped_path_plans_have_correct_exit_codes_and_never_write_the_repo() {
