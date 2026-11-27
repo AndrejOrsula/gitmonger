@@ -56,6 +56,57 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = Strategy::Dir)]
         strategy: Strategy,
     },
+    /// Check a plan against the repository.
+    Check {
+        /// Plan file to read.
+        #[arg(value_name = "PLAN")]
+        plan: PathBuf,
+    },
+    /// Preview a split. `--apply` writes commits and moves the branch.
+    Apply {
+        /// Plan file to apply.
+        #[arg(value_name = "PLAN")]
+        plan: PathBuf,
+        /// Choose the check command from the plan or command line.
+        #[command(flatten)]
+        gate: GateArgs,
+        /// Write commits and move the current branch.
+        #[arg(long)]
+        apply: bool,
+        /// Allow changes to a target already pushed to a remote.
+        #[arg(long)]
+        published: bool,
+        /// Require valid signatures on new commits.
+        #[arg(long)]
+        require_good_signature: bool,
+        /// Add a `Split-from` trailer with the source target.
+        #[arg(long, value_enum)]
+        trailer: Option<Trailer>,
+    },
+    /// Check that a history range matches a target commit's files.
+    Verify {
+        /// History range.
+        #[arg(value_name = "RANGE")]
+        range: String,
+        /// Choose a check command on the command line.
+        #[command(flatten)]
+        gate: GateArgs,
+        /// Target commit whose files the range must match.
+        #[arg(long, required = true, value_name = "COMMIT")]
+        against: String,
+        /// Require valid signatures on every commit.
+        #[arg(long)]
+        require_good_signature: bool,
+        /// Allow unsigned commits and report warnings.
+        #[arg(long, conflicts_with = "require_good_signature")]
+        allow_unsigned: bool,
+    },
+    /// Preview undo. `--apply` restores the backup.
+    Undo {
+        /// Restore the backup and move the branch.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Import a rebase todo file as a read-only plan.
     ImportTodo {
         /// Todo-list file to import.
@@ -141,62 +192,11 @@ pub enum Command {
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
     },
-    /// Check a plan against the repository.
-    Check {
-        /// Plan file to read.
-        #[arg(value_name = "PLAN")]
-        plan: PathBuf,
-    },
     /// Show diff stats for each plan unit.
     Explain {
         /// Plan file.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
-    },
-    /// Preview a split. `--apply` writes commits and moves the branch.
-    Apply {
-        /// Plan file to apply.
-        #[arg(value_name = "PLAN")]
-        plan: PathBuf,
-        /// Choose the check command from the plan or command line.
-        #[command(flatten)]
-        gate: GateArgs,
-        /// Write commits and move the current branch.
-        #[arg(long)]
-        apply: bool,
-        /// Allow changes to a target already pushed to a remote.
-        #[arg(long)]
-        published: bool,
-        /// Require valid signatures on new commits.
-        #[arg(long)]
-        require_good_signature: bool,
-        /// Add a `Split-from` trailer with the source target.
-        #[arg(long, value_enum)]
-        trailer: Option<Trailer>,
-    },
-    /// Check that a history range matches a target commit's files.
-    Verify {
-        /// History range.
-        #[arg(value_name = "RANGE")]
-        range: String,
-        /// Choose a check command on the command line.
-        #[command(flatten)]
-        gate: GateArgs,
-        /// Target commit whose files the range must match.
-        #[arg(long, required = true, value_name = "COMMIT")]
-        against: String,
-        /// Require valid signatures on every commit.
-        #[arg(long)]
-        require_good_signature: bool,
-        /// Allow unsigned commits and report warnings.
-        #[arg(long, conflicts_with = "require_good_signature")]
-        allow_unsigned: bool,
-    },
-    /// Preview undo. `--apply` restores the backup.
-    Undo {
-        /// Restore the backup and move the branch.
-        #[arg(long)]
-        apply: bool,
     },
     /// Inspect the lock. `--apply` removes an abandoned lock.
     Unlock {
@@ -237,7 +237,20 @@ pub struct Cli {
 mod tests {
     use super::{Cli, Command, Format, Strategy, Trailer};
     use crate::gate::{GateArgs, GatePreset};
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn root_help_prioritizes_everyday_commands() {
+        let help = Cli::command().render_help().to_string();
+        let (_, commands) = help.split_once("Commands:\n").expect("command section");
+        let listed = commands
+            .lines()
+            .take(5)
+            .filter_map(|line| line.split_whitespace().next())
+            .collect::<Vec<_>>();
+        assert_eq!(listed, ["plan", "check", "apply", "verify", "undo"]);
+        assert!(help.contains("--format") && help.contains("--explain"));
+    }
 
     #[test]
     fn defaults_to_human_directory_planning() {

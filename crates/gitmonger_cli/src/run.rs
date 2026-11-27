@@ -290,17 +290,19 @@ fn execute_plan(
         Strategy::Dep => plan_dependency(repository_path, target),
         Strategy::Churn => plan_churn(repository_path, target),
     }?;
-    print_plan(format, &plan, &report)?;
+    print_draft("plan", format, &plan, &report)?;
     Ok(report.exit_code())
 }
 
-fn print_plan(
+fn print_draft(
+    command: &str,
     format: Format,
     plan: &gitmonger::Plan,
     report: &gitmonger::CheckReport,
 ) -> Result<(), Failure> {
     let mut stdout = io::stdout().lock();
-    write_plan_result(&mut stdout, format, plan, report).map_err(Failure::output)?;
+    output::write_named_plan(&mut stdout, format, command, plan, report)
+        .map_err(Failure::output)?;
     if format == Format::Human && !report.findings.is_empty() {
         output::write_check(&mut io::stderr().lock(), Format::Human, report)
             .map_err(Failure::output)?;
@@ -343,18 +345,7 @@ fn execute_import_todo(
         .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
     let imported = gitmonger::import_todo(repository_path, range, &todo)
         .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
-    output::write_named_plan(
-        &mut io::stdout().lock(),
-        format,
-        "import-todo",
-        &imported.plan,
-        &imported.report,
-    )
-    .map_err(Failure::output)?;
-    if format == Format::Human && !imported.report.findings.is_empty() {
-        output::write_check(&mut io::stderr().lock(), Format::Human, &imported.report)
-            .map_err(Failure::output)?;
-    }
+    print_draft("import-todo", format, &imported.plan, &imported.report)?;
     Ok(imported.report.exit_code())
 }
 
@@ -370,18 +361,7 @@ fn execute_import_hc(
         .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
     let imported = gitmonger::import_hc(repository_path, &rewrite, &evidence)
         .map_err(|error| Failure::core(error.code(), error.exit_code(), error.to_string()))?;
-    output::write_named_plan(
-        &mut io::stdout().lock(),
-        format,
-        "import-hc",
-        &imported.plan,
-        &imported.report,
-    )
-    .map_err(Failure::output)?;
-    if format == Format::Human && !imported.report.findings.is_empty() {
-        output::write_check(&mut io::stderr().lock(), Format::Human, &imported.report)
-            .map_err(Failure::output)?;
-    }
+    print_draft("import-hc", format, &imported.plan, &imported.report)?;
     Ok(imported.report.exit_code())
 }
 
@@ -475,19 +455,8 @@ fn execute_plan_jj(
 ) -> Result<u8, Failure> {
     let revision = gitmonger::resolve_change(repository_path, change, jj_command)
         .map_err(|error| jj_failure(&error))?;
-    let repository = open_repository(repository_path)?;
-    let snapshot = repository
-        .inspect(&revision.commit_id, "auto")
-        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-    let plan = gitmonger::directory(&snapshot)
-        .map_err(|error| repository_failure(error.code(), error.to_string()))?;
-    let report = gitmonger::check(&plan, &snapshot);
-    output::write_named_plan(&mut io::stdout().lock(), format, "plan-jj", &plan, &report)
-        .map_err(Failure::output)?;
-    if format == Format::Human && !report.findings.is_empty() {
-        output::write_check(&mut io::stderr().lock(), Format::Human, &report)
-            .map_err(Failure::output)?;
-    }
+    let (plan, report) = plan_directory(repository_path, &revision.commit_id)?;
+    print_draft("plan-jj", format, &plan, &report)?;
     Ok(report.exit_code())
 }
 
@@ -526,15 +495,6 @@ fn jj_failure(error: &gitmonger::JjError) -> Failure {
         | gitmonger::JjError::Repository(_) => 5,
     };
     Failure::core(error.code(), status, error.to_string())
-}
-
-fn write_plan_result(
-    out: &mut impl Write,
-    format: Format,
-    plan: &gitmonger::Plan,
-    report: &gitmonger::CheckReport,
-) -> io::Result<()> {
-    output::write_plan(out, format, plan, report)
 }
 
 fn execute_hunks(repository_path: &Path, target: &str, format: Format) -> Result<u8, Failure> {
