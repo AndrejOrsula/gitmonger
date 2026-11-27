@@ -1087,6 +1087,25 @@ mod tests {
     }
 
     #[test]
+    fn workspace_file_and_depth_limits_are_inclusive() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let deepest = format!("docs/{}last.md", "sub/".repeat(super::MAX_DOCS_DEPTH));
+        write(root.path(), &deepest, "");
+        for index in 1..(super::MAX_MARKDOWN_FILES - super::LEADING_FILES.len()) {
+            write(root.path(), &format!("docs/{index}.md"), "");
+        }
+        let files = workspace_markdown_files(root.path()).expect("inclusive limits");
+        assert_eq!(files.len(), super::MAX_MARKDOWN_FILES);
+        assert!(files.contains(&PathBuf::from(deepest)));
+
+        write(root.path(), "docs/extra.md", "");
+        assert!(matches!(
+            workspace_markdown_files(root.path()),
+            Err(LinkError::TooManyFiles)
+        ));
+    }
+
+    #[test]
     fn workspace_file_list_covers_the_documented_markdown() {
         let root = tempfile::tempdir().expect("temporary root");
         assert!(matches!(
