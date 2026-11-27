@@ -1,29 +1,25 @@
 # gitmonger
 
-Split a commit or range into reviewable commits. Gitmonger checks the final
-tree before updating your branch. New Git plans default to [signed commits with a brief one-line subject and your sign-off](docs/commands.md#generated-commit-messages).
+Split a commit into focused, reviewable commits. Each new commit is checked and signed, and your branch moves only when the final tree matches the original.
+
+![Three looping examples: one commit split into focused commits, a messy branch cleaned up, and a failing check that leaves the branch unchanged](docs/overview.svg)
 
 ## Install
 
-Install from the source root with Rust 1.95+, Git and a C compiler.
+Requires Rust 1.95+, Git and a C compiler.
 
-```console
+```sh
 cargo install --locked --path crates/gitmonger_cli
 ```
 
-Tested on x86_64 and aarch64 Linux. Add Cargo's `bin` to `PATH` if needed.
+## Usage
 
-## Split one commit
+```sh
+gitmonger plan HEAD > ../split.toml   # draft a plan, then edit units and messages
+gitmonger check ../split.toml         # validate the plan
+gitmonger apply ../split.toml         # preview the new commits
+gitmonger apply ../split.toml --gate "cargo test" --apply
+gitmonger undo --apply                # restore the original commit
+```
 
-1. [Preview the split](docs/commands.md#preview-your-first-split) on a clean branch.
-2. [Apply it with your tests](docs/commands.md#apply-the-reviewed-split).
-
-## Documentation
-
-- [Commands](docs/commands.md#1--commands) and [findings](docs/commands.md#2--findings)
-- [Automation and JSON](docs/automation.md#1--json-output)
-- [Changelog](CHANGELOG.md)
-
-## License
-
-MIT or Apache-2.0.
+The [command guide](docs/commands.md) covers ranges, JSON output and recovery.

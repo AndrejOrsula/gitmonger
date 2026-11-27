@@ -1,0 +1,218 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 300" width="800" height="300" role="img" aria-labelledby="title desc">
+  <title id="title">gitmonger turns mixed changes into focused, checked commits</title>
+  <desc id="desc">Three looping examples. First, one commit with three unrelated changes becomes three commits that each pass the tests and are signed, and the branch is updated because the final tree is unchanged. Second, three messy commits on a branch become two focused commits with the same final tree. Third, a check fails on the second new commit, so gitmonger leaves the branch unchanged.</desc>
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif; fill: #1f2328; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+    .muted { fill: #656d76; }
+    .ok { fill: #1a7f37; }
+    .bad { fill: #cf222e; }
+    .card { fill: rgba(127, 127, 127, 0.06); stroke: rgba(127, 127, 127, 0.45); stroke-width: 1.2; }
+    .line { stroke: rgba(127, 127, 127, 0.35); }
+    .arrow { stroke: #0969da; }
+    .arrowhead, .accent { fill: #0969da; }
+    .done { fill: rgba(26, 127, 55, 0.08); stroke: #1a7f37; stroke-width: 1.2; }
+    .stop { fill: rgba(207, 34, 46, 0.07); stroke: #cf222e; stroke-width: 1.2; }
+    @media (prefers-color-scheme: dark) {
+      text { fill: #e6edf3; }
+      .muted { fill: #8d96a0; }
+      .ok { fill: #3fb950; }
+      .bad { fill: #f85149; }
+      .arrow { stroke: #4493f8; }
+      .arrowhead, .accent { fill: #4493f8; }
+      .done { fill: rgba(63, 185, 80, 0.1); stroke: #3fb950; }
+      .stop { fill: rgba(248, 81, 73, 0.1); stroke: #f85149; }
+    }
+    .a { animation-duration: 30s; animation-iteration-count: infinite; animation-timing-function: ease-in-out; animation-fill-mode: both; }
+    @keyframes k1 { 0% { opacity: 0; } 0% { opacity: 0; } 1.33% { opacity: 1; } 31% { opacity: 1; } 32.67% { opacity: 0; } 100% { opacity: 0; } }
+    .k1 { animation-name: k1; opacity: 1; }
+    @keyframes k2 { 0% { opacity: 1; } 4% { opacity: 1; } 12% { opacity: 0.45; } 100% { opacity: 0.45; } }
+    .k2 { animation-name: k2; opacity: 0.45; }
+    @keyframes k3 { 0% { opacity: 0; } 2.67% { opacity: 0; } 4.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k3 { animation-name: k3; opacity: 1; }
+    @keyframes k4 { 0% { opacity: 0; } 6% { opacity: 0; } 8% { opacity: 1; } 100% { opacity: 1; } }
+    .k4 { animation-name: k4; opacity: 1; }
+    @keyframes k5 { 0% { opacity: 0; } 14% { opacity: 0; } 15.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k5 { animation-name: k5; opacity: 1; }
+    @keyframes k6 { 0% { opacity: 0; } 7.67% { opacity: 0; } 9.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k6 { animation-name: k6; opacity: 1; }
+    @keyframes k7 { 0% { opacity: 0; } 16.67% { opacity: 0; } 18.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k7 { animation-name: k7; opacity: 1; }
+    @keyframes k8 { 0% { opacity: 0; } 9.33% { opacity: 0; } 11.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k8 { animation-name: k8; opacity: 1; }
+    @keyframes k9 { 0% { opacity: 0; } 19.33% { opacity: 0; } 21% { opacity: 1; } 100% { opacity: 1; } }
+    .k9 { animation-name: k9; opacity: 1; }
+    @keyframes k10 { 0% { transform: translate(0px, 0px); } 4.67% { transform: translate(0px, 0px); } 8% { transform: translate(392px, -86.5px); } 100% { transform: translate(392px, -86.5px); } }
+    .k10 { animation-name: k10; transform: translate(392px, -86.5px); }
+    @keyframes k11 { 0% { transform: translate(0px, 0px); } 6.33% { transform: translate(0px, 0px); } 9.67% { transform: translate(392px, -41.5px); } 100% { transform: translate(392px, -41.5px); } }
+    .k11 { animation-name: k11; transform: translate(392px, -41.5px); }
+    @keyframes k12 { 0% { transform: translate(0px, 0px); } 8% { transform: translate(0px, 0px); } 11.33% { transform: translate(392px, 3.5px); } 100% { transform: translate(392px, 3.5px); } }
+    .k12 { animation-name: k12; transform: translate(392px, 3.5px); }
+    @keyframes k13 { 0% { opacity: 0; } 22.67% { opacity: 0; } 24.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k13 { animation-name: k13; opacity: 1; }
+    @keyframes k14 { 0% { opacity: 0; } 33.33% { opacity: 0; } 34.67% { opacity: 1; } 64.33% { opacity: 1; } 66% { opacity: 0; } 100% { opacity: 0; } }
+    .k14 { animation-name: k14; opacity: 0; }
+    @keyframes k15 { 0% { opacity: 1; } 37.33% { opacity: 1; } 45.33% { opacity: 0.45; } 100% { opacity: 0.45; } }
+    .k15 { animation-name: k15; opacity: 0.45; }
+    @keyframes k16 { 0% { opacity: 0; } 36% { opacity: 0; } 38% { opacity: 1; } 100% { opacity: 1; } }
+    .k16 { animation-name: k16; opacity: 1; }
+    @keyframes k17 { 0% { opacity: 0; } 39.33% { opacity: 0; } 41.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k17 { animation-name: k17; opacity: 1; }
+    @keyframes k18 { 0% { opacity: 0; } 47.33% { opacity: 0; } 49% { opacity: 1; } 100% { opacity: 1; } }
+    .k18 { animation-name: k18; opacity: 1; }
+    @keyframes k19 { 0% { opacity: 0; } 41% { opacity: 0; } 43% { opacity: 1; } 100% { opacity: 1; } }
+    .k19 { animation-name: k19; opacity: 1; }
+    @keyframes k20 { 0% { opacity: 0; } 50% { opacity: 0; } 51.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k20 { animation-name: k20; opacity: 1; }
+    @keyframes k21 { 0% { transform: translate(0px, 0px); } 38% { transform: translate(0px, 0px); } 41.33% { transform: translate(392px, -51.5px); } 100% { transform: translate(392px, -51.5px); } }
+    .k21 { animation-name: k21; transform: translate(392px, -51.5px); }
+    @keyframes k22 { 0% { transform: translate(0px, 0px); } 39.67% { transform: translate(0px, 0px); } 43% { transform: translate(392px, -6.5px); } 100% { transform: translate(392px, -6.5px); } }
+    .k22 { animation-name: k22; transform: translate(392px, -6.5px); }
+    @keyframes k23 { 0% { transform: translate(0px, 0px); } 41.33% { transform: translate(0px, 0px); } 44.67% { transform: translate(542px, -101.5px); } 100% { transform: translate(542px, -101.5px); } }
+    .k23 { animation-name: k23; transform: translate(542px, -101.5px); }
+    @keyframes k24 { 0% { opacity: 0; } 56% { opacity: 0; } 58% { opacity: 1; } 100% { opacity: 1; } }
+    .k24 { animation-name: k24; opacity: 1; }
+    @keyframes k25 { 0% { opacity: 0; } 66.67% { opacity: 0; } 68% { opacity: 1; } 97.67% { opacity: 1; } 99.33% { opacity: 0; } 100% { opacity: 0; } }
+    .k25 { animation-name: k25; opacity: 0; }
+    @keyframes k26 { 0% { opacity: 1; } 70.67% { opacity: 1; } 78.67% { opacity: 0.45; } 89.33% { opacity: 0.45; } 91.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k26 { animation-name: k26; opacity: 1; }
+    @keyframes k27 { 0% { opacity: 0; } 69.33% { opacity: 0; } 71.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k27 { animation-name: k27; opacity: 1; }
+    @keyframes k28 { 0% { opacity: 1; } 89.33% { opacity: 1; } 91.33% { opacity: 0.45; } 100% { opacity: 0.45; } }
+    .k28 { animation-name: k28; opacity: 0.45; }
+    @keyframes k29 { 0% { opacity: 0; } 72.67% { opacity: 0; } 74.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k29 { animation-name: k29; opacity: 1; }
+    @keyframes k30 { 0% { opacity: 0; } 80.67% { opacity: 0; } 82.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k30 { animation-name: k30; opacity: 1; }
+    @keyframes k31 { 0% { opacity: 0; } 74.33% { opacity: 0; } 76.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k31 { animation-name: k31; opacity: 1; }
+    @keyframes k32 { 0% { opacity: 0; } 83.33% { opacity: 0; } 85% { opacity: 1; } 100% { opacity: 1; } }
+    .k32 { animation-name: k32; opacity: 1; }
+    @keyframes k33 { 0% { opacity: 0; } 76% { opacity: 0; } 78% { opacity: 1; } 100% { opacity: 1; } }
+    .k33 { animation-name: k33; opacity: 1; }
+    @keyframes k34 { 0% { opacity: 0; } 86% { opacity: 0; } 87.67% { opacity: 1; } 100% { opacity: 1; } }
+    .k34 { animation-name: k34; opacity: 1; }
+    @keyframes k35 { 0% { transform: translate(0px, 0px); } 71.33% { transform: translate(0px, 0px); } 74.67% { transform: translate(392px, -86.5px); } 100% { transform: translate(392px, -86.5px); } }
+    .k35 { animation-name: k35; transform: translate(392px, -86.5px); }
+    @keyframes k36 { 0% { transform: translate(0px, 0px); } 73% { transform: translate(0px, 0px); } 76.33% { transform: translate(392px, -41.5px); } 100% { transform: translate(392px, -41.5px); } }
+    .k36 { animation-name: k36; transform: translate(392px, -41.5px); }
+    @keyframes k37 { 0% { transform: translate(0px, 0px); } 74.67% { transform: translate(0px, 0px); } 78% { transform: translate(392px, 3.5px); } 100% { transform: translate(392px, 3.5px); } }
+    .k37 { animation-name: k37; transform: translate(392px, 3.5px); }
+    @keyframes k38 { 0% { opacity: 0; } 89.33% { opacity: 0; } 91.33% { opacity: 1; } 100% { opacity: 1; } }
+    .k38 { animation-name: k38; opacity: 1; }
+    @media (prefers-reduced-motion: reduce) { .a { animation: none; } }
+  </style>
+  <g class="a k1">
+    <text x="20" y="32" font-size="13" class="muted"><tspan class="accent">1/3</tspan>  Split one commit</text>
+    <g class="a k2">
+      <rect class="card" x="20" y="54" width="300" height="160" rx="10"/>
+      <text x="40" y="86" font-size="16" font-weight="600">Improve search</text>
+      <text x="40" y="106" font-size="12.5" class="muted">one commit, three unrelated changes</text>
+      <line class="line" x1="20" y1="122" x2="320" y2="122"/>
+    </g>
+    <g class="a k3">
+      <line class="arrow" x1="336" y1="134" x2="386" y2="134" stroke-width="2.5" stroke-linecap="round"/>
+      <path class="arrowhead" d="M386 127 L398 134 L386 141 Z"/>
+      <text x="367" y="120" font-size="12" text-anchor="middle" class="accent mono">split</text>
+    </g>
+    <g class="a k4">
+      <rect class="card" x="410" y="20" width="370" height="58" rx="10"/>
+      <rect x="410" y="20" width="5" height="58" rx="2.5" fill="#0969da"/>
+      <text x="430" y="44" font-size="14.5" font-weight="600">Ignore case in search</text>
+    </g>
+    <text class="a k5 ok" x="764" y="44" font-size="12.5" text-anchor="end">✓ tests  ✓ signed</text>
+    <g class="a k6">
+      <rect class="card" x="410" y="90" width="370" height="58" rx="10"/>
+      <rect x="410" y="90" width="5" height="58" rx="2.5" fill="#bf8700"/>
+      <text x="430" y="114" font-size="14.5" font-weight="600">Add a --limit flag</text>
+    </g>
+    <text class="a k7 ok" x="764" y="114" font-size="12.5" text-anchor="end">✓ tests  ✓ signed</text>
+    <g class="a k8">
+      <rect class="card" x="410" y="160" width="370" height="58" rx="10"/>
+      <rect x="410" y="160" width="5" height="58" rx="2.5" fill="#8250df"/>
+      <text x="430" y="184" font-size="14.5" font-weight="600">Document search options</text>
+    </g>
+    <text class="a k9 ok" x="764" y="184" font-size="12.5" text-anchor="end">✓ tests  ✓ signed</text>
+    <g class="a k10"><circle cx="44" cy="146" r="4.5" fill="#0969da"/><text x="56" y="150.5" font-size="13" class="mono">src/search.rs</text></g>
+    <g class="a k11"><circle cx="44" cy="171" r="4.5" fill="#bf8700"/><text x="56" y="175.5" font-size="13" class="mono">src/cli.rs</text></g>
+    <g class="a k12"><circle cx="44" cy="196" r="4.5" fill="#8250df"/><text x="56" y="200.5" font-size="13" class="mono">README.md</text></g>
+    <g class="a k13">
+      <rect class="done" x="20" y="240" width="760" height="42" rx="10"/>
+      <text x="400" y="266" font-size="14" text-anchor="middle" class="ok">✓ Same final tree as the original commit, so the branch is updated</text>
+    </g>
+  </g>
+  <g class="a k14">
+    <text x="20" y="32" font-size="13" class="muted"><tspan class="accent">2/3</tspan>  Clean up a branch</text>
+    <g class="a k15">
+      <rect class="card" x="20" y="54" width="300" height="160" rx="10"/>
+      <text x="40" y="86" font-size="16" font-weight="600">Add config support</text>
+      <text x="40" y="106" font-size="12.5" class="muted">three commits: wip, fix tests, review fixes</text>
+      <line class="line" x1="20" y1="122" x2="320" y2="122"/>
+    </g>
+    <g class="a k16">
+      <line class="arrow" x1="336" y1="134" x2="386" y2="134" stroke-width="2.5" stroke-linecap="round"/>
+      <path class="arrowhead" d="M386 127 L398 134 L386 141 Z"/>
+      <text x="367" y="120" font-size="12" text-anchor="middle" class="accent mono">split</text>
+    </g>
+    <g class="a k17">
+      <rect class="card" x="410" y="55" width="370" height="58" rx="10"/>
+      <rect x="410" y="55" width="5" height="58" rx="2.5" fill="#0969da"/>
+      <text x="430" y="79" font-size="14.5" font-weight="600">Load settings from a file</text>
+    </g>
+    <text class="a k18 ok" x="764" y="79" font-size="12.5" text-anchor="end">✓ tests  ✓ signed</text>
+    <g class="a k19">
+      <rect class="card" x="410" y="125" width="370" height="58" rx="10"/>
+      <rect x="410" y="125" width="5" height="58" rx="2.5" fill="#bf8700"/>
+      <text x="430" y="149" font-size="14.5" font-weight="600">Reject invalid settings</text>
+    </g>
+    <text class="a k20 ok" x="764" y="149" font-size="12.5" text-anchor="end">✓ tests  ✓ signed</text>
+    <g class="a k21"><circle cx="44" cy="146" r="4.5" fill="#0969da"/><text x="56" y="150.5" font-size="13" class="mono">src/config.rs</text></g>
+    <g class="a k22"><circle cx="44" cy="171" r="4.5" fill="#bf8700"/><text x="56" y="175.5" font-size="13" class="mono">src/validate.rs</text></g>
+    <g class="a k23"><circle cx="44" cy="196" r="4.5" fill="#0969da"/><text x="56" y="200.5" font-size="13" class="mono">tests/config.rs</text></g>
+    <g class="a k24">
+      <rect class="done" x="20" y="240" width="760" height="42" rx="10"/>
+      <text x="400" y="266" font-size="14" text-anchor="middle" class="ok">✓ Same final tree as the branch tip, so the branch is updated</text>
+    </g>
+  </g>
+  <g class="a k25">
+    <text x="20" y="32" font-size="13" class="muted"><tspan class="accent">3/3</tspan>  Stop when a check fails</text>
+    <g class="a k26">
+      <rect class="card" x="20" y="54" width="300" height="160" rx="10"/>
+      <text x="40" y="86" font-size="16" font-weight="600">Rework the parser</text>
+      <text x="40" y="106" font-size="12.5" class="muted">one commit, three unrelated changes</text>
+      <line class="line" x1="20" y1="122" x2="320" y2="122"/>
+    </g>
+    <g class="a k27">
+      <line class="arrow" x1="336" y1="134" x2="386" y2="134" stroke-width="2.5" stroke-linecap="round"/>
+      <path class="arrowhead" d="M386 127 L398 134 L386 141 Z"/>
+      <text x="367" y="120" font-size="12" text-anchor="middle" class="accent mono">split</text>
+    </g>
+    <g class="a k28">
+    <g class="a k29">
+      <rect class="card" x="410" y="20" width="370" height="58" rx="10"/>
+      <rect x="410" y="20" width="5" height="58" rx="2.5" fill="#0969da"/>
+      <text x="430" y="44" font-size="14.5" font-weight="600">Extract the lexer</text>
+    </g>
+    <text class="a k30 ok" x="764" y="44" font-size="12.5" text-anchor="end">✓ tests  ✓ signed</text>
+    <g class="a k31">
+      <rect class="card" x="410" y="90" width="370" height="58" rx="10"/>
+      <rect x="410" y="90" width="5" height="58" rx="2.5" fill="#bf8700"/>
+      <text x="430" y="114" font-size="14.5" font-weight="600">Use the new lexer</text>
+    </g>
+    <g class="a k33">
+      <rect class="card" x="410" y="160" width="370" height="58" rx="10"/>
+      <rect x="410" y="160" width="5" height="58" rx="2.5" fill="#8250df"/>
+      <text x="430" y="184" font-size="14.5" font-weight="600">Document the grammar</text>
+    </g>
+    <text class="a k34 muted" x="764" y="184" font-size="12.5" text-anchor="end">not run</text>
+    <g class="a k35"><circle cx="44" cy="146" r="4.5" fill="#0969da"/><text x="56" y="150.5" font-size="13" class="mono">src/lexer.rs</text></g>
+    <g class="a k36"><circle cx="44" cy="171" r="4.5" fill="#bf8700"/><text x="56" y="175.5" font-size="13" class="mono">src/parser.rs</text></g>
+    <g class="a k37"><circle cx="44" cy="196" r="4.5" fill="#8250df"/><text x="56" y="200.5" font-size="13" class="mono">README.md</text></g>
+    </g>
+    <text class="a k32 bad" x="764" y="114" font-size="12.5" text-anchor="end">✗ tests failed</text>
+    <g class="a k38">
+      <rect class="stop" x="20" y="240" width="760" height="42" rx="10"/>
+      <text x="400" y="266" font-size="14" text-anchor="middle" class="bad">✗ A check failed, so the branch stays unchanged</text>
+    </g>
+  </g>
+</svg>
