@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gitmonger_core",
  "gitmonger_plan",
@@ -428,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gitmonger_fixtures",
  "gitmonger_lang",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_dev"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gitmonger",
  "gitmonger_fixtures",
@@ -477,7 +477,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_fixtures"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustix",
  "tempfile",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_lang"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "tree-sitter",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_plan"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gitmonger_core",
  "gitmonger_fixtures",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "gitmonger_vcs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "gitmonger_fixtures",
  "gix",

@@ -13,13 +13,13 @@ use crate::cli::Cli;
 ///
 /// Update both constants with `workspace.package.version` in the root
 /// `Cargo.toml`; a unit test checks that this matches the package version.
-pub const RELEASE_VERSION: &str = "0.1.0";
+pub const RELEASE_VERSION: &str = "0.2.0";
 
 /// Release date (`YYYY-MM-DD`) for generated manual headers.
 ///
 /// Kept in source so rendering is independent of build time and environment;
 /// update it with [`RELEASE_VERSION`] as part of a release.
-pub const RELEASE_DATE: &str = "2026-09-20";
+pub const RELEASE_DATE: &str = "2026-11-22";
 
 const BIN_NAME: &str = "gitmonger";
 

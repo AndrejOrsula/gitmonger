@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0 OR MIT"
@@ -20,12 +20,12 @@ license = "Apache-2.0 OR MIT"
 publish = false
 
 [workspace.dependencies]
-gitmonger = { path = "crates/gitmonger", version = "0.1.0" }
-gitmonger_core = { path = "crates/gitmonger_core", version = "0.1.0" }
-gitmonger_fixtures = { path = "crates/gitmonger_fixtures", version = "0.1.0" }
-gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.1.0" }
-gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.1.0" }
-gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.1.0" }
+gitmonger = { path = "crates/gitmonger", version = "0.2.0" }
+gitmonger_core = { path = "crates/gitmonger_core", version = "0.2.0" }
+gitmonger_fixtures = { path = "crates/gitmonger_fixtures", version = "0.2.0" }
+gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.2.0" }
+gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.2.0" }
+gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.2.0" }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "=4.6.12"
 clap_mangen = "=0.3.4"
