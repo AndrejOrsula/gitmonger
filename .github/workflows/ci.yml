@@ -70,6 +70,17 @@ jobs:
         run: |
           pipx run --spec mdformat==1.0.0 mdformat --number --check CHANGELOG.md README.md docs
           cargo dev links --check
+      - name: Verify public archive
+        run: |
+          set -euo pipefail
+          archive_dir=$(mktemp -d "$RUNNER_TEMP/gitmonger-public.XXXXXX")
+          trap 'rm -rf "$archive_dir"' EXIT
+          git archive HEAD | tar -x -C "$archive_dir"
+          test -s "$archive_dir/LICENSE-MIT"
+          test -s "$archive_dir/LICENSE-APACHE"
+          test -s "$archive_dir/Cargo.toml"
+          test -s "$archive_dir/Cargo.lock"
+          (cd "$archive_dir" && cargo metadata --format-version 1 --locked --offline > /dev/null)
       - name: Dependency checks
         env:
           VERSION: 0.22.1
