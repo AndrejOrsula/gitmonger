@@ -47,7 +47,7 @@ pub enum Trailer {
 /// The commands implemented by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Create a plan (TOML by default).
+    /// Draft a plan (TOML by default).
     Plan {
         /// Commit or range to plan (default HEAD).
         #[arg(value_name = "COMMIT|RANGE")]
@@ -56,24 +56,24 @@ pub enum Command {
         #[arg(long, value_enum, default_value_t = Strategy::Dir)]
         strategy: Strategy,
     },
-    /// Check a plan against the repository.
+    /// Validate a plan against this repository.
     Check {
-        /// Plan file to read.
+        /// Plan file.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
     },
     /// Preview a split. `--apply` writes commits and moves the branch.
     Apply {
-        /// Plan file to apply.
+        /// Plan file.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
-        /// Choose the check command from the plan or command line.
+        /// Check command from the plan or CLI.
         #[command(flatten)]
         gate: GateArgs,
         /// Write commits and move the current branch.
         #[arg(long)]
         apply: bool,
-        /// Allow changes to a target already pushed to a remote.
+        /// Allow rewriting a previously pushed target.
         #[arg(long)]
         published: bool,
         /// Require valid signatures on new commits.
@@ -83,15 +83,15 @@ pub enum Command {
         #[arg(long, value_enum)]
         trailer: Option<Trailer>,
     },
-    /// Check that a history range matches a target commit's files.
+    /// Compare a history range with the target commit's files.
     Verify {
         /// History range.
         #[arg(value_name = "RANGE")]
         range: String,
-        /// Choose a check command on the command line.
+        /// Check command.
         #[command(flatten)]
         gate: GateArgs,
-        /// Target commit whose files the range must match.
+        /// Target commit to match.
         #[arg(long, required = true, value_name = "COMMIT")]
         against: String,
         /// Require valid signatures on every commit.
@@ -107,7 +107,7 @@ pub enum Command {
         #[arg(long)]
         apply: bool,
     },
-    /// Import a rebase todo file as a read-only plan.
+    /// Read a rebase todo as a plan.
     ImportTodo {
         /// Todo-list file to import.
         #[arg(value_name = "TODO")]
@@ -116,7 +116,7 @@ pub enum Command {
         #[arg(long, required = true, value_name = "RANGE")]
         range: String,
     },
-    /// Import an hc rewrite entry using matching log output.
+    /// Import an hc rewrite with its matching log.
     ImportHc {
         /// hc rewrite JSON file.
         #[arg(value_name = "REWRITE")]
@@ -146,14 +146,14 @@ pub enum Command {
         #[arg(long)]
         independent: bool,
     },
-    /// Write shell completions to stdout.
+    /// Print shell completions.
     Completions {
         /// Shell to complete commands for.
         shell: String,
     },
-    /// Write the root manual page to stdout.
+    /// Print the manual page.
     Man,
-    /// Resolve a Jujutsu change ID to its Git commit.
+    /// Find the Git commit for a Jujutsu change.
     ResolveJj {
         /// Change ID or unique prefix.
         #[arg(value_name = "CHANGE")]
@@ -171,28 +171,28 @@ pub enum Command {
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// Print a Jujutsu split script for a checked plan.
+    /// Print a checked plan as a Jujutsu script.
     ExportJj {
-        /// Plan file to export.
+        /// Plan file.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
-        /// Path to the Jujutsu executable.
+        /// Jujutsu executable.
         #[arg(long, default_value = "jj", value_name = "PATH")]
         jj_command: PathBuf,
     },
-    /// List hunks in changed text files the tool can read.
+    /// List hunks in supported text changes.
     Hunks {
         /// Commit or range.
         #[arg(value_name = "COMMIT|RANGE")]
         commit: String,
     },
-    /// Show the order required by a plan's dependencies.
+    /// Show units in dependency order.
     Order {
         /// Plan file.
         #[arg(value_name = "PLAN")]
         plan: PathBuf,
     },
-    /// Show diff stats for each plan unit.
+    /// Show diff stats per unit.
     Explain {
         /// Plan file.
         #[arg(value_name = "PLAN")]
@@ -229,7 +229,7 @@ pub struct Cli {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value = "human")]
     pub format: Format,
-    /// Explain a finding or error code without opening a repository.
+    /// Explain a code outside a repository.
     #[arg(long, global = true, value_name = "CODE")]
     pub explain: Option<String>,
     /// Command.
