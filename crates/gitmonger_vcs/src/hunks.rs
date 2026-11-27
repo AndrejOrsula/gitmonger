@@ -592,7 +592,9 @@ mod tests {
     }
 
     #[test]
-    fn repeated_line_catalogue_keeps_saved_v1_hunk_boundaries() {
+    fn repeated_line_catalogue_has_fixed_slider_placement() {
+        // The engine slides the deletion to the first of the repeated lines;
+        // `git diff --histogram` shows it on the last. Both are valid edits.
         let hunks = text_hunks(b"a\nb\nb\n".to_vec(), b"c\na\na\nb\n".to_vec())
             .expect("catalogue for repeated lines");
         let addresses: Vec<_> = hunks
@@ -604,7 +606,7 @@ mod tests {
             addresses,
             [
                 ("@@ -0,0 +1,2 @@", "bf7687c8"),
-                ("@@ -3 +4,0 @@", "f230b7d7")
+                ("@@ -2 +3,0 @@", "f230b7d7")
             ]
         );
     }

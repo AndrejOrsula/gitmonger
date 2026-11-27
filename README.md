@@ -9,7 +9,7 @@ Split a commit into focused, reviewable commits. Each new commit is checked and 
 Requires Rust 1.95+, Git and a C compiler.
 
 ```sh
-cargo install --locked --path crates/gitmonger_cli
+cargo install --locked gitmonger_cli
 ```
 
 ## Usage

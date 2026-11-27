@@ -208,5 +208,5 @@ fn canonical_long_subsets_preserve_shuffled_hunk_order() {
             sequences += 1;
         }
     }
-    assert_eq!(sequences, 35_768);
+    assert_eq!(sequences, 35_760);
 }

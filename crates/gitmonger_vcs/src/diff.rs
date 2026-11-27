@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use gix_imara_diff::{Algorithm, Diff, Hunk, InternedInput, sources::byte_lines};
+use gix::diff::blob::{Algorithm, Diff, Hunk, InternedInput, sources::byte_lines};
 use thiserror::Error;
 
 use crate::limits::{MAX_INSPECT_OBJECT_BYTES, MAX_TEXT_DIFF_SIDE_BYTES};
@@ -206,7 +206,7 @@ pub fn line_count(bytes: &[u8]) -> usize {
 pub(crate) fn line_similarity(
     before: &[u8],
     after: &[u8],
-    algorithm: gix::diff::blob::Algorithm,
+    algorithm: Algorithm,
 ) -> Result<f32, String> {
     let longest = before.len().max(after.len());
     if longest > usize::try_from(MAX_INSPECT_OBJECT_BYTES).unwrap_or(usize::MAX) {
@@ -215,11 +215,6 @@ pub(crate) fn line_similarity(
         ));
     }
 
-    let algorithm = match algorithm {
-        gix::diff::blob::Algorithm::Histogram => Algorithm::Histogram,
-        gix::diff::blob::Algorithm::Myers => Algorithm::Myers,
-        gix::diff::blob::Algorithm::MyersMinimal => Algorithm::MyersMinimal,
-    };
     let input = InternedInput::new(byte_lines(before), byte_lines(after));
     let diff = Diff::compute(algorithm, &input);
     // Line tokens partition the original bytes. At this size every token
@@ -240,7 +235,7 @@ pub(crate) fn line_similarity(
 #[cfg(test)]
 mod tests {
     use super::{
-        DiffError, MAX_INSPECT_OBJECT_BYTES, line_count, line_edits, line_similarity,
+        Algorithm, DiffError, MAX_INSPECT_OBJECT_BYTES, line_count, line_edits, line_similarity,
         spans_overlap, validate_line_counts,
     };
 
@@ -307,9 +302,9 @@ mod tests {
         let before = b"x\nlong-line\n";
         let after = b"x\nnew\n";
         for algorithm in [
-            gix::diff::blob::Algorithm::Histogram,
-            gix::diff::blob::Algorithm::Myers,
-            gix::diff::blob::Algorithm::MyersMinimal,
+            Algorithm::Histogram,
+            Algorithm::Myers,
+            Algorithm::MyersMinimal,
         ] {
             assert_eq!(
                 line_similarity(before, after, algorithm),
@@ -323,7 +318,7 @@ mod tests {
         let before = b"item01-xyz\nitem02-xyz\nitem03-xyz\nitem04-xyz\nitem05-xyz\nitem06-xyz\nitem07-xyz\nitem08-xyz\n";
         let after = b"item08-xyz\nitem07-xyz\nitem06-xyz\nitem05-xyz\nitem04-xyz\nitem03-xyz\nitem02-xyz\nitem01-xyz\n";
         assert_eq!(
-            line_similarity(before, after, gix::diff::blob::Algorithm::Histogram),
+            line_similarity(before, after, Algorithm::Histogram),
             Ok(1.0f32 / 8.0f32)
         );
     }
@@ -332,7 +327,7 @@ mod tests {
     fn v1_similarity_refuses_oversized_sides_before_diffing() {
         let length = usize::try_from(MAX_INSPECT_OBJECT_BYTES + 1).expect("fixture size");
         let oversized = vec![b'x'; length];
-        let algorithm = gix::diff::blob::Algorithm::Histogram;
+        let algorithm = Algorithm::Histogram;
         assert!(line_similarity(&oversized, b"", algorithm).is_err());
         assert!(line_similarity(b"", &oversized, algorithm).is_err());
     }
@@ -341,7 +336,7 @@ mod tests {
     fn v1_similarity_accepts_inspection_limit_on_either_side() {
         let length = usize::try_from(MAX_INSPECT_OBJECT_BYTES).expect("fixture size");
         let at_limit = vec![b'x'; length];
-        let algorithm = gix::diff::blob::Algorithm::Histogram;
+        let algorithm = Algorithm::Histogram;
 
         assert_eq!(line_similarity(&at_limit, &at_limit, algorithm), Ok(1.0));
         assert_eq!(line_similarity(b"", &at_limit, algorithm), Ok(0.0));

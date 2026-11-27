@@ -12,26 +12,22 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "Apache-2.0 OR MIT"
-# Registry publication remains disabled for this workspace.
-publish = false
+repository = "https://github.com/AndrejOrsula/gitmonger"
 
 [workspace.dependencies]
-gitmonger = { path = "crates/gitmonger", version = "0.2.0" }
-gitmonger_core = { path = "crates/gitmonger_core", version = "0.2.0" }
-gitmonger_fixtures = { path = "crates/gitmonger_fixtures", version = "0.2.0" }
-gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.2.0" }
-gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.2.0" }
-gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.2.0" }
+gitmonger = { path = "crates/gitmonger", version = "0.3.0" }
+gitmonger_core = { path = "crates/gitmonger_core", version = "0.3.0" }
+gitmonger_fixtures = { path = "crates/gitmonger_fixtures" }
+gitmonger_lang = { path = "crates/gitmonger_lang", version = "0.3.0" }
+gitmonger_plan = { path = "crates/gitmonger_plan", version = "0.3.0" }
+gitmonger_vcs = { path = "crates/gitmonger_vcs", version = "0.3.0" }
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "=4.6.12"
 clap_mangen = "=0.3.4"
-# Saved v1 hunk addresses and rename scores use 0.3.1. The upstream Git
-# source lets Cargo resolve it alongside the newer release required by gix.
-gix-imara-diff = { version = "=0.3.1", git = "https://github.com/GitoxideLabs/gitoxide", rev = "0115e902fd0334b8f370766993eb17babed3157f" }
 gix-fs = "1.0"
 gix = { version = "0.91", default-features = false, features = [
     "auto-chain-error", "blame", "interrupt", "max-performance", "notes",

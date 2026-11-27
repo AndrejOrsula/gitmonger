@@ -8,8 +8,12 @@ Under [SemVer](https://semver.org/spec/v2.0.0.html), minor releases before 1.0.0
 
 ## Unreleased
 
+## 0.3.0 - 2026-11-27
+
 ### Changed
 
+- Published on crates.io. Install the CLI with `cargo install --locked gitmonger_cli`.
+- **Breaking** — Line diffs use the `gix-imara-diff` release that `gix` 0.91 uses. Index selectors saved with 0.2.0 can fail with `hunk.stale`; list current hunks with `gitmonger hunks` and update them.
 - Pruning keeps the newest undoable backup/run pairs per branch, even when a newer pair has mismatched trees.
 - New Git plans default to brief, signed commits with `Signed-off-by`. See [message defaults](docs/commands.md#generated-commit-messages).
 - Requires Rust 1.95.0+. Uses `clap_complete` 4.6.12, `clap_mangen` 0.3.4 and `toml` 1.2.

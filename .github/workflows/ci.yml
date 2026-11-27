@@ -80,7 +80,7 @@ jobs:
           test -s "$archive_dir/LICENSE-APACHE"
           test -s "$archive_dir/Cargo.toml"
           test -s "$archive_dir/Cargo.lock"
-          (cd "$archive_dir" && cargo metadata --format-version 1 --locked --offline > /dev/null)
+          (cd "$archive_dir" && cargo metadata --format-version 1 --locked > /dev/null)
       - name: Dependency checks
         env:
           VERSION: 0.22.1
