@@ -1,7 +1,10 @@
 //! Validate plans against snapshots and report findings and path coverage.
 //! Repository checks read hunk data without changing Git.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -780,9 +783,54 @@ fn check_unit_message(
     findings: &mut Vec<Finding>,
 ) {
     let message = unit.message.as_str();
+    check_message_parts(
+        policy,
+        message,
+        unit.body.as_deref(),
+        unit_number,
+        inherited_trailers,
+        findings,
+    );
+}
+
+fn check_message_parts(
+    policy: &Policy,
+    message: &str,
+    configured_body: Option<&str>,
+    unit_number: usize,
+    inherited_trailers: &[String],
+    findings: &mut Vec<Finding>,
+) {
     let (subject, message_body) = split_subject_body(message);
     let subject = subject.trim_end_matches('\r');
-    if message.contains('\n') || message.contains('\r') {
+    check_subject_message(policy, message, subject, unit_number, findings);
+    let body = compose_message_body(message_body, configured_body);
+    let trailer_block = final_trailer_block(&body);
+    check_message_body(
+        policy,
+        &body,
+        &trailer_block,
+        unit_number,
+        inherited_trailers,
+        findings,
+    );
+    check_style(policy.style, subject, unit_number, findings);
+    check_trailers(policy, &trailer_block, unit_number, findings);
+}
+
+fn check_subject_message(
+    policy: &Policy,
+    message: &str,
+    subject: &str,
+    unit_number: usize,
+    findings: &mut Vec<Finding>,
+) {
+    let invalid = message.chars().any(|character| {
+        character == '\n'
+            || character == '\r'
+            || (policy.subject_only && is_rendered_line_break_or_control(character))
+    }) || (policy.subject_only && subject.trim().is_empty());
+    if invalid {
         findings.push(finding(
             "message.multiline",
             Severity::Error,
@@ -791,29 +839,202 @@ fn check_unit_message(
             "unit message must contain one subject line",
         ));
     }
-    if policy.subject_max > 0 && subject.chars().count() > policy.subject_max {
+    check_subject_limit(policy, subject, unit_number, findings);
+}
+
+fn compose_message_body<'a>(
+    message_body: &'a str,
+    configured_body: Option<&'a str>,
+) -> Cow<'a, str> {
+    match (message_body.is_empty(), configured_body) {
+        (true, Some(body)) => Cow::Borrowed(body),
+        (true, None) => Cow::Borrowed(""),
+        (false, None) => Cow::Borrowed(message_body),
+        (false, Some(body)) => Cow::Owned(format!("{message_body}\n{body}")),
+    }
+}
+
+fn check_message_body(
+    policy: &Policy,
+    body: &str,
+    trailer_block: &[&str],
+    unit_number: usize,
+    inherited_trailers: &[String],
+    findings: &mut Vec<Finding>,
+) {
+    if policy.subject_only {
+        if !trailer_only_body(body, trailer_block) {
+            findings.push(finding(
+                "policy.subject_only",
+                Severity::Error,
+                None,
+                Some(unit_number),
+                "body must contain only standard Git trailers",
+            ));
+        }
+        if has_duplicate_signoff(trailer_block) {
+            findings.push(finding(
+                "policy.subject_only",
+                Severity::Error,
+                None,
+                Some(unit_number),
+                "body contains repeated Signed-off-by trailers",
+            ));
+        }
+    } else {
+        check_body_wrap(
+            policy.body_wrap,
+            body,
+            unit_number,
+            inherited_trailers,
+            findings,
+        );
+    }
+}
+
+/// Check a raw commit message against message-policy rules.
+///
+/// When `policy.subject_only` is enabled, the message must have one visible
+/// subject line and no body prose. Any trailers must form a final block after
+/// a blank line.
+/// `required_signoff` requires exactly one matching, uncontinued operator
+/// trailer; distinct other signatories may remain.
+#[must_use]
+pub fn check_commit_message(
+    policy: &Policy,
+    message: &str,
+    unit_number: usize,
+    required_signoff: Option<&str>,
+) -> Vec<Finding> {
+    let (subject, body) = split_subject_body(message);
+    let mut findings = Vec::new();
+    if policy.subject_only && !body.is_empty() && !body.starts_with('\n') {
+        findings.push(finding(
+            "message.multiline",
+            Severity::Error,
+            None,
+            Some(unit_number),
+            "commit body must follow a blank line after the subject",
+        ));
+    }
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    check_message_parts(policy, subject, Some(body), unit_number, &[], &mut findings);
+    findings.extend(raw_signoff_finding(message, required_signoff, unit_number));
+    findings
+}
+
+pub(crate) fn check_commit_subject_and_signoff(
+    policy: &Policy,
+    message: &str,
+    unit_number: usize,
+    required_signoff: Option<&str>,
+) -> Vec<Finding> {
+    if policy.subject_only {
+        return check_commit_message(policy, message, unit_number, required_signoff);
+    }
+
+    let (subject, _) = split_subject_body(message);
+    let subject = subject.trim_end_matches('\r');
+    let mut findings = Vec::new();
+    check_subject_limit(policy, subject, unit_number, &mut findings);
+    findings.extend(raw_signoff_finding(message, required_signoff, unit_number));
+    findings
+}
+
+fn raw_signoff_finding(
+    message: &str,
+    required_signoff: Option<&str>,
+    unit: usize,
+) -> Option<Finding> {
+    let expected = required_signoff?;
+    let mut remaining = message;
+    while let Some((line, rest)) = remaining.split_once('\n') {
+        if line.trim_matches([' ', '\t', '\r']).is_empty() {
+            return check_operator_signoff(rest, expected, unit);
+        }
+        remaining = rest;
+    }
+    check_operator_signoff("", expected, unit)
+}
+
+fn check_subject_limit(
+    policy: &Policy,
+    subject: &str,
+    unit_number: usize,
+    findings: &mut Vec<Finding>,
+) {
+    let length = subject.chars().count();
+    if policy.subject_max > 0 && length > policy.subject_max {
         findings.push(finding(
             "message.subject_too_long",
             Severity::Error,
             None,
             Some(unit_number),
             format!(
-                "subject is {} Unicode scalar values; maximum is {}",
-                subject.chars().count(),
+                "subject is {length} Unicode scalar values; maximum is {}",
                 policy.subject_max
             ),
         ));
     }
-    let body = combine_body(message_body, unit.body.as_deref());
-    check_body_wrap(
-        policy.body_wrap,
-        &body,
-        unit_number,
-        inherited_trailers,
-        findings,
-    );
-    check_style(policy.style, subject, unit_number, findings);
-    check_trailers(policy, &body, unit_number, findings);
+}
+
+pub(crate) fn check_operator_signoff(
+    body: &str,
+    expected: &str,
+    unit_number: usize,
+) -> Option<Finding> {
+    let block = final_trailer_block(body);
+    let mut matching = 0;
+    let mut continued = false;
+    for (index, line) in block.iter().enumerate() {
+        if line.split_once(':').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("Signed-off-by") && value.trim() == expected
+        }) {
+            matching += 1;
+            continued |= block
+                .get(index + 1)
+                .is_some_and(|next| is_trailer_continuation(next));
+        }
+    }
+    (matching != 1 || continued).then(|| {
+        finding(
+            "policy.missing_trailer",
+            Severity::Error,
+            None,
+            Some(unit_number),
+            format!(
+                "commit must have exactly one uncontinued Signed-off-by trailer for {expected}"
+            ),
+        )
+    })
+}
+
+fn has_duplicate_signoff(block: &[&str]) -> bool {
+    let mut found = BTreeSet::new();
+    block.iter().any(|line| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case("Signed-off-by") && !found.insert(value.trim())
+        })
+    })
+}
+
+fn is_rendered_line_break_or_control(character: char) -> bool {
+    character.is_control() || matches!(character, '\u{2028}' | '\u{2029}')
+}
+
+fn trailer_only_body(body: &str, block: &[&str]) -> bool {
+    if body.chars().any(|character| {
+        character != '\n' && character != '\t' && is_rendered_line_break_or_control(character)
+    }) {
+        return false;
+    }
+    if body.chars().all(|character| character == '\n') {
+        return true;
+    }
+    if block.is_empty() {
+        return false;
+    }
+    body.trim_matches('\n').lines().eq(block.iter().copied())
 }
 
 fn check_body_wrap(
@@ -877,9 +1098,15 @@ fn check_style(
     }
 }
 
-fn check_trailers(policy: &Policy, body: &str, unit_number: usize, findings: &mut Vec<Finding>) {
-    let trailer_names = parse_final_trailers(body)
+fn check_trailers(
+    policy: &Policy,
+    block: &[&str],
+    unit_number: usize,
+    findings: &mut Vec<Finding>,
+) {
+    let trailer_names = block
         .iter()
+        .filter_map(|line| trailer_key(line))
         .map(|trailer| trailer.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     let required_names = policy
@@ -901,7 +1128,7 @@ fn check_trailers(policy: &Policy, body: &str, unit_number: usize, findings: &mu
     }
     for denied in &policy.deny_trailers {
         let denied = trailer_name(denied);
-        if !denied.is_empty() && trailer_names.contains(&denied) {
+        if trailer_names.contains(&denied) {
             findings.push(finding(
                 "policy.forbidden_trailer",
                 Severity::Error,
@@ -947,20 +1174,6 @@ fn split_subject_body(message: &str) -> (&str, &str) {
     }
 }
 
-fn combine_body(message_body: &str, configured_body: Option<&str>) -> String {
-    match (message_body.is_empty(), configured_body) {
-        (true, None) => String::new(),
-        (true, Some(body)) => body.to_owned(),
-        (false, None) => message_body.to_owned(),
-        (false, Some(body)) => {
-            let mut combined = message_body.to_owned();
-            combined.push('\n');
-            combined.push_str(body);
-            combined
-        }
-    }
-}
-
 fn trailer_name(value: &str) -> String {
     value
         .split_once(':')
@@ -981,6 +1194,7 @@ fn trailer_key(line: &str) -> Option<String> {
     Some(key.to_ascii_lowercase())
 }
 
+#[cfg(test)]
 fn parse_final_trailers(body: &str) -> Vec<String> {
     final_trailer_block(body)
         .iter()
@@ -1515,6 +1729,292 @@ mod tests {
                 .findings
                 .iter()
                 .any(|finding| finding.code == "policy.contradiction")
+        );
+    }
+
+    #[test]
+    fn strict_subject_only_rejects_body_prose_but_allows_trailers() {
+        let mut input = plan(vec![unit(&["a"])]);
+        input.policy.subject_only = true;
+        input.units[0].body = Some("Explain the implementation.".to_owned());
+        let report = check(&input, &snapshot(&["a"]));
+        assert!(
+            report.findings.iter().any(|finding| {
+                finding.code == "policy.subject_only" && finding.unit == Some(1)
+            })
+        );
+
+        let long_signoff = "Signed-off-by: Very Long Runner Identity With Additional Labels <this-address-is-intentionally-longer-than-eighty-characters@example.com>";
+        assert!(long_signoff.chars().count() > 80);
+        input.units[0].body = Some(
+            concat!(
+                "Co-Authored-By: A <a@example.com>\n",
+                "Split-from: abc123\n",
+                "Signed-off-by: Very Long Runner Identity With Additional Labels <this-address-is-intentionally-longer-than-eighty-characters@example.com>"
+            )
+            .to_owned(),
+        );
+        let report = check(&input, &snapshot(&["a"]));
+        assert!(
+            !report.findings.iter().any(|finding| {
+                finding.code == "policy.subject_only" || finding.code == "message.body_wrap"
+            }),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn strict_subject_only_rejects_embedded_line_separators_and_controls() {
+        for message in [
+            "subject\nextra",
+            "subject\rextra",
+            "subject\u{0085}extra",
+            "subject\u{2028}extra",
+            "subject\u{2029}extra",
+            "subject\u{0001}extra",
+        ] {
+            let mut input = plan(vec![unit(&["a"])]);
+            input.policy.subject_only = true;
+            input.units[0].message = message.to_owned();
+            let report = check(&input, &snapshot(&["a"]));
+            assert!(
+                report.findings.iter().any(|finding| {
+                    finding.code == "message.multiline" && finding.unit == Some(1)
+                }),
+                "message {message:?}: {:?}",
+                report.findings
+            );
+        }
+
+        for subject in ["", "   ", "\t"] {
+            let mut input = plan(vec![unit(&["a"])]);
+            input.policy.subject_only = true;
+            input.units[0].message = subject.to_owned();
+            let report = check(&input, &snapshot(&["a"]));
+            assert!(
+                report.findings.iter().any(|finding| {
+                    finding.code == "message.multiline" && finding.unit == Some(1)
+                }),
+                "subject {subject:?}: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn strict_raw_message_checks_separator_and_trailers_without_signoff() {
+        let policy = Policy {
+            subject_only: true,
+            ..Policy::default()
+        };
+        for message in ["Subject", "Subject\n", "Subject\n\n"] {
+            assert!(
+                super::check_commit_message(&policy, message, 7, None).is_empty(),
+                "message {message:?}"
+            );
+        }
+
+        let malformed =
+            super::check_commit_message(&policy, "Subject\nReviewed-by: Reviewer", 7, None);
+        assert!(
+            malformed
+                .iter()
+                .any(|finding| { finding.code == "message.multiline" && finding.unit == Some(7) })
+        );
+
+        let trailer_policy = Policy {
+            subject_only: true,
+            require_trailers: vec!["Reviewed-by".to_owned()],
+            deny_trailers: vec!["Split-from".to_owned()],
+            ..Policy::default()
+        };
+        let valid = concat!(
+            "Subject\n\n",
+            "Reviewed-by: Reviewer\n",
+            "\tadditional context"
+        );
+        assert_eq!(
+            super::check_commit_message(&trailer_policy, valid, 7, None),
+            Vec::<Finding>::new()
+        );
+
+        let missing_required =
+            super::check_commit_message(&trailer_policy, "Subject\n\nAcked-by: Reviewer", 7, None);
+        assert!(missing_required.iter().any(|finding| {
+            finding.code == "policy.missing_trailer"
+                && finding.unit == Some(7)
+                && finding.message == "required trailer reviewed-by is missing"
+        }));
+
+        let forbidden = super::check_commit_message(
+            &trailer_policy,
+            "Subject\n\nReviewed-by: Reviewer\nSplit-from: abc123",
+            7,
+            None,
+        );
+        assert!(forbidden.iter().any(|finding| {
+            finding.code == "policy.forbidden_trailer"
+                && finding.unit == Some(7)
+                && finding.message == "forbidden trailer split-from is present"
+        }));
+
+        let empty_required = Policy {
+            subject_only: true,
+            require_trailers: vec![String::new()],
+            ..Policy::default()
+        };
+        assert_eq!(
+            super::check_commit_message(&empty_required, "Subject", 7, None),
+            Vec::<Finding>::new()
+        );
+
+        let control = super::check_commit_message(
+            &policy,
+            "Subject\n\nReviewed-by: Review\u{2028}er",
+            7,
+            None,
+        );
+        assert!(
+            control.iter().any(|finding| {
+                finding.code == "policy.subject_only" && finding.unit == Some(7)
+            })
+        );
+    }
+
+    #[test]
+    fn strict_signoff_requires_one_operator_trailer_and_preserves_other_signers() {
+        let policy = Policy::brief_signed();
+        let message = concat!(
+            "Add behavior\n\n",
+            "Co-Authored-By: Coauthor <coauthor@example.test>\n",
+            "Signed-off-by: Other <other@example.test>\n",
+            "Signed-off-by: Runner <runner@example.test>"
+        );
+        assert_eq!(
+            super::check_commit_message(&policy, message, 1, Some("Runner <runner@example.test>")),
+            Vec::<Finding>::new()
+        );
+
+        let duplicate = message.replace(
+            "Signed-off-by: Runner <runner@example.test>",
+            concat!(
+                "Signed-off-by: Runner <runner@example.test>\n",
+                "Signed-off-by: Runner <runner@example.test>"
+            ),
+        );
+        assert!(
+            super::check_commit_message(
+                &policy,
+                &duplicate,
+                1,
+                Some("Runner <runner@example.test>"),
+            )
+            .iter()
+            .any(|finding| finding.code == "policy.subject_only")
+        );
+
+        assert!(
+            super::check_commit_message(
+                &policy,
+                message,
+                1,
+                Some("Different <different@example.test>"),
+            )
+            .iter()
+            .any(|finding| finding.code == "policy.missing_trailer")
+        );
+
+        for malformed in [
+            "Add behavior\nSigned-off-by: Runner <runner@example.test>",
+            "Add behavior\rSigned-off-by: Runner <runner@example.test>",
+            "Add behavior\n\nSigned-off-by: Runner <runner@example.test>\n\tcontinued",
+        ] {
+            assert!(
+                !super::check_commit_message(
+                    &policy,
+                    malformed,
+                    1,
+                    Some("Runner <runner@example.test>"),
+                )
+                .is_empty(),
+                "message {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_strict_raw_signoff_requires_git_trailer_separator() {
+        let policy = Policy {
+            signoff: true,
+            ..Policy::default()
+        };
+        let expected = "Runner <runner@example.test>";
+        let malformed = format!("feat: change\nSigned-off-by: {expected}\n\n");
+        assert!(
+            super::check_commit_subject_and_signoff(&policy, &malformed, 1, Some(expected),)
+                .iter()
+                .any(|finding| finding.code == "policy.missing_trailer")
+        );
+
+        for separator in ["\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n", "\n \n", "\n\t\n"] {
+            let valid = format!("feat: change{separator}Signed-off-by: {expected}\n");
+            assert!(
+                super::check_commit_subject_and_signoff(&policy, &valid, 1, Some(expected))
+                    .is_empty(),
+                "{separator:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_policy_keeps_body_wrapping_behavior() {
+        let mut input = plan(vec![unit(&["a"])]);
+        input.policy.body_wrap = 8;
+        input.units[0].body = Some("this prose is long".to_owned());
+        let report = check(&input, &snapshot(&["a"]));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.code == "message.body_wrap" })
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.code == "policy.subject_only" })
+        );
+    }
+
+    #[test]
+    fn embedded_and_configured_bodies_are_checked_as_one_body() {
+        let mut input = plan(vec![unit(&["a"])]);
+        input.policy.body_wrap = 20;
+        input.policy.require_trailers = vec!["Reviewed-by".to_owned()];
+        input.units[0].message =
+            "subject line\nembedded body fragment is definitely long".to_owned();
+        input.units[0].body =
+            Some("configured body fragment is also long\n\nReviewed-by: Reviewer".to_owned());
+
+        let report = check(&input, &snapshot(&["a"]));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| { finding.code == "message.multiline" && finding.unit == Some(1) })
+        );
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "message.body_wrap" && finding.message.starts_with("body line 1 ")
+        }));
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "message.body_wrap" && finding.message.starts_with("body line 2 ")
+        }));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|finding| { finding.code == "policy.missing_trailer" })
         );
     }
 

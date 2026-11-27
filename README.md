@@ -1,7 +1,7 @@
 # gitmonger
 
 Split a commit or range into reviewable commits. Gitmonger checks the final
-tree before updating your branch.
+tree before updating your branch. New Git plans default to [signed commits with a brief one-line subject and your sign-off](docs/commands.md#generated-commit-messages).
 
 ## Install
 

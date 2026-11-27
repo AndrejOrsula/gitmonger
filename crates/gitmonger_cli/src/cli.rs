@@ -220,7 +220,11 @@ pub enum Command {
 
 /// Parsed command-line arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Parser)]
-#[command(name = "gitmonger", version, about = "Split commits for review")]
+#[command(
+    name = "gitmonger",
+    version,
+    about = "Split commits for review. New plans use one-line subjects up to 50 characters, your Git signing key and Signed-off-by (git commit -S -s). Override in [policy]."
+)]
 pub struct Cli {
     /// Output format.
     #[arg(long, global = true, value_enum, default_value = "human")]
@@ -231,6 +235,23 @@ pub struct Cli {
     /// Command.
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+#[cfg(test)]
+mod help_tests {
+    use clap::CommandFactory;
+
+    use super::Cli;
+
+    #[test]
+    fn normal_help_explains_native_plan_policy_defaults() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("Git signing key"));
+        assert!(help.contains("Signed-off-by"));
+        assert!(help.contains("git commit -S -s"));
+        assert!(help.contains("one-line subjects up to 50 characters"));
+        assert!(help.contains("[policy]"));
+    }
 }
 
 #[cfg(test)]

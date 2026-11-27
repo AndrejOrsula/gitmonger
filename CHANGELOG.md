@@ -7,6 +7,8 @@ user-visible changes under [Unreleased](#unreleased), newest first.
 
 ### Changed
 
+- Native Git plans now default to brief, signed messages with operator sign-off.
+  See [message defaults](docs/commands.md#generated-commit-messages).
 - Builds require Rust 1.95.0 or later. Shell completions use
   `clap_complete` 4.6.12, manuals use `clap_mangen` 0.3.4, and TOML plans and
   configuration use `toml` 1.2.

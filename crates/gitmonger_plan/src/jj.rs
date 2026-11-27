@@ -96,7 +96,10 @@ pub enum JjError {
     #[error(transparent)]
     Repository(#[from] GitError),
     /// A plan field has no faithful representation in the print-only script.
-    #[error("jj script does not support {field}")]
+    #[error(
+        "jj script does not support {field}{hint}",
+        hint = unsupported_hint(.field)
+    )]
     Unsupported {
         /// Plan field or feature that was rejected.
         field: &'static str,
@@ -473,7 +476,7 @@ fn validate_policy(plan: &Plan) -> Result<(), JjError> {
         });
     }
     let policy = &plan.policy;
-    if policy.sign.is_some() {
+    if policy.sign == Some(true) {
         return Err(JjError::Unsupported {
             field: "policy.sign",
         });
@@ -499,6 +502,15 @@ fn validate_policy(plan: &Plan) -> Result<(), JjError> {
         });
     }
     Ok(())
+}
+
+fn unsupported_hint(field: &str) -> &'static str {
+    match field {
+        "policy.sign" | "policy.signoff" => {
+            "; use native `apply` for signed commits, or explicitly set `policy.sign = false` and `policy.signoff = false` for unsigned export"
+        }
+        _ => "",
+    }
 }
 
 fn validate_plan_data(plan: &Plan) -> Result<(), JjError> {

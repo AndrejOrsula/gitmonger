@@ -163,17 +163,105 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_metadata_is_rejected_before_jj_process() {
+    fn signed_metadata_is_refused_with_an_unsigned_export_path() {
         let (repository, target) = repository();
-        let (_directory, executable) = fake_jj("not used\n");
+        let (_directory, executable) = fake_jj(&format!("jjchange {target}\\n"));
         let mut plan = plan(&target);
-        plan.policy.sign = Some(false);
+        plan.policy.sign = Some(true);
 
         let error = jj::script(repository.path(), &plan, &executable).expect_err("sign policy");
         assert!(matches!(
-            error,
+            &error,
             JjError::Unsupported {
                 field: "policy.sign"
+            }
+        ));
+        assert!(
+            error
+                .to_string()
+                .contains("native `apply` for signed commits")
+        );
+        assert!(error.to_string().contains("`policy.sign = false`"));
+
+        plan.policy.sign = Some(false);
+        let report = jj::script(repository.path(), &plan, &executable)
+            .expect("explicit unsigned legacy export");
+        assert_eq!(report.units, 2);
+
+        plan.policy.signoff = true;
+        let error = jj::script(repository.path(), &plan, &executable)
+            .expect_err("signoff cannot be silently dropped");
+        assert!(matches!(
+            error,
+            JjError::Unsupported {
+                field: "policy.signoff"
+            }
+        ));
+    }
+
+    #[test]
+    fn timestamps_and_schedule_are_rejected_for_jj_export() {
+        let (repository, target) = repository();
+        let (_directory, executable) = fake_jj(&format!("jjchange {target}\\n"));
+        let mut plan = plan(&target);
+
+        plan.meta.timestamps = Timestamps::Now;
+        let error = jj::script(repository.path(), &plan, &executable)
+            .expect_err("generated timestamps cannot be exported");
+        assert!(matches!(
+            error,
+            JjError::Unsupported {
+                field: "meta.timestamps"
+            }
+        ));
+
+        plan.meta.timestamps = Timestamps::Preserve;
+        plan.meta.schedule = Some("timestamps.txt".into());
+        let error = jj::script(repository.path(), &plan, &executable)
+            .expect_err("timestamp schedule cannot be exported");
+        assert!(matches!(
+            error,
+            JjError::Unsupported {
+                field: "meta.schedule"
+            }
+        ));
+    }
+
+    #[test]
+    fn unsupported_signer_gate_and_author_are_rejected_for_jj_export() {
+        let (repository, target) = repository();
+        let (_directory, executable) = fake_jj(&format!("jjchange {target}\\n"));
+        let mut plan = plan(&target);
+
+        plan.policy.signer = gitmonger_core::Signer::Git;
+        let error = jj::script(repository.path(), &plan, &executable)
+            .expect_err("Git signing is not applied by jj export");
+        assert!(matches!(
+            error,
+            JjError::Unsupported {
+                field: "policy.signer"
+            }
+        ));
+
+        plan.policy.signer = gitmonger_core::Signer::Gix;
+        plan.policy.gate = vec!["cargo".into(), "test".into()];
+        let error = jj::script(repository.path(), &plan, &executable)
+            .expect_err("Gitmonger gates are not applied by jj export");
+        assert!(matches!(
+            error,
+            JjError::Unsupported {
+                field: "policy.gate"
+            }
+        ));
+
+        plan.policy.gate.clear();
+        plan.policy.author = Some("Example <example@example.com>".into());
+        let error = jj::script(repository.path(), &plan, &executable)
+            .expect_err("author policy is not applied by jj export");
+        assert!(matches!(
+            error,
+            JjError::Unsupported {
+                field: "policy.author"
             }
         ));
     }

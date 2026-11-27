@@ -556,10 +556,7 @@ impl Ord for OidText<'_> {
 }
 
 fn default_message(style: MessageStyle, path: &str) -> String {
-    match style {
-        MessageStyle::Conventional => format!("chore: update {path}"),
-        MessageStyle::None | MessageStyle::Imperative => format!("Update {path}"),
-    }
+    crate::directory::update_subject(style, path, "file")
 }
 
 fn join_shared_origins(
@@ -763,10 +760,10 @@ fn resource(code: &'static str, message: impl Into<String>) -> ChurnError {
 mod tests {
     use std::error::Error as StdError;
 
-    use gitmonger_core::{Meta, Plan, Policy, Timestamps, Unit};
+    use gitmonger_core::{MessageStyle, Meta, Plan, Policy, Timestamps, Unit};
     use gitmonger_fixtures::GitRepository;
 
-    use super::{churn, seed_messages};
+    use super::{churn, default_message, seed_messages};
 
     #[test]
     fn oversized_cochange_pair_names_the_limit_it_exceeds() {
@@ -878,6 +875,18 @@ mod tests {
             "later seed message replaced the first message for a path",
         )?;
         Ok(())
+    }
+
+    #[test]
+    fn churn_default_subject_handles_long_unicode_and_controls() {
+        let long = "深".repeat(100);
+        let subject = default_message(MessageStyle::None, &long);
+        assert_eq!(subject, "Update file");
+
+        let subject = default_message(MessageStyle::Conventional, "dir/line\nbreak.txt");
+        assert!(subject.chars().count() <= 50, "{subject:?}");
+        assert!(!subject.chars().any(char::is_control), "{subject:?}");
+        assert_eq!(subject, "chore: update file");
     }
 
     #[test]

@@ -208,7 +208,13 @@ fn imported_messages_preserve_body_line_endings_and_parse_as_v1_toml() -> TestRe
         let mut changed = rewrite.clone();
         changed["rewrites"][0]["commits"][0]["message"] = Value::String(message.to_owned());
         let imported = import(&repository, &changed, &evidence)?;
-        assert!(imported.report.ok(), "{:?}", imported.report.findings);
+        assert!(
+            imported.report.findings.iter().any(|finding| {
+                finding.code == "policy.subject_only" && finding.unit == Some(1)
+            }),
+            "preserved prose must be an actionable repair finding: {:?}",
+            imported.report.findings
+        );
         assert_eq!(imported.plan.units[0].message, subject);
         assert_eq!(imported.plan.units[0].body.as_deref(), Some(body));
 
@@ -217,7 +223,24 @@ fn imported_messages_preserve_body_line_endings_and_parse_as_v1_toml() -> TestRe
             gitmonger_core::model::parse(&serialized, PlanFormat::Toml)?,
             imported.plan
         );
+
+        let mut intentional = imported.plan.clone();
+        intentional.policy.subject_only = false;
+        let opted_out = gitmonger_core::check_repository(repository.path(), &intentional)?;
+        assert!(opted_out.ok(), "{:?}", opted_out.findings);
     }
+
+    let long_subject = "x".repeat(gitmonger_core::Policy::BRIEF_SUBJECT_MAX + 1);
+    let mut changed = rewrite;
+    changed["rewrites"][0]["commits"][0]["message"] = Value::String(long_subject.clone());
+    let imported = import(&repository, &changed, &evidence)?;
+    assert_eq!(imported.plan.units[0].message, long_subject);
+    assert!(imported.plan.units[0].body.is_none());
+    assert!(
+        imported.report.findings.iter().any(|finding| {
+            finding.code == "message.subject_too_long" && finding.unit == Some(1)
+        })
+    );
     Ok(())
 }
 

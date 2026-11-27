@@ -6,7 +6,8 @@
 
 use std::path::Path;
 
-use gitmonger_vcs::{Error as InspectError, GitBackend};
+use gitmonger_core::{check::check_commit_message, model::Policy};
+use gitmonger_vcs::{Error as InspectError, GitBackend, RangeInput, RangeSource, Snapshot};
 use serde::Serialize;
 use thiserror::Error;
 
@@ -101,7 +102,9 @@ pub enum ForgeError {
         message: &'static str,
     },
     /// A source message contains a byte that POSIX shell syntax cannot carry.
-    #[error("source commit {oid:?} message contains NUL")]
+    #[error(
+        "source commit {oid:?} message is unsupported: NUL is not allowed; independent cherry-picks need a brief subject and only Git trailers (or use stacked mode)"
+    )]
     InvalidMessage {
         /// Source commit object id.
         oid: String,
@@ -169,31 +172,54 @@ pub fn forge(
             range: range.to_owned(),
         })?;
 
-    if !options.stack {
-        let authored_base = backend
-            .inspect(&options.base_branch, &snapshot.base)
-            .map_err(|error| ForgeError::BaseMismatch {
-                branch: options.base_branch.clone(),
-                expected: snapshot.base.clone(),
-                detail: error.to_string(),
-            })?;
-        if authored_base.target != snapshot.base {
-            return Err(ForgeError::BaseMismatch {
-                branch: options.base_branch.clone(),
-                expected: snapshot.base.clone(),
-                detail: format!("resolves to {}", authored_base.target),
-            });
-        }
-    }
+    validate_review_base(&backend, &snapshot, options)?;
+    let commands = render_review_units(range_input, &snapshot, options)?;
 
-    let commands_per_unit = if options.stack { 3 } else { 6 };
-    let command_count = range_input
-        .commits
-        .len()
-        .checked_mul(commands_per_unit)
-        .ok_or(ForgeError::Resources {
-            message: "command count overflow",
+    Ok(ForgeReport {
+        commands,
+        units: range_input.commits.len(),
+    })
+}
+
+fn validate_review_base(
+    backend: &GitBackend,
+    snapshot: &Snapshot,
+    options: &ForgeOptions,
+) -> Result<(), ForgeError> {
+    if options.stack {
+        return Ok(());
+    }
+    let authored_base = backend
+        .inspect(&options.base_branch, &snapshot.base)
+        .map_err(|error| ForgeError::BaseMismatch {
+            branch: options.base_branch.clone(),
+            expected: snapshot.base.clone(),
+            detail: error.to_string(),
         })?;
+    if authored_base.target != snapshot.base {
+        return Err(ForgeError::BaseMismatch {
+            branch: options.base_branch.clone(),
+            expected: snapshot.base.clone(),
+            detail: format!("resolves to {}", authored_base.target),
+        });
+    }
+    Ok(())
+}
+
+fn render_review_units(
+    range: &RangeInput,
+    snapshot: &Snapshot,
+    options: &ForgeOptions,
+) -> Result<Vec<ForgeCommand>, ForgeError> {
+    let commands_per_unit = if options.stack { 3 } else { 6 };
+    let command_count =
+        range
+            .commits
+            .len()
+            .checked_mul(commands_per_unit)
+            .ok_or(ForgeError::Resources {
+                message: "command count overflow",
+            })?;
     let mut commands = Vec::new();
     commands
         .try_reserve(command_count)
@@ -202,52 +228,82 @@ pub fn forge(
         })?;
     let mut rendered_text_bytes = 0_usize;
 
-    for (index, source) in range_input.commits.iter().enumerate() {
-        let unit = index.checked_add(1).ok_or(ForgeError::Resources {
-            message: "unit number overflow",
-        })?;
-        let branch = generated_branch(&options.branch_prefix, unit)?;
-        let review_base = if options.stack && index > 0 {
-            generated_branch(&options.branch_prefix, unit - 1)?
-        } else {
-            options.base_branch.clone()
-        };
-        let (subject, body) = split_message(&source.message);
-        if subject.contains('\0') || body.contains('\0') {
+    for (index, source) in range.commits.iter().enumerate() {
+        render_review_unit(
+            &mut commands,
+            &mut rendered_text_bytes,
+            options,
+            snapshot,
+            index,
+            source,
+        )?;
+    }
+
+    Ok(commands)
+}
+
+fn render_review_unit(
+    commands: &mut Vec<ForgeCommand>,
+    rendered_text_bytes: &mut usize,
+    options: &ForgeOptions,
+    snapshot: &Snapshot,
+    index: usize,
+    source: &RangeSource,
+) -> Result<(), ForgeError> {
+    let unit = index.checked_add(1).ok_or(ForgeError::Resources {
+        message: "unit number overflow",
+    })?;
+    let branch = generated_branch(&options.branch_prefix, unit)?;
+    let review_base = review_base(options, index, unit)?;
+    let (subject, body) = validate_source_message(options, source, unit)?;
+
+    if options.stack {
+        append_stack_commands(commands, rendered_text_bytes, options, &branch, &source.oid)?;
+    } else {
+        append_independent_commands(
+            commands,
+            rendered_text_bytes,
+            options,
+            &branch,
+            &snapshot.base,
+            &source.oid,
+        )?;
+    }
+    append_command(
+        commands,
+        rendered_text_bytes,
+        review_command(options.provider, &review_base, &branch, subject, body),
+    )
+}
+
+fn review_base(options: &ForgeOptions, index: usize, unit: usize) -> Result<String, ForgeError> {
+    if options.stack && index > 0 {
+        generated_branch(&options.branch_prefix, unit - 1)
+    } else {
+        Ok(options.base_branch.clone())
+    }
+}
+
+fn validate_source_message<'a>(
+    options: &ForgeOptions,
+    source: &'a RangeSource,
+    unit: usize,
+) -> Result<(&'a str, &'a str), ForgeError> {
+    if source.message.contains('\0') {
+        return Err(ForgeError::InvalidMessage {
+            oid: source.oid.clone(),
+        });
+    }
+    let (subject, body) = split_message(&source.message);
+    if !options.stack {
+        let findings = check_commit_message(&Policy::brief_signed(), &source.message, unit, None);
+        if !findings.is_empty() {
             return Err(ForgeError::InvalidMessage {
                 oid: source.oid.clone(),
             });
         }
-
-        if options.stack {
-            append_stack_commands(
-                &mut commands,
-                &mut rendered_text_bytes,
-                options,
-                &branch,
-                &source.oid,
-            )?;
-        } else {
-            append_independent_commands(
-                &mut commands,
-                &mut rendered_text_bytes,
-                options,
-                &branch,
-                &snapshot.base,
-                &source.oid,
-            )?;
-        }
-        append_command(
-            &mut commands,
-            &mut rendered_text_bytes,
-            review_command(options.provider, &review_base, &branch, subject, body),
-        )?;
     }
-
-    Ok(ForgeReport {
-        commands,
-        units: range_input.commits.len(),
-    })
+    Ok((subject, body))
 }
 
 fn append_stack_commands(
@@ -317,13 +373,15 @@ fn append_independent_commands(
     let cherry_pick_argv = vec![
         "git".to_owned(),
         "cherry-pick".to_owned(),
+        "-S".to_owned(),
+        "-s".to_owned(),
         source_oid.to_owned(),
     ];
     append_command(
         commands,
         rendered_text_bytes,
         ForgeCommand {
-            shell: render_shell(&cherry_pick_argv, &[2]),
+            shell: render_shell(&cherry_pick_argv, &[4]),
             argv: cherry_pick_argv,
         },
     )?;
@@ -590,8 +648,22 @@ mod tests {
     use std::fs;
 
     use gitmonger_fixtures::GitRepository;
+    use gitmonger_vcs::{RangeSource, Signature};
 
-    use super::{ForgeOptions, ForgeProvider, forge};
+    use super::{ForgeError, ForgeOptions, ForgeProvider, forge, validate_source_message};
+
+    fn source(message: &str) -> RangeSource {
+        RangeSource {
+            oid: "source-oid".to_owned(),
+            author: Signature {
+                name: "Author".to_owned(),
+                email: "author@example.com".to_owned(),
+                seconds: 0,
+                offset: 0,
+            },
+            message: message.to_owned(),
+        }
+    }
 
     fn history(message_one: &str, message_two: &str) -> (GitRepository, String, String) {
         let repository = GitRepository::new().expect("temporary repository");
@@ -644,6 +716,24 @@ mod tests {
     }
 
     #[test]
+    fn source_message_validation_rejects_nul_in_subject_or_body() {
+        let options = ForgeOptions::default();
+        for message in ["bad\0subject", "subject\n\nbad\0body"] {
+            let error = validate_source_message(&options, &source(message), 1)
+                .expect_err("NUL anywhere in the message is invalid");
+            assert!(matches!(
+                error,
+                ForgeError::InvalidMessage { oid } if oid == "source-oid"
+            ));
+        }
+
+        let ordinary_source = source("ordinary subject");
+        let ordinary = validate_source_message(&options, &ordinary_source, 1)
+            .expect("ordinary source message");
+        assert_eq!(ordinary, ("ordinary subject", ""));
+    }
+
+    #[test]
     fn stack_and_independent_bases_are_deterministic_for_both_providers() {
         let (repository, base, head) = history("one", "two");
         repository
@@ -672,7 +762,14 @@ mod tests {
             ["git", "branch", "topic/1", &base]
         );
         assert_eq!(independent.commands[1].argv, ["git", "switch", "topic/1"]);
-        assert_eq!(independent.commands[2].argv, ["git", "cherry-pick", &first]);
+        assert_eq!(
+            independent.commands[2].argv,
+            ["git", "cherry-pick", "-S", "-s", &first]
+        );
+        assert_eq!(
+            independent.commands[2].shell,
+            format!("git cherry-pick -S -s '{first}'")
+        );
         assert_eq!(independent.commands[3].argv, ["git", "switch", "-"]);
         assert_eq!(independent.commands[5].argv[0], "glab");
         assert_eq!(independent.commands[5].argv[4], "trunk");
@@ -680,7 +777,10 @@ mod tests {
             independent.commands[6].argv,
             ["git", "branch", "topic/2", &base]
         );
-        assert_eq!(independent.commands[8].argv, ["git", "cherry-pick", &head]);
+        assert_eq!(
+            independent.commands[8].argv,
+            ["git", "cherry-pick", "-S", "-s", &head]
+        );
         assert_eq!(independent.commands[11].argv[4], "trunk");
     }
 
@@ -727,5 +827,30 @@ mod tests {
         let error = forge(repository.path(), &format!("{base}..{head}"), &options)
             .expect_err("head is not the selected range base");
         assert_eq!(error.code(), "forge.base_mismatch");
+    }
+
+    #[test]
+    fn independent_mode_rejects_new_commit_text_outside_brief_defaults() {
+        for message in ["x".repeat(51), "subject\n\nprose body".to_owned()] {
+            let (repository, base, head) = history(&message, "second");
+            repository
+                .git(&["branch", "trunk", &base])
+                .expect("authored base");
+            let range = format!("{base}..{head}");
+            let stacked = forge(repository.path(), &range, &ForgeOptions::default())
+                .expect("stacked mode preserves historical messages");
+            assert_eq!(stacked.units, 2);
+
+            let options = ForgeOptions {
+                stack: false,
+                base_branch: "trunk".to_owned(),
+                ..ForgeOptions::default()
+            };
+            let error = forge(repository.path(), &range, &options)
+                .expect_err("independent commit text must meet brief defaults");
+            assert_eq!(error.code(), "forge.invalid_message");
+            assert!(error.to_string().contains("source commit"));
+            assert!(error.to_string().contains("subject") || error.to_string().contains("body"));
+        }
     }
 }

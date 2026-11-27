@@ -7,13 +7,24 @@ use runner::cli;
 
 use serde_json::Value;
 
+fn write_unsigned_plan(
+    path: &std::path::Path,
+    source: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut plan = gitmonger::model::parse(source, gitmonger::PlanFormat::Toml)?;
+    plan.policy.sign = Some(false);
+    std::fs::write(path, gitmonger::model::to_toml(&plan)?)?;
+    Ok(())
+}
+
 #[test]
 fn apply_dry_run_reports_series_without_writing_refs() {
     let fixture = gitmonger_fixtures::blob_fixture().expect("fixture");
     let repository = fixture.fixture().repository();
     let before = repository.head_oid().expect("source head");
     let plan = tempfile::NamedTempFile::with_suffix(".toml").expect("plan file");
-    std::fs::write(plan.path(), fixture.reference_plan()).expect("plan");
+    write_unsigned_plan(plan.path(), fixture.reference_plan())
+        .expect("write unsigned fixture plan");
     let plan_path = plan.path().to_str().expect("UTF-8 plan path");
 
     let output = cli(repository.path(), &["apply", plan_path, "--format", "json"])
@@ -69,7 +80,8 @@ fn apply_then_undo_preview_and_write_restore_the_source_head() {
     let repository = fixture.fixture().repository();
     let source = repository.head_oid().expect("source head");
     let plan = tempfile::NamedTempFile::with_suffix(".toml").expect("plan file");
-    std::fs::write(plan.path(), fixture.reference_plan()).expect("plan");
+    write_unsigned_plan(plan.path(), fixture.reference_plan())
+        .expect("write unsigned fixture plan");
     let plan_path = plan.path().to_str().expect("UTF-8 plan path");
 
     let applied = cli(

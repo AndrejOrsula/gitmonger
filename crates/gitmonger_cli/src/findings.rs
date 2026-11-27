@@ -174,8 +174,8 @@ const CATALOG: &[CodeExplanation] = &[
     ),
     entry(
         "forge.invalid_message",
-        "A source commit message has bytes the shell output cannot represent.",
-        "Choose a range or output path that can carry the message.",
+        "A source message cannot be used in the requested forge commands.",
+        "Remove NUL bytes. For independent cherry-picks, use brief messages or stack the original commits.",
     ),
     entry(
         "forge.invalid_remote",
@@ -471,6 +471,11 @@ const CATALOG: &[CodeExplanation] = &[
         "policy.missing_trailer",
         "A commit message is missing a required trailer.",
         "Add the trailer to the unit message.",
+    ),
+    entry(
+        "policy.subject_only",
+        "A commit message has body text, but the plan requires a concise subject-only message.",
+        "Remove the body text or set `policy.subject_only = false` when the detail is needed.",
     ),
     entry(
         "replay.path_conflict",
@@ -1112,6 +1117,7 @@ mod tests {
             "gate.failed",
             "hunk.stale",
             "order.forward_reference",
+            "policy.subject_only",
             "forge.invalid_remote",
             "churn.blame_unavailable",
             "todo.unsupported_command",

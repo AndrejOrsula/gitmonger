@@ -214,6 +214,9 @@ pub struct Policy {
     pub body_wrap: usize,
     /// Maximum subject width; zero means no limit.
     pub subject_max: usize,
+    /// Require one subject line; trailer lines may follow.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub subject_only: bool,
     /// Trailer names that must be present.
     pub require_trailers: Vec<String>,
     /// Trailer names that must not be present.
@@ -236,11 +239,29 @@ impl Default for Policy {
             style: MessageStyle::None,
             body_wrap: 80,
             subject_max: 0,
+            subject_only: false,
             require_trailers: Vec::new(),
             deny_trailers: Vec::new(),
             couples: Vec::new(),
             gate: Vec::new(),
             author: None,
+        }
+    }
+}
+
+impl Policy {
+    /// Maximum subject width used by newly authored brief signed plans.
+    pub const BRIEF_SUBJECT_MAX: usize = 50;
+
+    /// Return policy defaults for newly authored CLI plans.
+    #[must_use]
+    pub fn brief_signed() -> Self {
+        Self {
+            sign: Some(true),
+            signoff: true,
+            subject_max: Self::BRIEF_SUBJECT_MAX,
+            subject_only: true,
+            ..Self::default()
         }
     }
 }
@@ -494,44 +515,137 @@ struct LinesHunkSchema {
 /// assert!(schema.is_schema());
 /// ```
 pub fn parse(text: &str, format: PlanFormat) -> Result<Plan, ParseError> {
+    parse_with_defaults(text, format, false)
+}
+
+/// Parse a newly authored CLI plan, filling omitted policy fields with
+/// [`Policy::brief_signed`] defaults while preserving all explicit values.
+/// A complete serialized policy retains its explicit values and configured
+/// Git-signing choice when `sign` is absent. The wire data does not record
+/// authorship, so any input with the complete canonical key set follows that
+/// compatibility behavior.
+///
+/// # Errors
+///
+/// Returns the same syntax and schema errors as [`parse`].
+pub fn parse_for_cli(text: &str, format: PlanFormat) -> Result<Plan, ParseError> {
+    parse_with_defaults(text, format, true)
+}
+
+fn parse_with_defaults(
+    text: &str,
+    format: PlanFormat,
+    cli_defaults: bool,
+) -> Result<Plan, ParseError> {
     match format {
-        PlanFormat::Toml => {
-            let value =
-                toml::from_str::<toml::Value>(text).map_err(|error| ParseError::Syntax {
-                    format,
-                    message: error.to_string(),
-                })?;
+        PlanFormat::Toml => parse_toml(text, cli_defaults),
+        PlanFormat::Json => parse_json(text, cli_defaults),
+    }
+}
+
+#[derive(Default)]
+struct PolicyOmissions(u8);
+
+const OMIT_SIGN: u8 = 1 << 0;
+const OMIT_SIGNOFF: u8 = 1 << 1;
+const OMIT_SUBJECT_MAX: u8 = 1 << 2;
+const OMIT_SUBJECT_ONLY: u8 = 1 << 3;
+
+fn parse_toml(text: &str, cli_defaults: bool) -> Result<Plan, ParseError> {
+    let value = toml::from_str::<toml::Value>(text).map_err(|error| ParseError::Syntax {
+        format: PlanFormat::Toml,
+        message: error.to_string(),
+    })?;
+    let omissions = cli_defaults.then(|| {
+        policy_omissions(|field| {
             value
-                .try_into()
-                .map_err(|error: toml::de::Error| ParseError::Schema {
-                    format,
-                    message: error.to_string(),
-                })
-                .and_then(|plan| {
-                    validate_plan(&plan)
-                        .map_err(|message| ParseError::Schema { format, message })?;
-                    Ok(plan)
-                })
-        }
-        PlanFormat::Json => {
-            let value = serde_json::from_str::<serde_json::Value>(text).map_err(|error| {
-                ParseError::Syntax {
-                    format,
-                    message: error.to_string(),
-                }
-            })?;
-            serde_json::from_value(value)
-                .map_err(|error| ParseError::Schema {
-                    format,
-                    message: error.to_string(),
-                })
-                .and_then(|plan| {
-                    validate_plan(&plan)
-                        .map_err(|message| ParseError::Schema { format, message })?;
-                    Ok(plan)
-                })
+                .get("policy")
+                .and_then(|policy| policy.get(field))
+                .is_some()
+        })
+    });
+    let plan = value
+        .try_into()
+        .map_err(|error: toml::de::Error| ParseError::Schema {
+            format: PlanFormat::Toml,
+            message: error.to_string(),
+        })?;
+    validate_parsed_plan(plan, PlanFormat::Toml, omissions)
+}
+
+fn parse_json(text: &str, cli_defaults: bool) -> Result<Plan, ParseError> {
+    let value =
+        serde_json::from_str::<serde_json::Value>(text).map_err(|error| ParseError::Syntax {
+            format: PlanFormat::Json,
+            message: error.to_string(),
+        })?;
+    let omissions = cli_defaults.then(|| {
+        policy_omissions(|field| {
+            value
+                .get("policy")
+                .and_then(|policy| policy.get(field))
+                .is_some()
+        })
+    });
+    let plan = serde_json::from_value(value).map_err(|error| ParseError::Schema {
+        format: PlanFormat::Json,
+        message: error.to_string(),
+    })?;
+    validate_parsed_plan(plan, PlanFormat::Json, omissions)
+}
+
+fn policy_omissions(has_field: impl Fn(&str) -> bool) -> PolicyOmissions {
+    // These keys are always present in a canonical v1 policy.
+    const CANONICAL_KEYS: [&str; 9] = [
+        "signer",
+        "signoff",
+        "style",
+        "body_wrap",
+        "subject_max",
+        "require_trailers",
+        "deny_trailers",
+        "couples",
+        "gate",
+    ];
+    if CANONICAL_KEYS.into_iter().all(&has_field) {
+        return PolicyOmissions::default();
+    }
+    let mut omissions = 0;
+    for (field, flag) in [
+        ("sign", OMIT_SIGN),
+        ("signoff", OMIT_SIGNOFF),
+        ("subject_max", OMIT_SUBJECT_MAX),
+        ("subject_only", OMIT_SUBJECT_ONLY),
+    ] {
+        if !has_field(field) {
+            omissions |= flag;
         }
     }
+    PolicyOmissions(omissions)
+}
+
+fn validate_parsed_plan(
+    mut plan: Plan,
+    format: PlanFormat,
+    omissions: Option<PolicyOmissions>,
+) -> Result<Plan, ParseError> {
+    validate_plan(&plan).map_err(|message| ParseError::Schema { format, message })?;
+    if let Some(omissions) = omissions {
+        let defaults = Policy::brief_signed();
+        if omissions.0 & OMIT_SIGN != 0 {
+            plan.policy.sign = defaults.sign;
+        }
+        if omissions.0 & OMIT_SIGNOFF != 0 {
+            plan.policy.signoff = defaults.signoff;
+        }
+        if omissions.0 & OMIT_SUBJECT_MAX != 0 {
+            plan.policy.subject_max = defaults.subject_max;
+        }
+        if omissions.0 & OMIT_SUBJECT_ONLY != 0 {
+            plan.policy.subject_only = defaults.subject_only;
+        }
+    }
+    Ok(plan)
 }
 
 /// Render a plan as canonical TOML.
@@ -712,6 +826,125 @@ mod tests {
         assert_eq!(plan.policy, Policy::default());
         assert_eq!(plan.units[0].body, None);
         assert_eq!(plan.units[0].hunks, [] as [Hunk; 0]);
+    }
+
+    #[test]
+    fn cli_brief_defaults_are_per_field_for_toml_and_json() {
+        let toml = parse_for_cli(MINIMAL_TOML, PlanFormat::Toml).expect("minimal CLI plan");
+        assert_eq!(toml.policy, Policy::brief_signed());
+
+        let json = parse_for_cli(
+            r#"{"meta":{"target":"target"},"policy":{"gate":["cargo","test"]},"unit":[{"message":"add file","paths":["src/lib.rs"]}]}"#,
+            PlanFormat::Json,
+        )
+        .expect("partial CLI policy");
+        assert_eq!(json.policy.sign, Some(true));
+        assert!(json.policy.signoff);
+        assert_eq!(json.policy.subject_max, Policy::BRIEF_SUBJECT_MAX);
+        assert!(json.policy.subject_only);
+        assert_eq!(json.policy.gate, ["cargo", "test"]);
+
+        let toml_partial = parse_for_cli(
+            "[meta]\ntarget = \"target\"\n\n[policy]\nsignoff = false\nsubject_max = 0\nsubject_only = false\n\n[[unit]]\nmessage = \"m\"\n",
+            PlanFormat::Toml,
+        )
+        .expect("explicit legacy values");
+        assert_eq!(toml_partial.policy.sign, Some(true));
+        assert!(!toml_partial.policy.signoff);
+        assert_eq!(toml_partial.policy.subject_max, 0);
+        assert!(!toml_partial.policy.subject_only);
+    }
+
+    #[test]
+    fn cli_parser_preserves_legacy_canonical_policy_bytes_and_behavior() {
+        let legacy = parse(MINIMAL_TOML, PlanFormat::Toml).expect("legacy plan");
+        let canonical = to_toml(&legacy).expect("canonical legacy plan");
+        let reparsed = parse_for_cli(&canonical, PlanFormat::Toml)
+            .expect("canonical legacy plan remains usable");
+        assert_eq!(reparsed.policy.sign, None);
+        assert!(!reparsed.policy.signoff);
+        assert_eq!(reparsed.policy.subject_max, 0);
+        assert!(!reparsed.policy.subject_only);
+        assert_eq!(to_toml(&legacy).expect("legacy bytes"), canonical);
+        assert!(!canonical.contains("subject_only"));
+
+        let canonical_json = to_json(&legacy).expect("canonical legacy JSON");
+        let reparsed = parse_for_cli(&canonical_json, PlanFormat::Json)
+            .expect("canonical legacy JSON remains usable");
+        assert_eq!(reparsed.policy.sign, None);
+        assert!(!reparsed.policy.signoff);
+        assert_eq!(reparsed.policy.subject_max, 0);
+        assert!(!reparsed.policy.subject_only);
+        assert_eq!(
+            to_json(&reparsed).expect("legacy JSON bytes"),
+            canonical_json
+        );
+        assert!(!canonical_json.contains("subject_only"));
+
+        let customized = canonical
+            .replace("signoff = false", "signoff = true")
+            .replace("subject_max = 0", "subject_max = 72")
+            .replace(
+                "message = \"add file\"",
+                "message = \"custom\"\nbody = \"body\"",
+            );
+        let reparsed = parse_for_cli(&customized, PlanFormat::Toml)
+            .expect("customized full v1 policy remains authoritative");
+        assert_eq!(reparsed.policy.sign, None);
+        assert!(reparsed.policy.signoff);
+        assert_eq!(reparsed.policy.subject_max, 72);
+        assert!(!reparsed.policy.subject_only);
+        assert_eq!(reparsed.units[0].body.as_deref(), Some("body"));
+
+        let mut configured = legacy;
+        configured.policy.subject_only = true;
+        let canonical = to_toml(&configured).expect("complete current policy serializes");
+        let reparsed = parse_for_cli(&canonical, PlanFormat::Toml)
+            .expect("complete current policy remains authoritative");
+        assert_eq!(reparsed.policy.sign, None);
+        assert!(!reparsed.policy.signoff);
+        assert_eq!(reparsed.policy.subject_max, 0);
+        assert!(reparsed.policy.subject_only);
+    }
+
+    #[test]
+    fn explicit_body_policy_survives_canonical_round_trip() {
+        let plan = parse_for_cli(
+            r#"{"meta":{"target":"target"},"policy":{"subject_only":false},"unit":[{"message":"subject","body":"body"}]}"#,
+            PlanFormat::Json,
+        )
+        .expect("explicit prose policy");
+        assert!(!plan.policy.subject_only);
+        assert_eq!(plan.units[0].body.as_deref(), Some("body"));
+        let canonical = to_json(&plan).expect("prose plan serializes");
+        let reparsed = parse_for_cli(&canonical, PlanFormat::Json)
+            .expect("canonical prose plan remains prose");
+        assert!(!reparsed.policy.subject_only);
+        assert_eq!(reparsed.policy.sign, Some(true));
+        assert_eq!(reparsed.policy.subject_max, Policy::BRIEF_SUBJECT_MAX);
+        assert_eq!(reparsed.units[0].body.as_deref(), Some("body"));
+    }
+
+    #[test]
+    fn cli_parser_keeps_schema_errors_for_null_types_and_unknown_fields() {
+        for input in [
+            r#"{"meta":{"target":"target"},"policy":{"subject_only":null},"unit":[]}"#,
+            r#"{"meta":{"target":"target"},"policy":{"subject_max":"50"},"unit":[]}"#,
+            r#"{"meta":{"target":"target"},"policy":{"unknown":true},"unit":[]}"#,
+        ] {
+            let error = parse_for_cli(input, PlanFormat::Json).expect_err("invalid schema");
+            assert!(error.is_schema(), "{error}");
+            assert_eq!(
+                error,
+                parse(input, PlanFormat::Json).expect_err("legacy schema")
+            );
+        }
+        let malformed = parse_for_cli("[meta", PlanFormat::Toml).expect_err("invalid syntax");
+        assert!(malformed.is_syntax());
+        assert_eq!(
+            malformed,
+            parse("[meta", PlanFormat::Toml).expect_err("legacy syntax")
+        );
     }
 
     #[test]

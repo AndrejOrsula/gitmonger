@@ -238,6 +238,151 @@ fn concurrent_branch_change_prevents_publication_without_overwriting_it() {
 }
 
 #[test]
+fn brief_signed_preview_stays_unsigned_with_explicit_signing_enabled() {
+    let fixture = blob_fixture().expect("fixture");
+    let repository = fixture.fixture().repository();
+    repository
+        .git(&["config", "user.name", "Configured Runner"])
+        .expect("runner name");
+    repository
+        .git(&["config", "user.email", "runner@example.invalid"])
+        .expect("runner email");
+    let operator = "Configured Runner <runner@example.invalid>";
+    let target = fixture.fixture().target_oid();
+    let historical_committer = repository
+        .git(&["show", "-s", "--format=%cn <%ce>", target])
+        .expect("source committer");
+    assert_ne!(operator, historical_committer.trim());
+    let mut plan = model::parse(fixture.reference_plan(), model::PlanFormat::Toml).expect("plan");
+    plan.policy = model::Policy::brief_signed();
+    let before = repository_state(repository);
+
+    let report = super::replay::apply(repository.path(), &plan, &ApplyOptions::default())
+        .expect("brief signed preview");
+
+    assert!(report.unsigned_preview);
+    assert!(!report.applied);
+    assert!(
+        report
+            .commits
+            .iter()
+            .all(|commit| commit.signature.is_none())
+    );
+    for (commit, unit) in report.commits.iter().zip(&plan.units) {
+        assert_eq!(
+            commit.message,
+            format!("{}\n\nSigned-off-by: {operator}\n", unit.message)
+        );
+    }
+
+    let with_split_from = super::replay::apply(
+        repository.path(),
+        &plan,
+        &ApplyOptions {
+            trailer: Some(super::ApplyTrailer::SplitFrom),
+            ..ApplyOptions::default()
+        },
+    )
+    .expect("preview with Split-from trailer");
+    for (commit, unit) in with_split_from.commits.iter().zip(&plan.units) {
+        assert_eq!(
+            commit.message,
+            format!(
+                "{}\n\nSigned-off-by: {operator}\nSplit-from: {target}\n",
+                unit.message
+            )
+        );
+    }
+    assert_eq!(repository_state(repository), before);
+}
+
+fn trailer_plan(base: &str, head: &str) -> model::Plan {
+    model::Plan {
+        meta: model::Meta {
+            target: format!("{base}..{head}"),
+            base: base.to_owned(),
+            timestamps: model::Timestamps::Preserve,
+            schedule: None,
+        },
+        policy: model::Policy {
+            sign: Some(false),
+            signoff: true,
+            ..model::Policy::default()
+        },
+        units: vec![
+            model::Unit {
+                message: "add net path".to_owned(),
+                body: None,
+                paths: vec!["net-added.txt".to_owned()],
+                hunks: Vec::new(),
+            },
+            model::Unit {
+                message: "update re-added path".to_owned(),
+                body: None,
+                paths: vec!["delete-readd.txt".to_owned()],
+                hunks: Vec::new(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn generated_signoff_finding_uses_one_based_nonfirst_unit() {
+    let fixture = gitmonger_fixtures::ranges::range_fixture(false).expect("range fixture");
+    let repository = &fixture.repository;
+    repository
+        .git(&["config", "user.name", "Configured Runner"])
+        .expect("runner name");
+    repository
+        .git(&["config", "user.email", "runner@example.invalid"])
+        .expect("runner email");
+    let operator = "Configured Runner <runner@example.invalid>";
+    let mut plan = trailer_plan(&fixture.base, &fixture.head);
+    plan.units[1].body = Some(format!(
+        "Signed-off-by: {operator}\nSigned-off-by: {operator}\n"
+    ));
+
+    let error = super::replay::apply(repository.path(), &plan, &ApplyOptions::default())
+        .expect_err("duplicate operator signoff must be reported");
+
+    let findings = error
+        .findings
+        .iter()
+        .filter(|finding| finding.code == "policy.missing_trailer")
+        .collect::<Vec<_>>();
+    assert!(!findings.is_empty(), "expected signoff finding: {error:?}");
+    assert!(
+        findings.iter().all(|finding| finding.unit == Some(2)),
+        "wrong one-based unit in findings: {findings:?}"
+    );
+}
+
+#[test]
+fn requiring_good_signature_rejects_explicit_unsigned_persistent_apply() {
+    let fixture = blob_fixture().expect("fixture");
+    let repository = fixture.fixture().repository();
+    let mut plan = model::parse(fixture.reference_plan(), model::PlanFormat::Toml).expect("plan");
+    plan.policy = model::Policy::brief_signed();
+    plan.policy.sign = Some(false);
+    let before = repository_state(repository);
+
+    let error = super::replay::apply(
+        repository.path(),
+        &plan,
+        &ApplyOptions {
+            write: true,
+            require_good_signature: true,
+            ..ApplyOptions::default()
+        },
+    )
+    .expect_err("disabled signing cannot satisfy the signature requirement");
+
+    assert_eq!(error.code(), "policy.contradiction");
+    assert!(error.run_ref.is_none());
+    assert_eq!(repository_state(repository), before);
+}
+
+#[test]
 fn generated_trailers_form_one_block_and_are_idempotent() {
     let mut body = Some("Reason.\n\nReviewed-by: Reviewer\n\n".to_owned());
     append_trailer(&mut body, "Signed-off-by", "Runner <runner@example.test>");
@@ -249,6 +394,293 @@ fn generated_trailers_form_one_block_and_are_idempotent() {
         crate::check::final_trailer_block(body.as_deref().expect("body")).len(),
         3
     );
+}
+
+#[test]
+fn appending_an_existing_signoff_preserves_other_authored_trailers() {
+    let mut body = Some(
+        concat!(
+            "Co-Authored-By: Coauthor <coauthor@example.test>\n",
+            "Signed-off-by: Runner <runner@example.test>\n",
+            "Signed-off-by: Other <other@example.test>\n",
+            "Signed-off-by: Runner <runner@example.test>"
+        )
+        .to_owned(),
+    );
+    let original = body.clone();
+    append_trailer(&mut body, "Signed-off-by", "Runner <runner@example.test>");
+    let body = body.expect("body");
+    assert_eq!(Some(body), original);
+}
+
+fn brief_descendant_fixture(
+    message: impl FnOnce(&str) -> String,
+) -> (GitRepository, model::Plan, String, String) {
+    let repository = GitRepository::new().expect("repository");
+    repository
+        .write_file("a.txt", b"base\n")
+        .expect("base file");
+    repository.add_all().expect("base index");
+    let base = repository
+        .commit_at("base", 1_700_000_000)
+        .expect("base commit");
+    repository
+        .write_file("a.txt", b"target\n")
+        .expect("target file");
+    repository.add_all().expect("target index");
+    let target = repository
+        .commit_at("target", 1_700_000_001)
+        .expect("target commit");
+    let runner = Writer::open(repository.path(), Storage::Memory)
+        .expect("backend")
+        .runner()
+        .expect("runner");
+    repository
+        .write_file("a.txt", b"descendant\n")
+        .expect("descendant file");
+    repository.add_all().expect("descendant index");
+    let runner = format!("{} <{}>", runner.name, runner.email);
+    let original = repository
+        .commit_at(&message(&runner), 1_700_000_002)
+        .expect("descendant commit");
+    let plan = model::Plan {
+        meta: model::Meta {
+            target,
+            base,
+            timestamps: model::Timestamps::Preserve,
+            schedule: None,
+        },
+        policy: model::Policy {
+            sign: Some(false),
+            signoff: true,
+            subject_max: 50,
+            subject_only: true,
+            ..model::Policy::default()
+        },
+        units: vec![model::Unit {
+            message: "add target".to_owned(),
+            body: None,
+            paths: vec!["a.txt".to_owned()],
+            hunks: Vec::new(),
+        }],
+    };
+    (repository, plan, original, runner)
+}
+
+#[test]
+fn strict_brief_policy_replays_compliant_signed_descendant_suffix() {
+    let (repository, plan, original, runner) = brief_descendant_fixture(|runner| {
+        format!("fix: preserve suffix\n\nSigned-off-by: {runner}\n")
+    });
+    let report = super::replay::apply(
+        repository.path(),
+        &plan,
+        &ApplyOptions {
+            write: true,
+            ..ApplyOptions::default()
+        },
+    )
+    .expect("compliant descendant replay");
+    assert!(report.applied);
+    assert_eq!(report.original_head, original);
+    assert_eq!(report.descendants.len(), 1);
+    assert_eq!(
+        report.descendants[0].message,
+        format!("fix: preserve suffix\n\nSigned-off-by: {runner}\n")
+    );
+    assert_eq!(repository.head_oid().expect("new head"), report.head);
+}
+
+#[test]
+fn strict_brief_policy_refuses_noncompliant_descendants_before_any_output() {
+    let cases = [
+        (
+            "old prose",
+            "fix: preserve suffix\n\nThis historical explanation is prose.\n",
+            "policy.subject_only",
+        ),
+        (
+            "long subject",
+            "fix: this historical subject is intentionally longer than fifty characters\n",
+            "message.subject_too_long",
+        ),
+        (
+            "missing signoff",
+            "fix: preserve suffix\n",
+            "policy.missing_trailer",
+        ),
+        (
+            "duplicate signoff",
+            "fix: preserve suffix\n\nSigned-off-by: Runner <runner@example.test>\nSigned-off-by: Runner <runner@example.test>\n",
+            "policy.subject_only",
+        ),
+        (
+            "foreign signoff",
+            "fix: preserve suffix\n\nSigned-off-by: Former Author <former@example.test>\n",
+            "policy.missing_trailer",
+        ),
+    ];
+    for (label, message, finding_code) in cases {
+        assert_brief_refusal(label, message, finding_code);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RepositoryState {
+    head: String,
+    index: Vec<u8>,
+    status: String,
+    refs: String,
+    objects: String,
+}
+
+fn repository_state(repository: &GitRepository) -> RepositoryState {
+    RepositoryState {
+        head: repository.head_oid().expect("head"),
+        index: std::fs::read(repository.path().join(".git/index")).expect("index"),
+        status: repository.git(&["status", "--porcelain"]).expect("status"),
+        refs: repository
+            .git(&["for-each-ref", "--format=%(refname) %(objectname)"])
+            .expect("refs"),
+        objects: repository
+            .git(&[
+                "cat-file",
+                "--batch-all-objects",
+                "--batch-check=%(objectname)",
+            ])
+            .expect("objects"),
+    }
+}
+
+fn assert_brief_refusal(label: &str, message: &str, finding_code: &str) {
+    let (repository, plan, original, _) = brief_descendant_fixture(|_| message.to_owned());
+    let before = repository_state(&repository);
+    let marker = repository.path().join("must-not-run-gate");
+    let marker_arg = marker.to_str().expect("marker path");
+    let error = super::replay::apply(
+        repository.path(),
+        &plan,
+        &ApplyOptions {
+            write: true,
+            gate: Some(crate::GateOptions {
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "touch \"$1\"".into(),
+                    "gitmonger-test".into(),
+                    marker_arg.into(),
+                ],
+                ..crate::GateOptions::default()
+            }),
+            ..ApplyOptions::default()
+        },
+    )
+    .expect_err("noncompliant descendant must be refused");
+    assert_eq!(error.code(), finding_code, "{label}: {error}");
+    assert_eq!(error.exit_code(), 2, "{label}: {error}");
+    assert!(error.to_string().contains(&original), "{label}: {error}");
+    assert!(
+        error
+            .to_string()
+            .contains("Include it in the split or change the policy."),
+        "{label}: {error}"
+    );
+    assert!(error.run_ref.is_none(), "{label}");
+    assert!(!marker.exists(), "gate ran for {label}");
+    assert_eq!(repository_state(&repository), before, "{label}");
+}
+
+#[test]
+fn legacy_message_policy_still_replays_preserved_descendant_text() {
+    let message = "old subject may exceed the brief limit and retain body prose\n\nHistorical prose stays intact.\n";
+    let (repository, mut plan, _, _) = brief_descendant_fixture(|_| message.to_owned());
+    plan.policy.subject_only = false;
+    plan.policy.signoff = false;
+    plan.policy.subject_max = 0;
+    let report = super::replay::apply(
+        repository.path(),
+        &plan,
+        &ApplyOptions {
+            write: true,
+            ..ApplyOptions::default()
+        },
+    )
+    .expect("explicit legacy policy replay");
+    assert_eq!(report.descendants.len(), 1);
+    assert_eq!(report.descendants[0].message, message);
+}
+
+#[test]
+fn prose_override_allows_descendant_body_with_operator_signoff() {
+    let message =
+        "fix: preserve prose\n\nHistorical explanation remains.\n\nSigned-off-by: {runner}\n";
+    let (repository, mut plan, _, runner) =
+        brief_descendant_fixture(|runner| message.replace("{runner}", runner));
+    plan.policy.subject_only = false;
+    let report = super::replay::apply(
+        repository.path(),
+        &plan,
+        &ApplyOptions {
+            write: true,
+            ..ApplyOptions::default()
+        },
+    )
+    .expect("prose descendant with operator signoff");
+    assert_eq!(report.descendants.len(), 1);
+    assert_eq!(
+        report.descendants[0].message,
+        message.replace("{runner}", &runner)
+    );
+}
+
+#[test]
+fn prose_override_still_enforces_enabled_subject_limit_and_signoff() {
+    let cases = [
+        (
+            "missing signoff",
+            "fix: preserve suffix\n\nHistorical explanation remains.\n",
+            "policy.missing_trailer",
+            "{runner}",
+        ),
+        (
+            "long subject",
+            "fix: this historical subject is intentionally longer than fifty characters\n\nHistorical prose.\n\nSigned-off-by: {runner}\n",
+            "message.subject_too_long",
+            "74 Unicode scalar values; maximum is 50",
+        ),
+    ];
+    for (label, message, finding_code, expected_detail) in cases {
+        let (repository, mut plan, original, runner) =
+            brief_descendant_fixture(|runner| message.replace("{runner}", runner));
+        plan.policy.subject_only = false;
+        let error = super::replay::apply(
+            repository.path(),
+            &plan,
+            &ApplyOptions {
+                write: true,
+                ..ApplyOptions::default()
+            },
+        )
+        .expect_err("enabled metadata policy still applies to descendants");
+        assert_eq!(error.code(), finding_code, "{label}: {error}");
+        assert!(error.to_string().contains(finding_code), "{label}: {error}");
+        assert!(error.to_string().contains(&original), "{label}: {error}");
+        assert!(
+            error
+                .to_string()
+                .contains(&expected_detail.replace("{runner}", &runner)),
+            "{label}: {error}"
+        );
+        assert_eq!(repository.head_oid().expect("head"), original, "{label}");
+        assert!(error.run_ref.is_none(), "{label}");
+        assert_eq!(
+            repository
+                .git(&["for-each-ref", "--format=%(refname)", "refs/gitmonger/"])
+                .expect("Gitmonger refs"),
+            "",
+            "{label}"
+        );
+    }
 }
 
 #[test]

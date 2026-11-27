@@ -667,7 +667,7 @@ fn load_plan(path: &Path) -> Result<gitmonger::Plan, Failure> {
         ));
     }
     let text = String::from_utf8(bytes).map_err(|error| Failure::usage(&error))?;
-    gitmonger::model::parse(&text, format).map_err(|error| Failure {
+    gitmonger::model::parse_for_cli(&text, format).map_err(|error| Failure {
         class: if error.is_schema() {
             ErrorCode::Invalid
         } else {
@@ -751,8 +751,9 @@ fn render_failure(format: Format, command: &str, failure: &Failure) -> CliExitCo
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::Write;
 
-    use super::{ErrorCode, Format, repository_failure, requested_format};
+    use super::{ErrorCode, Format, load_plan, repository_failure, requested_format};
 
     fn format_of(arguments: &[&str]) -> Format {
         let arguments = std::iter::once("gitmonger")
@@ -796,5 +797,66 @@ mod tests {
             repository_failure("usage", "usage".into()).class,
             ErrorCode::Usage
         );
+    }
+
+    #[test]
+    fn cli_loader_defaults_skinny_plan_to_signed_policy() {
+        let text = "[meta]\ntarget = \"target\"\n\n[[unit]]\nmessage = \"feat: add behavior\"\n";
+        let mut file = tempfile::Builder::new()
+            .suffix(".toml")
+            .tempfile()
+            .expect("temporary plan file");
+        file.write_all(text.as_bytes()).expect("write plan");
+
+        let parsed = load_plan(file.path()).expect("native plan parses");
+        let defaults = gitmonger::model::Policy::brief_signed();
+        assert_eq!(parsed.policy.sign, defaults.sign);
+        assert_eq!(parsed.policy.signoff, defaults.signoff);
+        assert_eq!(parsed.policy.subject_max, defaults.subject_max);
+        assert_eq!(parsed.policy.subject_only, defaults.subject_only);
+    }
+
+    #[test]
+    fn cli_loader_preserves_explicit_legacy_policy_overrides() {
+        let text = "[meta]\ntarget = \"target\"\n\n[policy]\nsign = false\nsignoff = false\nsubject_max = 0\nsubject_only = false\n\n[[unit]]\nmessage = \"feat: add behavior\"\n";
+        let mut file = tempfile::Builder::new()
+            .suffix(".toml")
+            .tempfile()
+            .expect("temporary plan file");
+        file.write_all(text.as_bytes()).expect("write plan");
+        let parsed = load_plan(file.path()).expect("explicit policy parses");
+
+        assert_eq!(parsed.policy.sign, Some(false));
+        assert!(!parsed.policy.signoff);
+        assert_eq!(parsed.policy.subject_max, 0);
+        assert!(!parsed.policy.subject_only);
+    }
+
+    #[test]
+    fn cli_loader_preserves_canonical_v1_unsigned_policy() {
+        let plan = gitmonger::Plan {
+            meta: gitmonger::model::Meta {
+                target: "target".into(),
+                base: "auto".into(),
+                timestamps: gitmonger::model::Timestamps::Preserve,
+                schedule: None,
+            },
+            policy: gitmonger::model::Policy::default(),
+            units: vec![gitmonger::model::Unit {
+                message: "feat: add behavior".into(),
+                body: None,
+                paths: vec!["src/lib.rs".into()],
+                hunks: Vec::new(),
+            }],
+        };
+        let text = gitmonger::model::to_toml(&plan).expect("canonical v1 plan");
+        let mut file = tempfile::Builder::new()
+            .suffix(".toml")
+            .tempfile()
+            .expect("temporary plan file");
+        file.write_all(text.as_bytes()).expect("write plan");
+
+        let parsed = load_plan(file.path()).expect("canonical v1 plan parses");
+        assert_eq!(parsed, plan);
     }
 }

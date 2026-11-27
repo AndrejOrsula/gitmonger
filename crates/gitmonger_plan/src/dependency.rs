@@ -10,7 +10,7 @@ use std::path::Path;
 
 use gitmonger_core::hunks::Catalog;
 use gitmonger_core::order::{Analysis, OrderError, PathDependency};
-use gitmonger_core::{CheckReport, Finding, Hunk, MessageStyle, Plan, Severity, Snapshot, Unit};
+use gitmonger_core::{CheckReport, Finding, Hunk, Plan, Severity, Snapshot, Unit};
 
 use crate::limits::MAX_DEP_ATOMS;
 use crate::{BUILT_IN_COUPLES, DraftPlan, PlanContext, PlannerBackend};
@@ -245,10 +245,7 @@ fn message_for_path(seed: &Plan, messages: &BTreeMap<String, String>, path: &str
     if let Some(message) = messages.get(path) {
         return message.clone();
     }
-    match seed.policy.style {
-        MessageStyle::Conventional => format!("chore: update {path}"),
-        MessageStyle::None | MessageStyle::Imperative => format!("Update {path}"),
-    }
+    crate::directory::update_subject(seed.policy.style, path, "file")
 }
 
 fn join_renames(
@@ -698,6 +695,35 @@ mod tests {
         assert_eq!(disjoint_sets.find(3).expect("find"), 0);
         assert_eq!(disjoint_sets.find(2).expect("find"), 0);
         assert!(disjoint_sets.union(4, 0).is_err());
+    }
+
+    #[test]
+    fn dependency_fallback_subject_is_brief_and_sanitizes_path_text() {
+        let seed = crate::directory(&Snapshot {
+            range: None,
+            descendants: None,
+            head: None,
+            branch: None,
+            target: "target".into(),
+            base: "base".into(),
+            target_tree: "target-tree".into(),
+            base_tree: "base-tree".into(),
+            parent_count: 1,
+            target_parent: Some("base".into()),
+            dirty: false,
+            changes: Vec::new(),
+            renames: Vec::new(),
+            subjects: Vec::new(),
+        })
+        .expect("empty seed");
+        let long = "界".repeat(100);
+        let subject = message_for_path(&seed, &BTreeMap::new(), &long);
+        assert_eq!(subject, "Update file");
+        let subject = message_for_path(&seed, &BTreeMap::new(), "dir/line\nbreak.txt");
+        assert!(!subject.chars().any(char::is_control), "{subject:?}");
+        assert_eq!(subject, "Update file");
+        let subject = message_for_path(&seed, &BTreeMap::new(), "dir/line\u{2028}break.txt");
+        assert_eq!(subject, "Update file");
     }
 
     #[test]

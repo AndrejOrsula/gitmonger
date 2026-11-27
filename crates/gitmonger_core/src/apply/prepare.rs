@@ -8,17 +8,17 @@ use crate::limits::{
 };
 use crate::metadata::{PreparedDates, Timestamp};
 use crate::{CheckReport, Finding, Plan, Severity, model};
-use gitmonger_vcs::write::{SignMode, Signature, VcsBackend};
+use gitmonger_vcs::write::{CommitRecord, SignMode, Signature, VcsBackend};
 use std::path::Path;
 
 pub(super) struct Prepared {
     pub(super) plan: Plan,
     pub(super) checked: CheckReport,
     pub(super) snapshot: gitmonger_vcs::Snapshot,
-    pub(super) base: gitmonger_vcs::write::CommitRecord,
-    pub(super) source: gitmonger_vcs::write::CommitRecord,
-    pub(super) original: gitmonger_vcs::write::CommitRecord,
-    pub(super) descendants: Vec<gitmonger_vcs::write::CommitRecord>,
+    pub(super) base: CommitRecord,
+    pub(super) source: CommitRecord,
+    pub(super) original: CommitRecord,
+    pub(super) descendants: Vec<CommitRecord>,
     pub(super) author: Signature,
     pub(super) runner: Signature,
     pub(super) dates: PreparedDates,
@@ -47,89 +47,27 @@ pub(super) fn prepare<B: VcsBackend>(
     options: &ApplyOptions,
 ) -> Result<Prepared, ApplyError> {
     let _prepare = tracing::info_span!("prepare").entered();
-    check_split_count(plan.units.len())?;
-    if let Some(gate) = &options.gate {
-        crate::gate::process::validate_argv(&gate.argv)
-            .map_err(|error| ApplyError::new("usage", 1, error.to_string()))?;
-    }
-    let _ = canonical_plan_text(plan)?;
-    let snapshot = backend
-        .inspect(&plan.meta.target, &plan.meta.base)
-        .map_err(ApplyError::backend)?;
-    let source = backend
-        .read_commit(&snapshot.target)
-        .map_err(ApplyError::backend)?;
-    let base = backend
-        .read_commit(&snapshot.base)
-        .map_err(ApplyError::backend)?;
-    let original_oid = snapshot
-        .head
-        .as_deref()
-        .ok_or_else(|| ApplyError::new("repo.unborn", 5, "current branch has no HEAD commit"))?;
-    let original = backend
-        .read_commit(original_oid)
-        .map_err(ApplyError::backend)?;
-    for record in [&base, &source, &original] {
-        crate::resource::record_bytes(record)
-            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
-    }
-    let runner = if options.write || plan.policy.signoff {
-        backend.runner().map_err(ApplyError::backend)?
-    } else {
-        crate::resource::copy_signature(&source.committer)
-            .map_err(|message| ApplyError::new("repo.resources", 5, message))?
-    };
-    let mut effective = crate::range::effective_plan(plan, &snapshot)
-        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
-    effective.meta.target = snapshot.plan_target();
-    effective.meta.base.clone_from(&snapshot.base);
-    for unit in &mut effective.units {
-        if effective.policy.signoff {
-            append_trailer(
-                &mut unit.body,
-                "Signed-off-by",
-                &format!("{} <{}>", runner.name, runner.email),
-            );
-        }
-        if options.trailer == Some(ApplyTrailer::SplitFrom) {
-            append_trailer(&mut unit.body, "Split-from", &snapshot.target);
-        }
-    }
-    let _ = canonical_plan_text(&effective)?;
-    let catalog = crate::hunks::Catalog::read_for_plan(backend, &snapshot, &effective)
-        .map_err(ApplyError::backend)?;
-    let mut checked = crate::check::check_with_catalog(&effective, &snapshot, &catalog);
-    if !checked.ok() {
-        return Err(ApplyError::invalid(checked));
-    }
-    let descendants = validate_descendants(backend, &snapshot, &original)?;
-    let author = match crate::range::resolve_author(&snapshot, &effective.policy)
-        .map_err(|error| ApplyError::new(error.code(), 2, error.message()))?
-    {
-        Some(author) => author.into_owned(),
-        None => crate::resource::copy_signature(&source.author)
-            .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
-    };
-    check_publication(backend, &snapshot, options, &mut checked)?;
-    let signed = effective.policy.sign.map_or_else(
-        || backend.signing_default().map_err(ApplyError::backend),
-        Ok,
+    let snapshot = inspect_for_apply(backend, plan, options)?;
+    let (source, base, original) = read_apply_commits(backend, &snapshot)?;
+    let runner = prepare_runner(backend, plan, options, &source)?;
+    let (effective, catalog, mut checked, operator) =
+        prepare_effective_plan(backend, &snapshot, plan, options, &runner)?;
+    let descendants = validate_descendants(
+        backend,
+        &snapshot,
+        &original,
+        &effective.policy,
+        operator.as_deref(),
     )?;
-    if options.write && options.require_good_signature && !signed {
-        return Err(ApplyError::new(
-            "policy.contradiction",
-            2,
-            "requiring a good signature conflicts with disabled signing",
-        ));
-    }
-    let sign = if !signed || !options.write {
-        SignMode::Off
-    } else {
-        match effective.policy.signer {
-            model::Signer::Gix => SignMode::Native,
-            model::Signer::Git => SignMode::GitBinary,
-        }
-    };
+    let author = resolve_author_and_check_publication(
+        backend,
+        &snapshot,
+        &effective.policy,
+        &source,
+        options,
+        &mut checked,
+    )?;
+    let sign = prepare_signing(backend, &effective, options)?;
     let dates = prepare_dates(&effective, repository, options)?;
     Ok(Prepared {
         plan: effective,
@@ -147,11 +85,208 @@ pub(super) fn prepare<B: VcsBackend>(
     })
 }
 
+fn inspect_for_apply<B: VcsBackend>(
+    backend: &B,
+    plan: &Plan,
+    options: &ApplyOptions,
+) -> Result<gitmonger_vcs::Snapshot, ApplyError> {
+    check_split_count(plan.units.len())?;
+    if let Some(gate) = &options.gate {
+        crate::gate::process::validate_argv(&gate.argv)
+            .map_err(|error| ApplyError::new("usage", 1, error.to_string()))?;
+    }
+    let _ = canonical_plan_text(plan)?;
+    backend
+        .inspect(&plan.meta.target, &plan.meta.base)
+        .map_err(ApplyError::backend)
+}
+
+fn prepare_runner<B: VcsBackend>(
+    backend: &B,
+    plan: &Plan,
+    options: &ApplyOptions,
+    source: &CommitRecord,
+) -> Result<Signature, ApplyError> {
+    Ok(if options.write || plan.policy.signoff {
+        backend.runner().map_err(ApplyError::backend)?
+    } else {
+        crate::resource::copy_signature(&source.committer)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?
+    })
+}
+
+fn prepare_effective_plan<B: VcsBackend>(
+    backend: &B,
+    snapshot: &gitmonger_vcs::Snapshot,
+    plan: &Plan,
+    options: &ApplyOptions,
+    runner: &Signature,
+) -> Result<(Plan, crate::hunks::Catalog, CheckReport, Option<String>), ApplyError> {
+    let mut effective = crate::range::effective_plan(plan, snapshot)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    effective.meta.target = snapshot.plan_target();
+    effective.meta.base.clone_from(&snapshot.base);
+    let operator = effective
+        .policy
+        .signoff
+        .then(|| format!("{} <{}>", runner.name, runner.email));
+    let generated_findings = prepare_generated_messages(
+        &mut effective,
+        options.trailer,
+        &snapshot.target,
+        operator.as_deref(),
+    );
+    let _ = canonical_plan_text(&effective)?;
+    let catalog = crate::hunks::Catalog::read_for_plan(backend, snapshot, &effective)
+        .map_err(ApplyError::backend)?;
+    let mut checked = crate::check::check_with_catalog(&effective, snapshot, &catalog);
+    checked.findings.extend(generated_findings);
+    if !checked.ok() {
+        return Err(ApplyError::invalid(checked));
+    }
+    Ok((effective, catalog, checked, operator))
+}
+
+fn resolve_apply_author(
+    snapshot: &gitmonger_vcs::Snapshot,
+    policy: &model::Policy,
+    source: &CommitRecord,
+) -> Result<Signature, ApplyError> {
+    Ok(
+        match crate::range::resolve_author(snapshot, policy)
+            .map_err(|error| ApplyError::new(error.code(), 2, error.message()))?
+        {
+            Some(author) => author.into_owned(),
+            None => crate::resource::copy_signature(&source.author)
+                .map_err(|message| ApplyError::new("repo.resources", 5, message))?,
+        },
+    )
+}
+
+fn resolve_author_and_check_publication<B: VcsBackend>(
+    backend: &B,
+    snapshot: &gitmonger_vcs::Snapshot,
+    policy: &model::Policy,
+    source: &CommitRecord,
+    options: &ApplyOptions,
+    checked: &mut CheckReport,
+) -> Result<Signature, ApplyError> {
+    let author = resolve_apply_author(snapshot, policy, source)?;
+    check_publication(backend, snapshot, options, checked)?;
+    Ok(author)
+}
+
+fn prepare_signing<B: VcsBackend>(
+    backend: &B,
+    plan: &Plan,
+    options: &ApplyOptions,
+) -> Result<SignMode, ApplyError> {
+    let signed = plan.policy.sign.map_or_else(
+        || backend.signing_default().map_err(ApplyError::backend),
+        Ok,
+    )?;
+    if options.write && options.require_good_signature && !signed {
+        return Err(ApplyError::new(
+            "policy.contradiction",
+            2,
+            "requiring a good signature conflicts with disabled signing",
+        ));
+    }
+    Ok(if !signed || !options.write {
+        SignMode::Off
+    } else {
+        match plan.policy.signer {
+            model::Signer::Gix => SignMode::Native,
+            model::Signer::Git => SignMode::GitBinary,
+        }
+    })
+}
+
+fn read_apply_commits<B: VcsBackend>(
+    backend: &B,
+    snapshot: &gitmonger_vcs::Snapshot,
+) -> Result<(CommitRecord, CommitRecord, CommitRecord), ApplyError> {
+    let source = backend
+        .read_commit(&snapshot.target)
+        .map_err(ApplyError::backend)?;
+    let base = backend
+        .read_commit(&snapshot.base)
+        .map_err(ApplyError::backend)?;
+    let original_oid = snapshot
+        .head
+        .as_deref()
+        .ok_or_else(|| ApplyError::new("repo.unborn", 5, "current branch has no HEAD commit"))?;
+    let original = backend
+        .read_commit(original_oid)
+        .map_err(ApplyError::backend)?;
+    for record in [&base, &source, &original] {
+        crate::resource::record_bytes(record)
+            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    }
+    Ok((source, base, original))
+}
+
+fn prepare_generated_messages(
+    plan: &mut Plan,
+    trailer: Option<ApplyTrailer>,
+    target: &str,
+    operator: Option<&str>,
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for (unit_offset, unit) in plan.units.iter_mut().enumerate() {
+        if let Some(identity) = operator {
+            append_trailer(&mut unit.body, "Signed-off-by", identity);
+        }
+        if trailer == Some(ApplyTrailer::SplitFrom) {
+            append_trailer(&mut unit.body, "Split-from", target);
+        }
+        if let Some(identity) = operator {
+            findings.extend(crate::check::check_operator_signoff(
+                unit.body.as_deref().unwrap_or_default(),
+                identity,
+                unit_offset + 1,
+            ));
+        }
+    }
+    findings
+}
+
 fn validate_descendants<B: VcsBackend>(
     backend: &B,
     snapshot: &gitmonger_vcs::Snapshot,
-    original: &gitmonger_vcs::write::CommitRecord,
-) -> Result<Vec<gitmonger_vcs::write::CommitRecord>, ApplyError> {
+    original: &CommitRecord,
+    policy: &model::Policy,
+    operator: Option<&str>,
+) -> Result<Vec<CommitRecord>, ApplyError> {
+    let Some(ids) = validated_descendant_ids(snapshot, original)? else {
+        return Ok(Vec::new());
+    };
+    let mut descendants = Vec::new();
+    descendants
+        .try_reserve_exact(ids.len())
+        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
+    let mut parent = snapshot.target.clone();
+    let mut resources = DescendantResourceUsage::default();
+    for (index, oid) in ids.iter().enumerate() {
+        let record = read_descendant(
+            backend,
+            oid,
+            &parent,
+            index + 1,
+            policy,
+            operator,
+            &mut resources,
+        )?;
+        parent.clone_from(oid);
+        descendants.push(record);
+    }
+    Ok(descendants)
+}
+
+fn validated_descendant_ids<'a>(
+    snapshot: &'a gitmonger_vcs::Snapshot,
+    original: &CommitRecord,
+) -> Result<Option<&'a [String]>, ApplyError> {
     if snapshot.target == original.oid {
         if snapshot
             .descendants
@@ -164,7 +299,7 @@ fn validate_descendants<B: VcsBackend>(
                 "HEAD equals target but descendant evidence is non-empty",
             ));
         }
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let Some(ids) = snapshot.descendants.as_ref() else {
         return Err(ApplyError::new(
@@ -180,60 +315,124 @@ fn validate_descendants<B: VcsBackend>(
             "descendant evidence is empty, exceeds the safety bound, or does not end at HEAD",
         ));
     }
-    let mut descendants = Vec::new();
-    descendants
-        .try_reserve_exact(ids.len())
-        .map_err(|error| ApplyError::new("repo.resources", 5, error.to_string()))?;
-    let mut parent = snapshot.target.clone();
-    let mut total_message_bytes = 0usize;
-    let mut retained_metadata_bytes = 0usize;
-    for oid in ids {
-        let record = backend.read_commit(oid).map_err(ApplyError::backend)?;
-        if record.parents.len() != 1 || record.parents.first() != Some(&parent) {
-            return Err(ApplyError::new(
-                "repo.descendants",
-                5,
-                format!("descendant {oid} is not a single-parent continuation of {parent}"),
-            ));
-        }
-        if record.message.len() > MAX_DESCENDANT_MESSAGE_BYTES {
-            return Err(ApplyError::new(
-                "repo.resources",
-                5,
-                format!("descendant {oid} message exceeds {MAX_DESCENDANT_MESSAGE_BYTES} bytes"),
-            ));
-        }
-        total_message_bytes = total_message_bytes
-            .checked_add(record.message.len())
-            .ok_or_else(|| {
-                ApplyError::new("repo.resources", 5, "descendant message size overflow")
-            })?;
-        if total_message_bytes > MAX_DESCENDANT_MESSAGE_TOTAL_BYTES {
-            return Err(ApplyError::new(
-                "repo.resources",
-                5,
-                format!("descendant messages exceed {MAX_DESCENDANT_MESSAGE_TOTAL_BYTES} bytes"),
-            ));
-        }
-        if record.author.name.len() > MAX_DESCENDANT_IDENTITY_BYTES
-            || record.author.email.len() > MAX_DESCENDANT_IDENTITY_BYTES
-            || record.committer.name.len() > MAX_DESCENDANT_IDENTITY_BYTES
-            || record.committer.email.len() > MAX_DESCENDANT_IDENTITY_BYTES
-        {
-            return Err(ApplyError::new(
-                "repo.resources",
-                5,
-                format!("descendant {oid} identity exceeds {MAX_DESCENDANT_IDENTITY_BYTES} bytes"),
-            ));
-        }
-        let record_bytes = crate::resource::record_bytes(&record)
-            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
-        crate::resource::add_retained(&mut retained_metadata_bytes, record_bytes)
-            .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
-        parent.clone_from(oid);
-        descendants.push(record);
+    Ok(Some(ids))
+}
+
+#[derive(Default)]
+struct DescendantResourceUsage {
+    message_bytes: usize,
+    metadata_bytes: usize,
+}
+
+fn read_descendant<B: VcsBackend>(
+    backend: &B,
+    oid: &str,
+    parent: &str,
+    unit_number: usize,
+    policy: &model::Policy,
+    operator: Option<&str>,
+    resources: &mut DescendantResourceUsage,
+) -> Result<CommitRecord, ApplyError> {
+    let record = backend.read_commit(oid).map_err(ApplyError::backend)?;
+    validate_descendant_parent(oid, parent, &record)?;
+    add_descendant_message_bytes(oid, &record, &mut resources.message_bytes)?;
+    check_descendant_identity_size(oid, &record)?;
+    add_descendant_metadata_bytes(&record, &mut resources.metadata_bytes)?;
+    check_descendant_message(oid, &record, unit_number, policy, operator)?;
+    Ok(record)
+}
+
+fn validate_descendant_parent(
+    oid: &str,
+    parent: &str,
+    record: &CommitRecord,
+) -> Result<(), ApplyError> {
+    if record.parents.len() != 1 || record.parents.first().map(String::as_str) != Some(parent) {
+        return Err(ApplyError::new(
+            "repo.descendants",
+            5,
+            format!("descendant {oid} is not a single-parent continuation of {parent}"),
+        ));
     }
-    Ok(descendants)
+    Ok(())
+}
+
+fn add_descendant_message_bytes(
+    oid: &str,
+    record: &CommitRecord,
+    total_message_bytes: &mut usize,
+) -> Result<(), ApplyError> {
+    if record.message.len() > MAX_DESCENDANT_MESSAGE_BYTES {
+        return Err(ApplyError::new(
+            "repo.resources",
+            5,
+            format!("descendant {oid} message exceeds {MAX_DESCENDANT_MESSAGE_BYTES} bytes"),
+        ));
+    }
+    *total_message_bytes = total_message_bytes
+        .checked_add(record.message.len())
+        .ok_or_else(|| ApplyError::new("repo.resources", 5, "descendant message size overflow"))?;
+    if *total_message_bytes > MAX_DESCENDANT_MESSAGE_TOTAL_BYTES {
+        return Err(ApplyError::new(
+            "repo.resources",
+            5,
+            format!("descendant messages exceed {MAX_DESCENDANT_MESSAGE_TOTAL_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn check_descendant_identity_size(oid: &str, record: &CommitRecord) -> Result<(), ApplyError> {
+    if record.author.name.len() > MAX_DESCENDANT_IDENTITY_BYTES
+        || record.author.email.len() > MAX_DESCENDANT_IDENTITY_BYTES
+        || record.committer.name.len() > MAX_DESCENDANT_IDENTITY_BYTES
+        || record.committer.email.len() > MAX_DESCENDANT_IDENTITY_BYTES
+    {
+        return Err(ApplyError::new(
+            "repo.resources",
+            5,
+            format!("descendant {oid} identity exceeds {MAX_DESCENDANT_IDENTITY_BYTES} bytes"),
+        ));
+    }
+    Ok(())
+}
+
+fn add_descendant_metadata_bytes(
+    record: &CommitRecord,
+    retained_metadata_bytes: &mut usize,
+) -> Result<(), ApplyError> {
+    let record_bytes = crate::resource::record_bytes(record)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))?;
+    crate::resource::add_retained(retained_metadata_bytes, record_bytes)
+        .map_err(|message| ApplyError::new("repo.resources", 5, message))
+}
+
+fn check_descendant_message(
+    oid: &str,
+    record: &CommitRecord,
+    unit_number: usize,
+    policy: &model::Policy,
+    operator: Option<&str>,
+) -> Result<(), ApplyError> {
+    if policy.subject_only || policy.subject_max > 0 || policy.signoff {
+        let findings = crate::check::check_commit_subject_and_signoff(
+            policy,
+            &record.message,
+            unit_number,
+            operator,
+        );
+        if let Some(finding) = findings.first() {
+            return Err(ApplyError::new(
+                &finding.code,
+                2,
+                format!(
+                    "descendant {oid}: {} ({}). Include it in the split or change the policy.",
+                    finding.message, finding.code
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn check_publication<B: VcsBackend>(
@@ -385,6 +584,7 @@ fn minimum_policy_bytes(policy: &model::Policy, size: &mut usize) -> Option<()> 
         style,
         body_wrap,
         subject_max,
+        subject_only,
         require_trailers,
         deny_trailers,
         couples,
@@ -392,37 +592,66 @@ fn minimum_policy_bytes(policy: &model::Policy, size: &mut usize) -> Option<()> 
         author,
     } = policy;
 
+    minimum_policy_controls(size, *sign, *signer, *signoff, *style)?;
+    let _ = (body_wrap, subject_max); // Their canonical integer forms each occupy at least one byte.
+    add_minimum_bytes(size, 2)?;
+    minimum_policy_trailers(size, require_trailers, *subject_only, deny_trailers)?;
+    minimum_policy_couples(size, couples)?;
+    minimum_policy_other(size, gate, author.as_deref())?;
+    Some(())
+}
+
+fn minimum_policy_controls(
+    size: &mut usize,
+    sign: Option<bool>,
+    signer: model::Signer,
+    signoff: bool,
+    style: model::MessageStyle,
+) -> Option<()> {
     add_minimum_bytes(size, "[policy]".len())?;
     if let Some(sign) = sign {
-        add_minimum_bytes(size, if *sign { "true".len() } else { "false".len() })?;
+        minimum_bool_bytes(size, sign)?;
     }
-    add_minimum_string(
-        size,
-        match signer {
-            model::Signer::Gix => "gix",
-            model::Signer::Git => "git",
-        },
-    )?;
-    add_minimum_bytes(
-        size,
-        if *signoff {
-            "true".len()
-        } else {
-            "false".len()
-        },
-    )?;
-    add_minimum_string(
-        size,
-        match style {
-            model::MessageStyle::None => "none",
-            model::MessageStyle::Conventional => "conventional",
-            model::MessageStyle::Imperative => "imperative",
-        },
-    )?;
-    let _ = (body_wrap, subject_max); // Their canonical integer forms each occupy at least one byte.
-    add_minimum_bytes(size, 2)?; // The two integer fields, each at least one byte.
-    add_minimum_string_array(size, require_trailers)?;
-    add_minimum_string_array(size, deny_trailers)?;
+    add_minimum_string(size, signer_name(signer))?;
+    minimum_bool_bytes(size, signoff)?;
+    add_minimum_string(size, message_style_name(style))?;
+    Some(())
+}
+
+fn minimum_bool_bytes(size: &mut usize, value: bool) -> Option<()> {
+    add_minimum_bytes(size, (if value { "true" } else { "false" }).len())
+}
+
+fn signer_name(signer: model::Signer) -> &'static str {
+    match signer {
+        model::Signer::Gix => "gix",
+        model::Signer::Git => "git",
+    }
+}
+
+fn message_style_name(style: model::MessageStyle) -> &'static str {
+    match style {
+        model::MessageStyle::None => "none",
+        model::MessageStyle::Conventional => "conventional",
+        model::MessageStyle::Imperative => "imperative",
+    }
+}
+
+fn minimum_policy_trailers(
+    size: &mut usize,
+    required: &[String],
+    subject_only: bool,
+    denied: &[String],
+) -> Option<()> {
+    add_minimum_string_array(size, required)?;
+    if subject_only {
+        add_minimum_bytes(size, "true".len())?;
+    }
+    add_minimum_string_array(size, denied)?;
+    Some(())
+}
+
+fn minimum_policy_couples(size: &mut usize, couples: &[Vec<String>]) -> Option<()> {
     add_minimum_bytes(size, 2)?; // The outer `couples` array, including when empty.
     for couple in couples {
         add_minimum_bytes(size, 2)?; // Each nested array, including an empty one.
@@ -430,6 +659,10 @@ fn minimum_policy_bytes(policy: &model::Policy, size: &mut usize) -> Option<()> 
             add_minimum_string(size, path)?;
         }
     }
+    Some(())
+}
+
+fn minimum_policy_other(size: &mut usize, gate: &[String], author: Option<&str>) -> Option<()> {
     add_minimum_string_array(size, gate)?;
     if let Some(author) = author {
         add_minimum_string(size, author)?;
@@ -651,6 +884,7 @@ mod provenance_bound_tests {
                 style: MessageStyle::Conventional,
                 body_wrap: 72,
                 subject_max: 90,
+                subject_only: false,
                 require_trailers: vec!["Reviewed-by".into()],
                 deny_trailers: Vec::new(),
                 couples: vec![Vec::new(), vec!["src/a.rs".into()]],
@@ -767,5 +1001,179 @@ mod provenance_bound_tests {
             .expect_err("invalid plan remains a schema error");
         assert_eq!(error.code(), "plan.schema");
         assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[cfg(test)]
+mod descendant_bound_tests {
+    use super::{
+        MAX_DESCENDANT_IDENTITY_BYTES, MAX_DESCENDANT_MESSAGE_BYTES,
+        MAX_DESCENDANT_MESSAGE_TOTAL_BYTES, add_descendant_message_bytes,
+        check_descendant_identity_size, check_descendant_message, validate_descendant_parent,
+        validated_descendant_ids,
+    };
+    use crate::model::Policy;
+    use gitmonger_vcs::inspect::Snapshot;
+    use gitmonger_vcs::limits::MAX_DESCENDANT_COMMITS;
+    use gitmonger_vcs::write::{CommitRecord, Signature};
+
+    fn snapshot(target: &str, descendants: Option<Vec<String>>) -> Snapshot {
+        Snapshot {
+            head: None,
+            branch: None,
+            target: target.into(),
+            base: "base".into(),
+            range: None,
+            descendants,
+            target_tree: "target-tree".into(),
+            base_tree: "base-tree".into(),
+            parent_count: 1,
+            target_parent: Some("parent".into()),
+            dirty: false,
+            changes: Vec::new(),
+            renames: Vec::new(),
+            subjects: Vec::new(),
+        }
+    }
+
+    fn record(oid: &str, parents: Vec<&str>, message: String) -> CommitRecord {
+        let signature = Signature {
+            name: "A".into(),
+            email: "a@example.invalid".into(),
+            seconds: 0,
+            offset: 0,
+        };
+        CommitRecord {
+            oid: oid.into(),
+            tree: "tree".into(),
+            parents: parents.into_iter().map(str::to_owned).collect(),
+            author: signature.clone(),
+            committer: signature,
+            message,
+            extra_headers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn validated_descendant_chain_enforces_cap_and_consistent_termination() {
+        let original = record("head", Vec::new(), String::new());
+        let mut exact_chain = vec!["commit".to_owned(); MAX_DESCENDANT_COMMITS];
+        *exact_chain.last_mut().expect("non-empty cap") = original.oid.clone();
+        assert_eq!(
+            validated_descendant_ids(&snapshot("target", Some(exact_chain)), &original)
+                .expect("chain at cap is valid")
+                .expect("target is below head")
+                .len(),
+            MAX_DESCENDANT_COMMITS
+        );
+
+        let mut oversized_chain = vec!["commit".to_owned(); MAX_DESCENDANT_COMMITS + 1];
+        *oversized_chain.last_mut().expect("non-empty chain") = original.oid.clone();
+        let error = validated_descendant_ids(&snapshot("target", Some(oversized_chain)), &original)
+            .expect_err("chain above cap is rejected");
+        assert_eq!(error.code(), "repo.descendants");
+
+        for (description, target, descendants, valid) in [
+            ("tip without suffix", "head", None, true),
+            ("tip with empty suffix", "head", Some(Vec::new()), true),
+            ("tip with suffix", "head", Some(vec!["later".into()]), false),
+            ("missing suffix below head", "target", None, false),
+            ("empty suffix below head", "target", Some(Vec::new()), false),
+            (
+                "suffix not ending at head",
+                "target",
+                Some(vec!["other".into()]),
+                false,
+            ),
+        ] {
+            let snapshot = snapshot(target, descendants);
+            let result = validated_descendant_ids(&snapshot, &original);
+            assert_eq!(result.is_ok(), valid, "{description}: {result:?}");
+            if valid && target == "head" {
+                assert!(result.expect("tip is valid").is_none(), "{description}");
+            }
+        }
+    }
+
+    #[test]
+    fn descendant_parent_must_be_the_only_expected_parent() {
+        let valid = record("child", vec!["parent"], String::new());
+        assert!(validate_descendant_parent("child", "parent", &valid).is_ok());
+
+        for parents in [Vec::new(), vec!["parent", "merge"], vec!["other"]] {
+            let record = record("child", parents, String::new());
+            let error = validate_descendant_parent("child", "parent", &record)
+                .expect_err("invalid parent chain is rejected");
+            assert_eq!(error.code(), "repo.descendants");
+        }
+    }
+
+    #[test]
+    fn descendant_message_caps_accept_exact_limits_and_reject_overflow() {
+        let mut message_record = record(
+            "descendant",
+            vec!["parent"],
+            "x".repeat(MAX_DESCENDANT_MESSAGE_BYTES),
+        );
+        let mut total = 0;
+        assert!(add_descendant_message_bytes("descendant", &message_record, &mut total).is_ok());
+        assert_eq!(total, MAX_DESCENDANT_MESSAGE_BYTES);
+
+        message_record.message.push('x');
+        let error = add_descendant_message_bytes("descendant", &message_record, &mut 0)
+            .expect_err("message over individual cap is rejected");
+        assert_eq!(error.code(), "repo.resources");
+
+        let one_byte = record("descendant", vec!["parent"], "x".into());
+        let mut total = MAX_DESCENDANT_MESSAGE_TOTAL_BYTES - 1;
+        assert!(add_descendant_message_bytes("descendant", &one_byte, &mut total).is_ok());
+        assert_eq!(total, MAX_DESCENDANT_MESSAGE_TOTAL_BYTES);
+        let mut total = MAX_DESCENDANT_MESSAGE_TOTAL_BYTES;
+        let error = add_descendant_message_bytes("descendant", &one_byte, &mut total)
+            .expect_err("aggregate message bytes over cap are rejected");
+        assert_eq!(error.code(), "repo.resources");
+    }
+
+    #[test]
+    fn every_descendant_identity_field_obeys_its_exact_byte_limit() {
+        fn author_name(record: &mut CommitRecord) -> &mut String {
+            &mut record.author.name
+        }
+        fn author_email(record: &mut CommitRecord) -> &mut String {
+            &mut record.author.email
+        }
+        fn committer_name(record: &mut CommitRecord) -> &mut String {
+            &mut record.committer.name
+        }
+        fn committer_email(record: &mut CommitRecord) -> &mut String {
+            &mut record.committer.email
+        }
+
+        let fields: [fn(&mut CommitRecord) -> &mut String; 4] =
+            [author_name, author_email, committer_name, committer_email];
+        for field in fields {
+            let mut record = record("descendant", vec!["parent"], String::new());
+            *field(&mut record) = "x".repeat(MAX_DESCENDANT_IDENTITY_BYTES);
+            assert!(check_descendant_identity_size("descendant", &record).is_ok());
+            field(&mut record).push('x');
+            let error = check_descendant_identity_size("descendant", &record)
+                .expect_err("identity field above cap is rejected");
+            assert_eq!(error.code(), "repo.resources");
+        }
+    }
+
+    #[test]
+    fn enabled_one_character_subject_limit_accepts_one_and_rejects_two() {
+        let policy = Policy {
+            subject_max: 1,
+            ..Policy::default()
+        };
+        let mut record = record("descendant", vec!["parent"], "x\n".into());
+        assert!(check_descendant_message("descendant", &record, 1, &policy, None).is_ok());
+
+        record.message = "xy\n".into();
+        let error = check_descendant_message("descendant", &record, 1, &policy, None)
+            .expect_err("two-character subject exceeds enabled limit");
+        assert_eq!(error.code(), "message.subject_too_long");
     }
 }

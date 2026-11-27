@@ -26,6 +26,7 @@ From the repository root, use one Bash session.
    Exit 0 means the draft is ready. On exit 2, fix the reported problems. Stop on other errors.
 
 3. Edit `../split.toml`. Group related changes and review each commit message.
+   Review [message defaults](#generated-commit-messages).
 
 4. Check the plan.
 
@@ -116,7 +117,22 @@ then run `gitmonger undo --apply` only when you intend to restore it.
 
 `forge` defaults to GitHub, `origin` and prefix `gitmonger`; set with
 `--provider`, `--remote` and `--branch-prefix`. It prints commands, never pushes.
-`--independent` cherry-picks units separately onto the authored base; check for conflicts.
+`--independent` cherry-picks each unit with `-S -s` onto the authored base.
+Check conflicts.
+
+### Generated commit messages
+
+New Git plans use one subject of at most 50 Unicode scalar values, followed
+only by Git trailers. Apply signs with your configured GPG or SSH key and adds
+`Signed-off-by` with your Git identity. Preview is unsigned.
+
+In `[policy]`, set `subject_max` to change the limit or `subject_only = false`
+to allow prose. `sign` and `signoff` control the signature and trailer
+independently. For unsigned Jujutsu export, set both to `false`.
+
+Complete v1 plans and saved audits keep their original policy. Below-HEAD
+replay preserves descendant messages and identities. Include any descendant
+that needs a new subject or sign-off in the rewrite.
 
 ### Planning and assignment
 
@@ -209,10 +225,10 @@ flags fail. Each changed path goes to its last todo entry, so rebase's patch
 sequence is not reproduced.
 
 `churn` groups paths using blame and past changes. Select
-Jujutsu with `--jj-command`. `export-jj` supports one Git `HEAD` target, whole-path
-units, messages and bodies. It rejects ranges, hunks, signing or author policy,
+Jujutsu with `--jj-command`. `export-jj` supports one Git `HEAD` target,
+whole-path units, messages and bodies. It rejects ranges, hunks, author policy,
 schedules and checks. Its script checks target and clean state, then runs
-`verify`. jj owns metadata; unsigned output fails signature checks.
+`verify`; jj owns metadata.
 
 <a name="2--findings"></a>
 

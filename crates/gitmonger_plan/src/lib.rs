@@ -87,6 +87,64 @@ mod tests {
     }
 
     #[test]
+    fn directory_subjects_are_brief_for_long_unicode_and_odd_paths() {
+        let long = format!("{}/文件", "深".repeat(80));
+        let odd = "line\nbreak/quote\".txt";
+        let plan = super::directory(&snapshot(&[&long, odd])).expect("bounded snapshot");
+        for unit in &plan.units {
+            assert!(unit.message.chars().count() <= 50, "{:?}", unit.message);
+            assert!(
+                !unit.message.chars().any(char::is_control),
+                "{:?}",
+                unit.message
+            );
+        }
+        assert_eq!(
+            plan.policy.subject_max,
+            gitmonger_core::Policy::BRIEF_SUBJECT_MAX
+        );
+        assert!(plan.units.iter().any(|unit| unit.message == "Update files"));
+        assert!(
+            plan.units
+                .iter()
+                .any(|unit| unit.message.starts_with("Update files in"))
+        );
+    }
+
+    #[test]
+    fn directory_subject_at_limit_keeps_specific_unicode_directory() {
+        let directory = "界".repeat(32);
+        let path = format!("{directory}/a");
+        let plan = super::directory(&snapshot(&[&path])).expect("bounded snapshot");
+        let subject = &plan.units.first().expect("directory unit").message;
+        assert_eq!(subject.chars().count(), 50);
+        assert_eq!(subject, &format!("Update files in \"{directory}\""));
+    }
+
+    #[test]
+    fn conventional_fallback_keeps_its_category_and_style() {
+        let long = format!("{}/file", "界".repeat(100));
+        let input = snapshot(&[&long]);
+        let plan = super::directory(&input).expect("bounded snapshot");
+        assert_eq!(
+            plan.units.first().expect("directory unit").message,
+            "Update files"
+        );
+
+        let mut input = input;
+        input.subjects = ["feat: one", "fix: two", "docs: three", "chore: four"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let plan = super::directory(&input).expect("bounded snapshot");
+        assert_eq!(
+            plan.units.first().expect("directory unit").message,
+            "chore: update files"
+        );
+        assert_eq!(plan.policy.subject_max, 50);
+    }
+
+    #[test]
     fn directory_refuses_more_changes_than_a_plan_can_assign() {
         let mut input = snapshot(&[]);
         input.changes = vec![snapshot(&["a"]).changes[0].clone(); MAX_PLAN_ASSIGNMENTS + 1];

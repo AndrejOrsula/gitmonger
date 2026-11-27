@@ -124,32 +124,16 @@ fn directory_units(snapshot: &Snapshot) -> Vec<Unit> {
             }
         }
     }
-    let conventional = sampled_style(snapshot) == MessageStyle::Conventional;
+    let style = sampled_style(snapshot);
     let mut units = Vec::new();
-    while let Some((root, mut paths)) = groups.pop_first() {
-        let mut pending = BTreeSet::from([root.clone()]);
-        let mut visited = BTreeSet::new();
-        while let Some(group) = pending.pop_first() {
-            if !visited.insert(group.clone()) {
-                continue;
-            }
-            if let Some(neighbors) = links.get(&group) {
-                pending.extend(neighbors.iter().filter(|p| !visited.contains(*p)).cloned());
-            }
-            if let Some(more) = groups.remove(&group) {
-                paths.extend(more);
-            }
-        }
+    while let Some((root, paths)) = groups.pop_first() {
+        let paths = collect_linked_paths(&root, paths, &mut groups, &links);
         let location = if root.is_empty() {
             "root files".to_owned()
         } else {
             format!("files in {root:?}")
         };
-        let message = if conventional {
-            format!("chore: update {location}")
-        } else {
-            format!("Update {location}")
-        };
+        let message = update_subject(style, &location, "files");
         units.push(Unit {
             message,
             body: None,
@@ -158,6 +142,55 @@ fn directory_units(snapshot: &Snapshot) -> Vec<Unit> {
         });
     }
     units
+}
+
+fn collect_linked_paths(
+    root: &str,
+    mut paths: BTreeSet<String>,
+    groups: &mut BTreeMap<String, BTreeSet<String>>,
+    links: &BTreeMap<String, BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let mut pending = BTreeSet::from([root.to_owned()]);
+    let mut visited = BTreeSet::new();
+    while let Some(group) = pending.pop_first() {
+        if !visited.insert(group.clone()) {
+            continue;
+        }
+        if let Some(neighbors) = links.get(&group) {
+            pending.extend(
+                neighbors
+                    .iter()
+                    .filter(|path| !visited.contains(*path))
+                    .cloned(),
+            );
+        }
+        if let Some(more) = groups.remove(&group) {
+            paths.extend(more);
+        }
+    }
+    paths
+}
+
+/// Construct a generated, one-line subject within the brief policy's limit.
+///
+/// Short labels retain their established wording. Oversized labels collapse
+/// to a caller-provided category, avoiding misleading partial filenames.
+pub(crate) fn update_subject(style: MessageStyle, label: &str, fallback: &str) -> String {
+    let prefix = if style == MessageStyle::Conventional {
+        "chore: update "
+    } else {
+        "Update "
+    };
+    let candidate = format!("{prefix}{label}");
+    if candidate.chars().count() <= Policy::BRIEF_SUBJECT_MAX
+        && !candidate
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}'))
+    {
+        candidate
+    } else {
+        format!("{prefix}{fallback}")
+    }
 }
 
 fn sampled_style(snapshot: &Snapshot) -> MessageStyle {
@@ -194,7 +227,7 @@ pub fn directory(snapshot: &Snapshot) -> Result<Plan, DirectoryError> {
         },
         policy: Policy {
             style: sampled_style(snapshot),
-            ..Policy::default()
+            ..Policy::brief_signed()
         },
         units: draft.units,
     })
