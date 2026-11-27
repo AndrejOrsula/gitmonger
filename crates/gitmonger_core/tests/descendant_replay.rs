@@ -468,6 +468,70 @@ if Path("new.txt").exists():
     }
 
     #[test]
+    fn prune_keeps_older_undoable_pair_beside_newer_mismatched_pair() {
+        let result = (|| -> Result<(), Box<dyn StdError>> {
+            let fixture = fixture(1)?;
+            let report = gitmonger_core::apply(
+                fixture.repository.path(),
+                &plan(&fixture),
+                &ApplyOptions {
+                    write: true,
+                    ..ApplyOptions::default()
+                },
+            )?;
+            let backup_ref = report.backup_ref.as_deref().ok_or("backup")?;
+            let run_ref = report.run_ref.as_deref().ok_or("run")?;
+            let (backup_namespace, existing_slot) =
+                backup_ref.rsplit_once('/').ok_or("backup slot")?;
+            let existing_slot = existing_slot.parse::<u64>()?;
+            let imported_slot = existing_slot.checked_add(1).ok_or("slot overflow")?;
+            let (run_namespace, run_slot) = run_ref.rsplit_once('/').ok_or("run slot")?;
+            assert_eq!(run_slot.parse::<u64>()?, existing_slot);
+            let backup_branch = backup_namespace
+                .strip_prefix("refs/gitmonger/backup/")
+                .ok_or("backup namespace")?;
+            let run_branch = run_namespace
+                .strip_prefix("refs/gitmonger/run/")
+                .ok_or("run namespace")?;
+            assert_eq!(backup_branch, run_branch);
+            let imported_backup = format!("{backup_namespace}/{imported_slot}");
+            let imported_run = format!("{run_namespace}/{imported_slot}");
+            assert_ne!(imported_slot, existing_slot);
+            fixture
+                .repository
+                .git(&["update-ref", &imported_backup, &fixture.original_head])?;
+            fixture
+                .repository
+                .git(&["update-ref", &imported_run, &report.split_head])?;
+            assert_ne!(
+                fixture.repository.tree_oid(&imported_backup)?,
+                fixture.repository.tree_oid(&imported_run)?,
+                "imported pair must have mismatched trees"
+            );
+
+            let pruned = gitmonger_core::backups(
+                fixture.repository.path(),
+                /* prune */ true,
+                1,
+                /* write */ true,
+            )?;
+            assert!(pruned.applied);
+            assert!(!pruned.removed.iter().any(|name| name == backup_ref));
+            assert!(!pruned.removed.iter().any(|name| name == run_ref));
+            assert_eq!(
+                fixture.repository.rev_parse(backup_ref)?,
+                fixture.original_head
+            );
+
+            let undone = gitmonger_core::undo(fixture.repository.path(), true)?;
+            assert!(undone.applied);
+            assert_eq!(fixture.repository.head_oid()?, fixture.original_head);
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
     fn signed_reparent_recreates_good_descendant_signatures() {
         if gitmonger_fixtures::skip_without_host_tool(
             "signed_reparent_recreates_good_descendant_signatures",

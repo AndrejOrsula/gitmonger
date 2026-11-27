@@ -153,11 +153,7 @@ pub(super) fn find_completed<B: VcsBackend>(
         let Some((backup, run)) = super::pair(members) else {
             continue;
         };
-        let receipt = members
-            .iter()
-            .copied()
-            .find(|entry| entry.kind == BackupKind::Reparent);
-        match super::reparent::completed(backend, backup, run, receipt) {
+        match completed_pair(backend, backup, run, members) {
             Ok(completed) => return Ok(completed),
             Err(detail) => findings.push(super::finding(
                 "admin.incomplete_slot",
@@ -171,6 +167,20 @@ pub(super) fn find_completed<B: VcsBackend>(
     );
     error.findings.clone_from(findings);
     Err(error)
+}
+
+/// Apply undo's completion checks to one backup/run slot.
+pub(super) fn completed_pair<B: VcsBackend>(
+    backend: &B,
+    backup: &SlotRef,
+    run: &SlotRef,
+    members: &[&SlotRef],
+) -> Result<Completed, String> {
+    let receipt = members
+        .iter()
+        .copied()
+        .find(|entry| entry.kind == BackupKind::Reparent);
+    super::reparent::completed(backend, backup, run, receipt)
 }
 
 pub(super) fn apply_undo_write<B: UndoBackend>(

@@ -10,15 +10,10 @@ Under [SemVer](https://semver.org/spec/v2.0.0.html), minor releases before 1.0.0
 
 ### Changed
 
-- Native Git plans now default to brief, signed messages with operator sign-off.
-  See [message defaults](docs/commands.md#generated-commit-messages).
-- Builds require Rust 1.95.0 or later. Shell completions use
-  `clap_complete` 4.6.12, manuals use `clap_mangen` 0.3.4, and TOML plans and
-  configuration use `toml` 1.2.
-- The `plan` walkthrough saves the source commit before preview; the [automation guide](docs/automation.md)
-  explains import failures without a draft. Help and errors call test and build
-  commands “checks”; the CLI leads with `plan`, `check`, `apply`, `verify` and
-  `undo`.
+- Pruning keeps the newest undoable backup/run pairs per branch, even when a newer pair has mismatched trees.
+- New Git plans default to brief, signed commits with `Signed-off-by`. See [message defaults](docs/commands.md#generated-commit-messages).
+- Requires Rust 1.95.0+. Uses `clap_complete` 4.6.12, `clap_mangen` 0.3.4 and `toml` 1.2.
+- The CLI puts common commands first and calls tests and builds “checks.” See the [automation guide](docs/automation.md).
 
 ### Security
 

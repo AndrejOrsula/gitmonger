@@ -41,7 +41,7 @@ use reparent::{read_plan_from_tree, run_records, source_suffix, verify_hunk_edit
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::error::Error as StdError;
 
     use gitmonger_fixtures::blob_fixture;
@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_retention_spares_completed_pairs_behind_failed_runs() {
+    fn prune_retention_spares_selected_pairs_behind_failed_runs() {
         let slot = |slot, kind| SlotRef {
             name: format!("refs/gitmonger/{kind:?}/main/{slot}"),
             oid: "abc".to_owned(),
@@ -239,24 +239,32 @@ mod tests {
             slot,
             kind,
         };
-        let select = |entries: &[SlotRef], keep| {
+        let select = |entries: &[SlotRef], keep, undoable: &BTreeSet<(&str, u64)>| {
             let valid = entries.iter().map(|entry| entry.name.clone()).collect();
-            select_prune(&group_slots(entries), keep, &valid)
+            let groups = group_slots(entries);
+            select_prune(&groups, keep, &valid, undoable)
         };
 
-        // One completed apply followed by three failed ones: the only pair
-        // that `undo` can restore is older than the newest three slots.
-        let failed_after_completed = [
+        // A structural pair behind three run-only slots remains protected
+        // even when this selector fixture confirms no undoable pairs.
+        let structural_pair_behind_runs = [
             slot(1, BackupKind::Backup),
             slot(1, BackupKind::Run),
             slot(2, BackupKind::Run),
             slot(3, BackupKind::Run),
             slot(4, BackupKind::Run),
         ];
-        assert_eq!(select(&failed_after_completed, 3), Vec::<String>::new());
+        let no_verified_pairs = BTreeSet::new();
+        assert_eq!(
+            select(&structural_pair_behind_runs, 3, &no_verified_pairs),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            select(&structural_pair_behind_runs, 1, &no_verified_pairs),
+            ["refs/gitmonger/Run/main/2", "refs/gitmonger/Run/main/3",]
+        );
 
-        // Retention still prunes: the newest slot and the newest completed
-        // pair stay, the older pair and the older failed run go.
+        // The newest slot and supplied undoable pair stay; older slots go.
         let mixed = [
             slot(1, BackupKind::Backup),
             slot(1, BackupKind::Run),
@@ -266,14 +274,14 @@ mod tests {
             slot(4, BackupKind::Run),
         ];
         assert_eq!(
-            select(&mixed, 1),
+            select(&mixed, 1, &BTreeSet::from([("main", 2)])),
             [
                 "refs/gitmonger/Backup/main/1",
                 "refs/gitmonger/Run/main/1",
                 "refs/gitmonger/Run/main/3",
             ]
         );
-        assert_eq!(select(&mixed, 0).len(), mixed.len());
+        assert_eq!(select(&mixed, 0, &BTreeSet::new()).len(), mixed.len());
     }
 
     #[test]
@@ -403,6 +411,111 @@ mod tests {
     }
 
     #[test]
+    fn prune_keeps_valid_backup_orphans_and_older_undoable_pair() {
+        let result = (|| -> Result {
+            let fixture = blob_fixture()?;
+            let repository = fixture.fixture().repository();
+            let original = fixture.fixture().base_oid().to_owned();
+            let mut plan = model::parse(fixture.reference_plan(), PlanFormat::Toml)?;
+            plan.policy.sign = Some(false);
+            let applied = apply(
+                repository.path(),
+                &plan,
+                &ApplyOptions {
+                    write: true,
+                    ..ApplyOptions::default()
+                },
+            )?;
+            let backup_ref = applied.backup_ref.as_deref().ok_or("backup ref")?;
+            let run_ref = applied.run_ref.as_deref().ok_or("run ref")?;
+            let (backup_prefix, slot_text) = backup_ref.rsplit_once('/').ok_or("backup slot")?;
+            let (run_prefix, run_slot_text) = run_ref.rsplit_once('/').ok_or("run slot")?;
+            let branch = backup_prefix
+                .strip_prefix(super::BACKUP_PREFIX)
+                .ok_or("backup branch")?;
+            assert_eq!(run_prefix.strip_prefix(super::RUN_PREFIX), Some(branch));
+            let slot = slot_text.parse::<u64>()?;
+            assert_eq!(run_slot_text.parse::<u64>()?, slot);
+            let old_run_slot = slot.checked_sub(3).ok_or("old run slot")?;
+            let orphan_backup_slot = slot.checked_sub(2).ok_or("orphan backup slot")?;
+            let mismatched_slot = slot.checked_add(1).ok_or("mismatched slot")?;
+            let newest_run_slot = slot.checked_add(2).ok_or("newest run slot")?;
+            let old_run = format!("{run_prefix}/{old_run_slot}");
+            let orphan_backup = format!("{backup_prefix}/{orphan_backup_slot}");
+            let mismatched_backup = format!("{backup_prefix}/{mismatched_slot}");
+            let mismatched_run = format!("{run_prefix}/{mismatched_slot}");
+            let newest_run = format!("{run_prefix}/{newest_run_slot}");
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let runner = writer.runner()?;
+            writer.edit_refs(
+                &[
+                    RefEdit {
+                        name: old_run.clone(),
+                        expected: None,
+                        new: Some(applied.head.clone()),
+                    },
+                    RefEdit {
+                        name: orphan_backup.clone(),
+                        expected: None,
+                        new: Some(original.clone()),
+                    },
+                    RefEdit {
+                        name: mismatched_backup.clone(),
+                        expected: None,
+                        new: Some(original),
+                    },
+                    RefEdit {
+                        name: mismatched_run.clone(),
+                        expected: None,
+                        new: Some(applied.head.clone()),
+                    },
+                    RefEdit {
+                        name: newest_run.clone(),
+                        expected: None,
+                        new: Some(applied.head),
+                    },
+                ],
+                &runner,
+            )?;
+            drop(writer);
+            assert_ne!(
+                repository.tree_oid(&mismatched_backup)?,
+                repository.tree_oid(&mismatched_run)?,
+                "newer imported pair must have mismatched trees"
+            );
+
+            let preview = super::backups(repository.path(), true, 1, false)?;
+            assert_eq!(preview.selected.as_slice(), std::slice::from_ref(&old_run));
+            assert_eq!(preview.summary.selected, preview.selected.len());
+            assert_eq!(preview.removed, Vec::<String>::new());
+            assert_eq!(preview.summary.removed, 0);
+            assert!(!preview.applied);
+
+            let pruned = super::backups(repository.path(), true, 1, true)?;
+            assert!(pruned.applied);
+            assert_eq!(pruned.selected.as_slice(), std::slice::from_ref(&old_run));
+            assert_eq!(pruned.summary.selected, pruned.selected.len());
+            assert_eq!(pruned.removed.as_slice(), std::slice::from_ref(&old_run));
+            assert_eq!(pruned.summary.removed, 1);
+            let remaining = super::backups(repository.path(), false, 1, false)?;
+            let names = remaining
+                .refs
+                .iter()
+                .map(|reference| reference.name.as_str())
+                .collect::<BTreeSet<_>>();
+            assert!(names.contains(orphan_backup.as_str()));
+            assert!(names.contains(backup_ref));
+            assert!(names.contains(run_ref));
+            assert!(names.contains(mismatched_backup.as_str()));
+            assert!(names.contains(mismatched_run.as_str()));
+            assert!(names.contains(newest_run.as_str()));
+            assert!(!names.contains(old_run.as_str()));
+            Ok(())
+        })();
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
     fn prune_partial_error_reports_removed_refs() -> Result {
         let fixture = blob_fixture()?;
         let repository = fixture.fixture().repository();
@@ -416,6 +529,42 @@ mod tests {
                 ..ApplyOptions::default()
             },
         )?;
+
+        let writer = Writer::open(repository.path(), Storage::Persistent)?;
+        let mut backend = PruneBackend {
+            writer,
+            edits: 1,
+            reject_unbounded: false,
+            reject_bounded: false,
+            bounded_limit: Cell::new(0),
+            record_overrides: BTreeMap::new(),
+        };
+        let Err(error) = super::listing::backups_backend(&mut backend, true, 0, true) else {
+            return Err("injected immediate prune failure unexpectedly succeeded".into());
+        };
+        let partial = error
+            .partial
+            .as_ref()
+            .ok_or("immediate prune report was not retained")?;
+        if partial.selected.len() != 2
+            || partial.summary.selected != 2
+            || !partial.removed.is_empty()
+            || partial.summary.removed != 0
+            || !partial.applied
+        {
+            return Err("empty partial prune report lost cleanup state".into());
+        }
+        if !error
+            .message()
+            .contains("no administrative refs were removed before the failure")
+        {
+            return Err("immediate prune error omitted the zero-removal detail".into());
+        }
+        let remaining = backend.writer.refs(super::BACKUP_PREFIX)?.len()
+            + backend.writer.refs(super::RUN_PREFIX)?.len();
+        if remaining != 2 {
+            return Err("immediate prune failure removed administrative refs".into());
+        }
 
         let writer = Writer::open(repository.path(), Storage::Persistent)?;
         let mut backend = PruneBackend {

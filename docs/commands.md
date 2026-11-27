@@ -191,12 +191,12 @@ selected checks, verification (including an exact final tree match) and checkout
 restoration. Apply, undo, pruning and verify with a check share a lock and guard
 across worktrees.
 
-Undo needs a clean working copy, completed run, matching backup and source
-record, and branch still at that run. Inspect the preview. Pruning requires
-`--prune --apply`; it keeps newest `--keep` slots and newest slots with both ref
-kinds per branch (default three). Readable refs with mismatched trees count, but
-undo skips them. Review the `undo` choice and prune preview. `--keep 0` selects
-all eligible refs.
+Undo needs a clean worktree, a completed run with matching backup and source
+records, and the branch still at that run. Review the undo and prune previews.
+`backups --prune --apply` keeps the newest `--keep` slots, paired slots and
+undoable backup/run pairs per branch (default three), then deletes eligible refs.
+A mismatched pair may count as a slot, but it cannot displace the newest undoable
+pairs. Compare previews before deleting refs. `--keep 0` selects all eligible refs.
 
 Checks run serially from the repository root without a shell or wrapper, using
 your environment and tools. Base and target checks run first. Gitmonger reports

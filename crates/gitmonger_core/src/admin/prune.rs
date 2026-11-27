@@ -1,19 +1,21 @@
 //! Prune selection over the inventory.
 
 use super::{AdminError, BackupKind, SlotKey, SlotRef};
+use gitmonger_vcs::write::VcsBackend;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Selects the refs that `backups --prune` removes.
 ///
-/// Retain the newest `keep` slots and the newest `keep` slots with both refs
-/// per branch. Undo validates their trees and saved plan commits separately.
+/// Retain the newest `keep` slots, paired slots and undoable pairs per branch.
 pub(super) fn select_prune(
     groups: &BTreeMap<SlotKey, Vec<&SlotRef>>,
     keep: usize,
     valid: &BTreeSet<String>,
+    undoable: &BTreeSet<(&str, u64)>,
 ) -> Vec<String> {
     let mut retained = newest_slots(groups, keep, |_| true);
     retained.extend(newest_slots(groups, keep, super::is_pair));
+    retained.extend(undoable.iter().copied());
     let mut selected = Vec::new();
     for (key, members) in groups {
         if retained.contains(&(key.branch.as_str(), key.slot)) {
@@ -33,28 +35,45 @@ pub(super) fn select_prune(
     selected
 }
 
+/// Retain the newest slots that pass the same completion checks as undo.
+pub(super) fn newest_undoable_slots<'a, B: VcsBackend>(
+    backend: &B,
+    groups: &'a BTreeMap<SlotKey, Vec<&SlotRef>>,
+    keep: usize,
+    valid: &BTreeSet<String>,
+) -> BTreeSet<(&'a str, u64)> {
+    newest_slots(groups, keep, |members| {
+        let Some((backup, run)) = super::pair(members) else {
+            return false;
+        };
+        members.iter().all(|entry| valid.contains(&entry.name))
+            && super::undo::completed_pair(backend, backup, run, members).is_ok()
+    })
+}
+
+/// Select newest slots matching the supplied retention rule.
 fn newest_slots<'a>(
     groups: &'a BTreeMap<SlotKey, Vec<&SlotRef>>,
     keep: usize,
-    counts: impl Fn(&[&SlotRef]) -> bool,
+    mut counts: impl FnMut(&[&SlotRef]) -> bool,
 ) -> BTreeSet<(&'a str, u64)> {
-    let mut by_branch: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-    for (key, members) in groups {
+    let mut retained = BTreeSet::new();
+    if keep == 0 {
+        return retained;
+    }
+
+    let mut retained_per_branch = BTreeMap::<&str, usize>::new();
+    for (key, members) in groups.iter().rev() {
+        let branch = key.branch.as_str();
+        if retained_per_branch.get(branch).copied().unwrap_or_default() >= keep {
+            continue;
+        }
         if counts(members) {
-            by_branch
-                .entry(key.branch.as_str())
-                .or_default()
-                .push(key.slot);
+            retained.insert((branch, key.slot));
+            *retained_per_branch.entry(branch).or_default() += 1;
         }
     }
-    for slots in by_branch.values_mut() {
-        slots.sort_unstable_by(|left, right| right.cmp(left));
-        slots.dedup();
-    }
-    by_branch
-        .iter()
-        .flat_map(|(branch, slots)| slots.iter().take(keep).map(|slot| (*branch, *slot)))
-        .collect()
+    retained
 }
 
 pub(super) fn selected_ref_index(selected: &[String]) -> Result<HashSet<&str>, AdminError> {

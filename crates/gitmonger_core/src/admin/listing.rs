@@ -3,7 +3,7 @@
 use super::inventory as inventory_ops;
 use super::prune;
 use super::{AdminError, AdminSummary, BackupsReport, SlotRef};
-use gitmonger_vcs::write::{RefEdit, Storage, VcsBackend, Writer};
+use gitmonger_vcs::write::{BackendError, RefEdit, Storage, VcsBackend, Writer};
 use std::path::Path;
 
 /// List administrative refs and optionally remove old safe-to-prune slots.
@@ -48,7 +48,7 @@ pub(super) fn backups_backend<B: VcsBackend>(
     write: bool,
 ) -> Result<BackupsReport, AdminError> {
     let inventory = inventory_ops::inventory(backend)?;
-    let mut findings = inventory.findings.clone();
+    let mut findings = inventory.findings;
     let valid = inventory_ops::valid_targets(backend, &inventory.entries, &mut findings);
 
     let groups = inventory_ops::group_slots(&inventory.entries);
@@ -56,86 +56,76 @@ pub(super) fn backups_backend<B: VcsBackend>(
     let orphaned = inventory_ops::orphan_count(&groups);
 
     let selected = if prune {
-        prune::select_prune(&groups, keep, &valid)
+        let undoable = prune::newest_undoable_slots(backend, &groups, keep, &valid);
+        prune::select_prune(&groups, keep, &valid, &undoable)
     } else {
         Vec::new()
-    };
-    let selected_index = if write {
-        Some(prune::selected_ref_index(&selected)?)
-    } else {
-        None
     };
     let paired = groups
         .values()
         .filter(|members| inventory_ops::is_pair(members))
         .count();
-    let mut removed = Vec::new();
-    if write {
-        let runner = backend.runner().map_err(AdminError::from)?;
-        for entry in &inventory.entries {
-            if !selected_index
-                .as_ref()
-                .is_some_and(|names| names.contains(entry.name.as_str()))
-            {
-                continue;
-            }
-            if let Err(failure) = backend.edit_refs(
-                &[RefEdit {
-                    name: entry.name.clone(),
-                    expected: Some(entry.oid.clone()),
-                    new: None,
-                }],
-                &runner,
-            ) {
-                let mut error = AdminError::from(failure);
-                let detail = if removed.is_empty() {
-                    "no administrative refs were removed before the failure".to_owned()
-                } else {
-                    format!(
-                        "already removed administrative refs: {}",
-                        removed.join(", ")
-                    )
-                };
-                error.message.push_str("; ");
-                error.message.push_str(&detail);
-                error.findings.clone_from(&findings);
-                error.partial = Some(Box::new(BackupsReport {
-                    refs: inventory.entries.iter().map(SlotRef::to_report).collect(),
-                    findings: findings.clone(),
-                    summary: AdminSummary {
-                        refs: inventory.all_refs,
-                        recognized: inventory.entries.len(),
-                        paired,
-                        malformed: inventory.malformed,
-                        orphaned,
-                        selected: selected.len(),
-                        removed: removed.len(),
-                    },
-                    selected: selected.clone(),
-                    removed: removed.clone(),
-                    applied: true,
-                }));
-                return Err(error);
-            }
-            removed.push(entry.name.clone());
-        }
-    }
-
-    let summary = AdminSummary {
-        refs: inventory.all_refs,
-        recognized: inventory.entries.len(),
-        paired,
-        malformed: inventory.malformed,
-        orphaned,
-        selected: selected.len(),
-        removed: removed.len(),
-    };
-    Ok(BackupsReport {
+    let report = BackupsReport {
         refs: inventory.entries.iter().map(SlotRef::to_report).collect(),
         findings,
-        summary,
+        summary: AdminSummary {
+            refs: inventory.all_refs,
+            recognized: inventory.entries.len(),
+            paired,
+            malformed: inventory.malformed,
+            orphaned,
+            selected: selected.len(),
+            removed: 0,
+        },
         selected,
-        removed,
+        removed: Vec::new(),
         applied: write && prune,
-    })
+    };
+    if write {
+        return remove_selected_refs(backend, &inventory.entries, report);
+    }
+    Ok(report)
+}
+
+fn remove_selected_refs<B: VcsBackend>(
+    backend: &mut B,
+    entries: &[SlotRef],
+    mut report: BackupsReport,
+) -> Result<BackupsReport, AdminError> {
+    let selected = prune::selected_ref_index(&report.selected)?;
+    let runner = backend.runner().map_err(AdminError::from)?;
+    for entry in entries {
+        if !selected.contains(entry.name.as_str()) {
+            continue;
+        }
+        let edit = RefEdit {
+            name: entry.name.clone(),
+            expected: Some(entry.oid.clone()),
+            new: None,
+        };
+        if let Err(failure) = backend.edit_refs(&[edit], &runner) {
+            drop(selected);
+            return Err(partial_prune_error(failure, report));
+        }
+        report.removed.push(entry.name.clone());
+        report.summary.removed = report.removed.len();
+    }
+    Ok(report)
+}
+
+fn partial_prune_error(failure: BackendError, report: BackupsReport) -> AdminError {
+    let mut error = AdminError::from(failure);
+    let detail = if report.removed.is_empty() {
+        "no administrative refs were removed before the failure".to_owned()
+    } else {
+        format!(
+            "already removed administrative refs: {}",
+            report.removed.join(", ")
+        )
+    };
+    error.message.push_str("; ");
+    error.message.push_str(&detail);
+    error.findings.clone_from(&report.findings);
+    error.partial = Some(Box::new(report));
+    error
 }
