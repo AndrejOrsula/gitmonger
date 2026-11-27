@@ -1,272 +1,195 @@
 # User guide and command reference
 
-Each unit in a plan becomes one commit.
+Each plan unit becomes one commit.
 
 ## Preview your first split
 
-From the repository root, use one Bash session.
+1. In Bash, record your branch and source commit from the repository root.
 
-1. Save the branch and source commit.
-
-   ```console
+   ```sh
    git status --short --branch
    split_branch=$(git branch --show-current)
    split_target=$(git rev-parse --verify 'HEAD^{commit}')
    git rev-list --parents -n 1 "$split_target"
    ```
 
-   Stop if there are changes, no current branch or anything besides two commit IDs.
+   Stop unless the branch is clean and the last line shows exactly two IDs (commit and parent). Do not use detached `HEAD`.
 
-2. Create a plan outside the repository; Bash refuses to overwrite it.
+2. Save the draft outside the repository. Bash protects an existing `../split.toml`.
 
-   ```console
+   ```sh
    (set -o noclobber; gitmonger plan "$split_target" --strategy dep > ../split.toml)
    ```
 
-   Exit 0 means the draft is ready. On exit 2, fix the reported problems. Stop on other errors.
+   Edit the units and messages. On exit 2, repair the draft if present. Stop on other errors.
 
-3. Edit `../split.toml`. Group related changes and review each commit message.
-   Review [message defaults](#generated-commit-messages).
+3. Check the draft and preview the split.
 
-4. Check the plan.
-
-   ```console
-   gitmonger check ../split.toml
+   ```sh
+   gitmonger check ../split.toml && gitmonger apply ../split.toml
    ```
 
-   On success, explain warnings with `gitmonger --explain <code>`.
-
-5. Preview the split.
-
-   ```console
-   gitmonger apply ../split.toml
-   ```
-
-   Confirm `applied=false` and matching `split_tree`, `tree` and `original_tree`.
-   It writes nothing and skips checks and signing. Stop if commits look wrong.
+   Review warnings and commits. Confirm `applied=false` and that `split_tree`, `tree` and `original_tree` match.
 
 ## Apply the reviewed split
 
-Apply rewrites branch history. Keep Bash open.
+In the same Bash session, confirm `git status --short --branch` shows only the branch line. Choose a trusted project check for the command below. Apply uses your [signing settings](#generated-commit-messages).
 
-1. Choose a trusted test or build command from the README or CI. Checks run
-   directly, without a shell. Configure signing if needed. Python imports use a
-   separate interpreter; see [Python imports](#python-imports).
+```sh
+test "$(git branch --show-current)" = "$split_branch" &&
+  test "$(git rev-parse --verify HEAD)" = "$split_target" &&
+  gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
+```
 
-2. Confirm status shows only the branch line.
+Confirm `apply: ok`, `applied=true`, matching trees, the requested check results and `check restored=true`. [Stop on failure](#if-a-command-fails). Verify the result against the saved source.
 
-   ```console
-   git status --short --branch
-   ```
+```sh
+gitmonger verify "$split_target^..HEAD" --against "$split_target"
+```
 
-3. Replace the Cargo command with your test command. The saved branch-name and
-   HEAD checks must pass before applying the plan.
-
-   ```console
-   test "$(git branch --show-current)" = "$split_branch" &&
-     test "$(git rev-parse --verify HEAD)" = "$split_target" &&
-     gitmonger apply ../split.toml --gate "cargo test --workspace --all-targets --locked" --no-gate-cache --apply
-   ```
-
-   A failed check on the base or target exits 5. A failed check on a split commit exits 3.
-
-4. Confirm `apply: ok`, `applied=true`, matching `split_tree`, `tree` and
-   `original_tree`, requested check results and `check restored=true`. On failure,
-   follow [If a command fails](#if-a-command-fails).
-
-5. Compare with the saved source.
-
-   ```console
-   gitmonger verify "$split_target^..HEAD" --against "$split_target"
-   ```
-
-   Confirm `verify: ok` and `matches=true`. No signer needed. Use
-   `--require-good-signature` for status `G`, or `--allow-unsigned` for unsigned
-   history with a warning.
+Confirm `verify: ok` and `matches=true`.
 
 ### If a command fails
 
-Keep backup and run refs. Inspect `git status --short`, `git log -1 --oneline`
-and `gitmonger backups`. Follow [Safety](#3--safety). Do not retry blindly,
-reset or clean.
+Keep backup and run refs. Inspect `git status --short`, `git log -1 --oneline` and `gitmonger backups`. Preserve local edits before retrying. See [recovery steps](#3--safety).
 
 ### Undo a completed split
 
-Undo is optional. Preview with `gitmonger undo`, inspect the selected backup,
-then run `gitmonger undo --apply` only when you intend to restore it.
+`gitmonger undo` previews the newest completed run. Inspect the backup and [undo preconditions](#3--safety) before running `gitmonger undo --apply`.
 
-<a name="1--commands"></a>
+## JSON output
+
+`--format json` writes one `gitmonger.result.v1` object to stdout. Diagnostics go to stderr. Help and version use plain text. Capture stdout, stderr and exit status separately. Reject malformed envelopes and any `ok` value inconsistent with the exit status.
+
+Read `schema`, `command`, `ok`, `findings` and `summary` from every result. Identify problems by [finding code](#2--findings). Success is exit 0 with `ok: true`, including for `check` and `explain`.
+
+| Command | Result fields |
+| --- | --- |
+| `plan`, `plan-jj`, `import-todo`, `import-hc` | A `plan` on success. Exit 2 has `ok: false` and may include a repairable draft. |
+| `apply` preview | `applied: false`, `unsigned_preview: true`, `gate: null`. |
+| `apply --apply` | `applied: true`, `unsigned_preview: false`. Inspect tree and check results. |
+| `verify` | `matches: true`. |
+| `undo --apply` | `applied: true` and the intended commit in `to`. |
+
+JSON and TOML plans use the same fields. See the [plan schema](../schemas/plan.v1.json).
+
+## Exit codes
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success, possibly with warnings |
+| 1 | Usage error or unreadable input |
+| 2 | Invalid plan or malformed/unsupported input |
+| 3 | Requested check failed, e.g. on a split commit |
+| 4 | Tree, signature or descendant verification failed |
+| 5 | Unsuitable repository state, including failed base or target checks |
+| 129, 130, 143 | Interrupted by SIGHUP, SIGINT or SIGTERM |
+
+## Developer tools
+
+- `cargo dev links --check` checks local links and anchors in up to 256
+  files per run (including targets read for anchors), 1 MiB per file and 8 levels
+  under `docs/`.
 
 ## 1 — Commands
 
 | Command | Purpose |
 | --- | --- |
-| `plan [<commit>]` or `plan <base>..<head>` | Draft a commit or range plan; default `HEAD`. |
+| `plan [<commit>]` or `plan <base>..<head>` | Draft a plan for the given range or commit (default `HEAD`). |
 | `check <plan>` / `explain <plan>` / `order <plan>` | Validate, explain or order dependencies. |
 | `hunks <commit-or-range>` | List hunk indices, fingerprints, headers and symbols. |
-| `apply <plan>` | Preview; `--apply` publishes after checks. |
+| `apply <plan>` | Preview a split. Add `--apply` to update the branch. |
 | `verify <base>..<head> --against <commit>` | Check trees, coverage, signatures and saved-plan changes. |
-| `undo` | Preview restoration of the newest completed run. |
-| `backups [--prune] [--keep N]` | List refs; `--prune --apply` prunes. |
-| `unlock` | Inspect the lock; `--apply` removes a proven stale lock. |
-| `import-todo <todo> --range <base>..<head>` | Convert a rebase todo to a range plan. |
-| `import-hc <rewrite> --evidence <log>` | Convert one hc rewrite and matching log to a checked plan. |
-| `forge <base>..<head> --base <branch>` | Print review and push commands for inspection. |
+| `undo` | [Preview or restore a backup](#undo-a-completed-split). |
+| `backups [--prune] [--keep N]` | List or [prune recovery refs](#3--safety). |
+| `unlock` | Inspect or [remove a stale lock](#3--safety). |
+| `import-todo <todo> --range <base>..<head>` | Convert a rebase todo. |
+| `import-hc <rewrite> --evidence <log>` | Convert an hc rewrite and log. |
+| `forge <base>..<head> --base <branch>` | Print review and push commands. |
 | `resolve-jj <change>` / `plan-jj <change>` / `export-jj <plan>` | Resolve jj IDs, draft directory plans or print a checked script. |
-| `completions <shell>` / `man` | Generate shell completions or the manual. |
+| `completions <shell>` / `man` | Generate completions or a manual without a repository. |
 
-`forge` defaults to GitHub, `origin` and prefix `gitmonger`; set with
-`--provider`, `--remote` and `--branch-prefix`. It prints commands, never pushes.
-`--independent` cherry-picks each unit with `-S -s` onto the authored base.
-Check conflicts.
+`forge` prints commands for you to run. It defaults to GitHub (`--provider`), `origin` (`--remote`) and `gitmonger` (`--branch-prefix`). With `--independent`, the printed commands cherry-pick each unit with `-S -s` onto the authored base. Check for conflicts.
 
 ### Generated commit messages
 
-New Git plans use one subject of at most 50 Unicode scalar values, followed
-only by Git trailers. Apply signs with your configured GPG or SSH key and adds
-`Signed-off-by` with your Git identity. Preview is unsigned.
+New Git plans use a brief one-line subject of at most 50 Unicode scalar values, then only Git trailers. Apply signs with your configured GPG or SSH key and adds `Signed-off-by` with your Git identity.
 
-In `[policy]`, set `subject_max` to change the limit or `subject_only = false`
-to allow prose. `sign` and `signoff` control the signature and trailer
-independently. For unsigned Jujutsu export, set both to `false`.
+Set `[policy]` `subject_max` to change the limit or `subject_only = false` to allow prose. Set both `sign` and `signoff` to `false` for unsigned Jujutsu export.
 
-Complete v1 plans and saved audits keep their original policy. Below-HEAD
-replay preserves descendant messages and identities. Include any descendant
-that needs a new subject or sign-off in the rewrite.
+Complete v1 plans and saved audits keep their policy. Include descendants in the rewrite if they need new subjects or sign-offs.
 
 ### Planning and assignment
 
-Plans are limited to 8,388,608 bytes (8 MiB).
+Choose `dir`, `dep`, `churn` (blame and past changes).
 
-Supports TOML 1.1 and JSON. Malformed input is a usage error; missing, unknown
-or wrongly typed fields fail `plan.schema`. Exit 2 may return a draft to repair.
+Use TOML 1.1 or JSON. Plans are limited to 8,388,608 bytes (8 MiB). Malformed input is a usage error. Missing, unknown or wrongly typed fields fail `plan.schema`.
 
-Plans cover the net diff between endpoint trees. Multi-author ranges need
-`[policy] author = "head"`, `"base"` or an identity. Timestamps use source dates,
-creation time or a complete author-written schedule; dates are never invented.
-Schedules over 16,777,216 bytes fail with `plan.schedule` before parsing. A
-target below branch tip allows only a bounded linear suffix. Descendants keep trees,
-messages, identities and dates; parents and signatures change.
+Plans cover the net diff between endpoint trees. Multi-author ranges need `[policy] author = "head"`, `"base"` or an identity. Dates come from source commits, plan creation or a complete author-written schedule. Schedules over 16,777,216 bytes fail with `plan.schedule` before parsing. A target below the branch tip needs a bounded linear suffix. Replay keeps descendant trees, messages, identities and dates but changes parents and signatures.
 
-Published targets warn by default. Apply requires `--published` if the target
-appears on multiple remote refs or a non-upstream remote branch; the flag does
-not skip the check.
+Published targets warn. Apply requires `--published` for targets on multiple remote refs or a non-upstream remote branch. The flag does not skip the check.
 
-Assign each hunk once. V1 accepts the one-based index and eight lowercase hex
-digits from `hunks`, or a positive inclusive new-side line range:
+Assign each hunk once. Use the one-based index and eight lowercase hex digits from `hunks`, or a positive inclusive range of lines in the new file.
 
 ```toml
 { path = "src/lib.rs", index = 2, fingerprint = "deadbeef" }
 { path = "src/lib.rs", lines = "12-14" }
 ```
 
-JSON uses the same fields:
-
-```json
-{"path":"src/lib.rs","index":2,"fingerprint":"deadbeef"}
-{"path":"src/lib.rs","lines":"12-14"}
-```
-
-Hunk assignment supports unchanged-mode regular text files only. Use whole paths
-for additions, deletions, mode changes, binaries, symlinks and gitlinks. See
-[plan schema](../schemas/plan.v1.json).
+Only unchanged-mode regular text files support hunk assignment. Use whole paths for additions, deletions, mode changes, binaries, symlinks and gitlinks.
 
 <a name="python-source-probes"></a>
 
 ### Python imports
 
-Gitmonger tries `PYTHON`, `python3`, then `python` until it finds an interpreter.
-Set `PYTHON` when starting Gitmonger. The import check uses its own interpreter
-and only confirms a module loads. Set `PYTHONDONTWRITEBYTECODE=1` to avoid writing `.pyc` files.
+The import check only tests whether a module loads. It uses its own interpreter, trying `PYTHON`, `python3`, then `python`. Set `PYTHON` at launch. `PYTHONDONTWRITEBYTECODE=1` prevents `.pyc` files.
 
 <a name="rust-source-probes"></a>
 
 ### Rust checks
 
-Direct Cargo `check`, `test` and `build` commands share and then remove a private
-session build directory. Cargo config and inherited target settings are overridden;
-builds may start cold. Commands using `--target-dir` or `--config` run unchanged
-and Gitmonger may be unable to tell whether changed code was checked
-(`gate.unprobed`). Cargo metadata, Python imports and TypeScript checks use
-`--gate-timeout` (default ten seconds). Timeout makes coverage uncertain but does
-not fail the command.
+Direct Cargo `check`, `test` and `build` commands share a private build directory removed after the session. These builds may start cold because Gitmonger overrides Cargo target settings. With `--target-dir` or `--config`, commands run unchanged and coverage may be unclear (`gate.unprobed`). Cargo metadata, Python imports and TypeScript checks use `--gate-timeout` (default ten seconds for these probes). A probe timeout leaves coverage uncertain but does not fail the command.
 
 <a name="gates-and-signatures"></a>
 
 ### Checks and signatures
 
-`--gate [<cmd>]` selects a saved or explicit check; `--gate-from cargo-check|cargo-test|pytest|npm-build` selects a preset. `--keep-going`,
-`--no-gate-cache` and `--gate-timeout <SECONDS>` adjust checks. Commands run as
-argv from repository root, without a shell or wrapper; baselines run first.
-`cargo-check` covers default targets and members; use
-`cargo check --workspace --all-targets --locked` for full coverage. Verify with a
-check needs a clean worktree, passing audit and explicit command. Bare
-`verify --gate` is invalid. Preview runs no checks; see [Safety](#3--safety).
+`--gate [<cmd>]` selects a saved or explicit check. Select a preset with `--gate-from cargo-check|cargo-test|pytest|npm-build`. Adjust it with `--keep-going`, `--no-gate-cache` or `--gate-timeout <SECONDS>`. `cargo-check` covers default targets and members. Use `cargo check --workspace --all-targets --locked` for full coverage.
 
-`--require-good-signature` on `apply --apply` requires configured signing and
-status `G`, but does not enable signing. Verify needs no signer.
-`--trailer split-from` records the source; `--format json` selects JSON and
-`--explain <code>` explains a finding. Completion, manual and explanation need
-no repository.
+Verify with a check needs a clean worktree, a passing audit and an explicit check command. Verify needs no signer. `--require-good-signature` requires status `G`. Enable signing before using it with `apply --apply`. `verify --allow-unsigned` warns for unsigned commits and conflicts with strict mode. `--trailer split-from` records the source.
 
 <a name="integration-limits"></a>
 
 ### Import limits
 
-`import-hc` reads hc v0.12.2 rewrite/log JSON plus matching
-`hc log <parent>..<commit> --json`. Read-only; hc indices start at zero,
-Gitmonger indices at one. Inputs over 8 MiB, multiple rewrites and standalone
-working-copy plans are unsupported. See the [pinned
-fixture](../crates/gitmonger_plan/tests/fixtures/hc_v0_12_2/README.md).
+`import-hc` reads hc v0.12.2 rewrite JSON and matching `hc log <parent>..<commit> --json`. It is read-only. hc counts indices from zero and Gitmonger from one. Inputs over 8 MiB, multiple rewrites and standalone working-copy plans are unsupported.
 
-`import-todo` requires every source commit once, even `drop`. It accepts `pick`,
-`reword`, `squash`, `fixup` and one-letter forms; merges, control flow and fixup
-flags fail. Each changed path goes to its last todo entry, so rebase's patch
-sequence is not reproduced.
+`import-todo` needs each source commit once, even with `drop`. It accepts `pick`, `reword`, `squash`, `fixup` and one-letter forms, not merges, control flow or fixup flags. Gitmonger assigns each path to its last todo entry.
 
-`churn` groups paths using blame and past changes. Select
-Jujutsu with `--jj-command`. `export-jj` supports one Git `HEAD` target,
-whole-path units, messages and bodies. It rejects ranges, hunks, author policy,
-schedules and checks. Its script checks target and clean state, then runs
-`verify`; jj owns metadata.
-
-<a name="2--findings"></a>
+Select Jujutsu with `--jj-command`. `export-jj` accepts one Git `HEAD` target, whole-path units, messages and bodies. It rejects ranges, hunks, author policy, schedules and checks. The script checks the target and clean state, then runs `verify`. Jujutsu sets commit metadata.
 
 ## 2 — Findings
 
-`check` reports errors and warnings; warnings alone exit 0. Use finding codes to
-choose fixes; see [exit codes](automation.md#2--exit-codes).
+Run `gitmonger --explain <code>` for any finding, even outside a repository.
+Programs can rely on finding codes. Message text may change. `path` and `unit` may be null or absent.
 
-| Finding | Action |
+| Finding | What to check |
 | --- | --- |
-| `coverage.missing`, `coverage.duplicate`, `coverage.unknown` | Fix gaps, overlaps or paths outside the diff. |
-| `hunk.unsupported`, `hunk.stale` | Refresh `hunks` or assign whole paths. |
-| `unit.empty`, `order.forward_reference` | Fix the unit or dependency order. |
+| `hunk.unsupported`, `hunk.stale` | Refresh `hunks` or use whole paths. |
 | `coverage.split_rename`, `coverage.split_structure` | Keep rename pairs or replacements together. |
-| `message.body_wrap`, `message.multiline`, `message.style`, `message.subject_too_long` | Fix message formatting or style. |
-| `policy.contradiction`, `policy.forbidden_trailer`, `policy.missing_trailer` | Fix signing or trailer policy conflicts. |
-| `repo.dirty`, `repo.detached`, `repo.merge_target`, `repo.base_not_parent` | Restore a clean branch and valid base. |
-| `repo.target_not_head`, `repo.descendants`, `repo.range_multi_author` | Resolve the unsupported suffix or multi-author range. |
-| `repo.provenance`, `repo.branch_moved`, `repo.undo_stale`, `repo.head_changed` | Stop; inspect refs and saved records. |
-| `gate.base_failed`, `gate.target_failed` | Exit 5 identifies a failed baseline; check it first. |
-| `gate.failed`, `gate.dirtied_working_copy` | Check command failed or changed tracked files. |
-| `gate.vacuous` | Check passed, but the changed file is absent from the complete source list. |
-| `gate.unprobed` | Gitmonger could not tell whether the command checked this file. |
-| `gate.untracked_output`, `gate.orphaned_output`, `gate.timeout`, `gate.cache_read`, `gate.cache_write` | Review output, processes or cache. |
+| `repo.provenance`, `repo.branch_moved`, `repo.undo_stale`, `repo.head_changed` | Stop and inspect refs and records. |
+| `gate.base_failed`, `gate.target_failed` | Check the failed baseline first. |
+| `gate.vacuous` | The check passed, but the complete source list omits the changed file. |
+| `gate.unprobed` | Coverage is unknown. |
 | `gate.interrupted` | After recovery, exit is 128 plus the signal number. |
-| `verify.tree_mismatch`, `verify.reparent` | Tree or descendant check failed (exit 4). |
-| `verify.signature` | Review signature status and strict/unsigned options. |
-
-For other findings, run `gitmonger --explain <code>`. See the [finding
-catalog](../crates/gitmonger_cli/src/findings.rs). Use stable `code` values;
-messages change, and `path` and `unit` are optional.
 
 ## 3 — Safety
 
-`apply`, `undo` and `backups --prune` preview by default; previews write no state
-and run no check or signer. Apply needs a clean branch and publishes only after
-plan checks, selected checks, verification and checkout restoration. Apply, undo,
-pruning and verify with a check share a lock and adjacent guard across worktrees.
+`apply`, `undo` and `backups --prune` preview without writes, checks or signing.
+Apply requires a clean branch. It updates the branch only after plan validation,
+selected checks, verification (including an exact final tree match) and checkout
+restoration. Apply, undo, pruning and verify with a check share a lock and guard
+across worktrees.
 
 Undo needs a clean working copy, completed run, matching backup and source
 record, and branch still at that run. Inspect the preview. Pruning requires
@@ -275,64 +198,54 @@ kinds per branch (default three). Readable refs with mismatched trees count, but
 undo skips them. Review the `undo` choice and prune preview. `--keep 0` selects
 all eligible refs.
 
-Checks inherit the launcher's environment and tools. They run serially in the
-working copy after base and target baselines, and may change tracked files.
-Gitmonger reports and restores these where safe; it lists and keeps untracked and
-ignored output. Never clean files to pass. `--gate-timeout` kills a timed-out
-command; without it, checks can run indefinitely. Processes holding output get
-two seconds after exit. Git calls have output bounds but no timeout; a waiting
-signer may outlive Gitmonger.
+Checks run serially from the repository root without a shell or wrapper, using
+your environment and tools. Base and target checks run first. Gitmonger reports
+tracked edits and restores them where safe. It lists and keeps untracked and
+ignored output. Do not clean files to pass a check.
 
-On Unix, the first signal during checks or planning kills that process group.
-Gitmonger stops despite `--keep-going`, restores checkout and releases the lock.
-A second signal or one outside those phases may leave recovery state. Signals do
-not stop Git calls.
+Set `--gate-timeout` to stop a check that runs too long.
+Processes holding output get two seconds after exit. Git calls have no
+timeout. A waiting signer may outlive Gitmonger. On Unix, the first signal during
+checks or planning kills that process group. Gitmonger stops despite
+`--keep-going`, restores checkout and releases the lock. A second signal or one
+outside those phases may leave recovery state. Signals do not stop Git calls.
 
-The per-host cache fingerprints selected compiler, Cargo, Rust and C variables
-and Cargo config files. `rustc -vV` runs once per session (10-second limit,
-4 KiB per output stream). Use `--no-gate-cache` for inputs or tools outside
-the fingerprint. If Gitmonger cannot check host or build settings, caching
-stops for the session. A
-nonzero check result skips saving that run only. A present config file that is
-unreadable, over 1 MiB or unparsable disables caching. If the combined size of
-selected variable names and values exceeds 1 MiB, caching is disabled too. Notes:
-`refs/notes/gitmonger/gate`.
-
-At most 4,096 administrative refs per prefix are read, including symbolic refs.
-At 4,096 refs for any prefix, apply refuses new slots; prune first. Pruning
-above it fails with `repo.resources`. List refs with
-`git for-each-ref refs/gitmonger/`; delete only confirmed stale refs with
-`git update-ref -d <ref> <expected-oid>`.
-
-`gitmonger unlock` inspects an interrupted operation. `--apply` removes an
-unchanged lock after its owner exits. If unknown, confirm no Gitmonger process
-uses the repository on any host or worktree before manual removal.
-
-If check cleanup leaves a tracked edit, recovery stops with `repo.dirty`; `HEAD`
-may remain detached at the check commit. Inspect `git status --short`, `git diff`
+If cleanup leaves tracked edits, recovery stops with `repo.dirty` and `HEAD`
+may stay detached at the check commit. Inspect `git status --short`, `git diff`
 and `git diff --cached`. Preserve edits before returning to the branch.
 
-A revision can request at most 1,000,000 ancestry steps across `~N` and `^N`
-suffixes. Commit objects, including signatures, are limited to 16,777,216 bytes;
-larger ones fail before a ref names them. Git subprocess output is capped at
+`gitmonger unlock --apply` removes an unchanged lock after its owner exits.
+If the owner is unknown, remove the lock manually only after confirming no
+Gitmonger process uses the repository on any host or worktree.
+
+The check cache tracks selected compiler, Cargo, Rust and C variables and Cargo
+config. It runs `rustc -vV` once per session (10-second limit, 4 KiB per output stream).
+Use `--no-gate-cache` for other inputs. Unchecked host or build settings disable
+caching for the session. A present config file that is unreadable, over 1 MiB or
+unparsable also disables caching. If the combined size of selected variable names
+and values exceeds 1 MiB, caching is disabled too. Failed checks are never cached.
+
+At most 4,096 administrative refs per prefix are read, including symbolic refs.
+At 4,096 refs for any prefix, apply refuses new slots; prune eligible refs
+first. Above the cap, pruning fails with `repo.resources`. List refs with
+`git for-each-ref refs/gitmonger/`. Delete
+only confirmed stale refs with `git update-ref -d <ref> <expected-oid>`.
+
+A revision can request at most 1,000,000 ancestry steps across `~N` and `^N` suffixes.
+Commit objects, including signatures, are limited to 16,777,216 bytes;
+larger objects fail before a ref names them. Git subprocess output is capped at
 64 MiB stdout and 1 MiB stderr. Each checkout or restoration scan of the working
 copy or target tree collects at most 100,000 path records across Git outputs and
 retains at most 100,000 dirty paths.
 
 ## 4 — Stored state
 
-- Applied plans: `refs/gitmonger/plans/<target-sha>`; `verify` reads the newest record.
-- Check notes: `refs/notes/gitmonger/gate`. Inspect with `git notes --ref gitmonger/gate show <tree>`. Old notes are ignored; checks rerun.
-- `gitmonger backups` lists recovery refs. Keep them after write or restore failures.
-- During writes, `gitmonger-gate.lock` is in the common Git directory. Inspect with `gitmonger unlock`; its adjacent `.guard` coordinates locking. Keep it while Gitmonger may use the repository.
+- `verify` reads the newest plan at `refs/gitmonger/plans/<target-sha>`.
+- Read check notes with `git notes --ref gitmonger/gate show <tree>`. Older notes trigger a fresh check.
+- `gitmonger-gate.lock` and its adjacent `.guard` are in the common Git directory. Keep the guard while Gitmonger may use the repository.
 
 ## 5 — Output
 
-Check failures show stage, stdout and stderr. `--format json` sends results to
-stdout and diagnostics to stderr. See [JSON fields and draft rules](automation.md#1--json-output).
-Exit status is authoritative; help and version stay plain text.
+Check failures show stage, stdout and stderr. For machine-readable results, see [JSON output](#json-output).
 
-`GITMONGER_LOG` takes the first nonblank value, then `RUST_LOG`; absent or
-invalid values use `warn`. Levels are `off`, `error`, `warn`, `info`, `debug`,
-`trace`. `info` shows apply phases; `debug` adds subprocess details. Nonempty
-`NO_COLOR` disables color.
+Logging uses the first nonblank value of `GITMONGER_LOG`, then `RUST_LOG`, with `warn` as the fallback. Choose `off`, `error`, `warn`, `info` (apply phases), `debug` (subprocess details) or `trace`. Nonempty `NO_COLOR` disables color.
