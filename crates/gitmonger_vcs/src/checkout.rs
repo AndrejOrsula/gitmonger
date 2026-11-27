@@ -280,6 +280,27 @@ impl Writer {
     /// `repo.untracked_clobber` for a protected output, or an explicit
     /// restoration error when the work-tree or `HEAD` edit fails.
     pub fn restore_checkout(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
+        self.restore_checkout_inner(state, false)
+    }
+
+    /// Restore `HEAD` without clearing tracked changes found after check cleanup.
+    ///
+    /// This is the check recovery path. Direct callers retain the
+    /// `restore_checkout` behavior that cleans tracked edits.
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.dirty` when tracked paths remain changed at recovery time,
+    /// or the same errors as [`Self::restore_checkout`].
+    pub fn restore_checkout_checked(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
+        self.restore_checkout_inner(state, true)
+    }
+
+    fn restore_checkout_inner(
+        &mut self,
+        state: &CheckoutState,
+        refuse_tracked: bool,
+    ) -> Result<(), BackendError> {
         self.reject_checkout_memory("restore_checkout")?;
         let work_dir = self.work_dir()?;
         let original = self.resolve_checkout_commit(&state.head)?.to_string();
@@ -288,9 +309,18 @@ impl Writer {
             self.ensure_branch_matches(branch, &original)?;
         }
         let current = self.checkout_state()?;
-        if current.head != original {
+        if refuse_tracked || current.head != original {
             let dirty = self.dirtied_against(&current.head)?;
-            if !dirty.tracked.is_empty() {
+            if refuse_tracked && !dirty.tracked.is_empty() {
+                return Err(BackendError::new(
+                    "repo.dirty",
+                    format!(
+                        "refusing checkout restoration with tracked changes: {}",
+                        format_paths(&dirty.tracked)
+                    ),
+                ));
+            }
+            if current.head != original && !dirty.tracked.is_empty() {
                 self.restore_tracked(&current.head, &dirty.tracked)?;
             }
         }
@@ -1393,6 +1423,43 @@ mod tests {
                 repository
                     .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
                     .is_err()
+            );
+            Ok(())
+        })()
+        .expect("checkout fixture");
+    }
+
+    #[test]
+    fn restore_checkout_checked_refuses_tracked_edit_at_same_head() {
+        (|| -> Result {
+            let repository = GitRepository::new()?;
+            repository.write_file("tracked.txt", b"base\n")?;
+            repository.add_all()?;
+            let head = repository.commit_at("base", 1_700_000_000)?;
+
+            let mut writer = Writer::open(repository.path(), Storage::Persistent)?;
+            let state = writer.checkout_state()?;
+            repository.write_file("tracked.txt", b"late edit\n")?;
+            repository.git(&["add", "--", "tracked.txt"])?;
+
+            let error = writer
+                .restore_checkout_checked(&state)
+                .expect_err("same-head tracked edit must be preserved");
+            assert_eq!(error.code(), "repo.dirty");
+            assert_eq!(repository.head_oid()?, head);
+            assert_eq!(
+                repository
+                    .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])?
+                    .trim(),
+                "main"
+            );
+            assert_eq!(
+                fs::read(repository.path().join("tracked.txt"))?,
+                b"late edit\n"
+            );
+            assert_eq!(
+                repository.git(&["show", ":tracked.txt"])?.trim(),
+                "late edit"
             );
             Ok(())
         })()

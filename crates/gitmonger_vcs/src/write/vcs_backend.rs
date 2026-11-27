@@ -258,6 +258,27 @@ pub trait VcsBackend {
             message: "working-copy restoration is unsupported by this backend".to_owned(),
         })
     }
+    /// Restore a checkout only when no tracked edits appeared after check cleanup.
+    ///
+    /// This form preserves concurrent tracked edits found before
+    /// checkout recovery. Direct callers that need the legacy cleanup behavior
+    /// can continue to use [`Self::restore_checkout`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `repo.dirty` when tracked paths changed since check cleanup,
+    /// or propagates errors from status inspection or checkout restoration.
+    fn restore_checkout_checked(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
+        let current = self.checkout_state()?;
+        let dirty = self.dirtied_against(&current.head)?;
+        if !dirty.tracked.is_empty() {
+            return Err(BackendError::new(
+                "repo.dirty",
+                "refusing checkout restoration with tracked changes",
+            ));
+        }
+        self.restore_checkout(state)
+    }
     /// Read the raw check cache note for a tree.
     ///
     /// # Errors

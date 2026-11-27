@@ -292,6 +292,10 @@ above it fails with `repo.resources`. List refs with
 unchanged lock after its owner exits. If unknown, confirm no Gitmonger process
 uses the repository on any host or worktree before manual removal.
 
+If check cleanup leaves a tracked edit, recovery stops with `repo.dirty`; `HEAD`
+may remain detached at the check commit. Inspect `git status --short`, `git diff`
+and `git diff --cached`. Preserve edits before returning to the branch.
+
 A revision can request at most 1,000,000 ancestry steps across `~N` and `^N`
 suffixes. Commit objects, including signatures, are limited to 16,777,216 bytes;
 larger ones fail before a ref names them. Git subprocess output is capped at

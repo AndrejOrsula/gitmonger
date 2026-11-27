@@ -584,6 +584,10 @@ impl VcsBackend for Writer {
         Self::restore_checkout(self, state)
     }
 
+    fn restore_checkout_checked(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
+        Self::restore_checkout_checked(self, state)
+    }
+
     fn gate_note(&self, tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
         Self::gate_note(self, tree)
     }

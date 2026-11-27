@@ -617,6 +617,24 @@ fn inspect_and_restore_dirty<B: VcsBackend>(
         match backend.dirtied_against(commit) {
             Ok(after) => {
                 append_untracked(report, &after.untracked, stage.unit());
+                if !after.tracked.is_empty() {
+                    clean = false;
+                    for path in after.tracked {
+                        push_finding(
+                            report,
+                            Finding {
+                                code: "gate.dirtied_working_copy".into(),
+                                severity: Severity::Error,
+                                path: Some(path.to_string_lossy().into_owned()),
+                                unit: stage.unit(),
+                                message: format!(
+                                    "tracked path `{}` still had changes after cleanup",
+                                    path.to_string_lossy()
+                                ),
+                            },
+                        );
+                    }
+                }
             }
             Err(error) => {
                 push_backend_finding(report, &error);
@@ -632,7 +650,7 @@ fn restore_original<B: VcsBackend>(
     original: &CheckoutState,
     report: &mut GateReport,
 ) {
-    match backend.restore_checkout(original) {
+    match backend.restore_checkout_checked(original) {
         Ok(()) => report.restored = true,
         Err(error) => {
             report.restored = false;
@@ -1093,15 +1111,17 @@ mod tests {
     use std::sync::{Arc, Barrier};
 
     use super::{
-        GateCommit, GateReport, cache_covers_paths, execute, session_cache_host, usable_host,
+        GateCommit, GateReport, cache_covers_paths, execute, inspect_and_restore_dirty,
+        restore_original, session_cache_host, usable_host,
     };
     use crate::Severity;
     use crate::gate::cache::{self, SourceEvidence};
     use crate::gate::{CacheMode, GateOptions, GateStage};
     use crate::limits::MAX_BUILD_ENV_BYTES;
+    use gitmonger_fixtures::GitRepository;
     use gitmonger_vcs::{
         BackendError, CheckoutState, CommitRecord, CommitSpec, Dirty, Published, RefEdit, RefValue,
-        RepoState, Signature, Snapshot, TreeEntry, VcsBackend,
+        RepoState, Signature, Snapshot, Storage, TreeEntry, VcsBackend, Writer,
     };
 
     const RESTORE_INTERRUPT_CHILD: &str = "GITMONGER_CORE_RESTORE_INTERRUPT_CHILD";
@@ -1117,6 +1137,7 @@ mod tests {
     struct InterruptDuringRestore {
         work_dir: PathBuf,
         state: RefCell<CheckoutState>,
+        dirty_scans: RefCell<Vec<Dirty>>,
     }
 
     impl InterruptDuringRestore {
@@ -1191,7 +1212,10 @@ mod tests {
             Ok(())
         }
         fn dirtied_against(&self, _: &str) -> Result<Dirty, BackendError> {
-            Ok(Dirty::default())
+            Ok(self.dirty_scans.borrow_mut().pop().unwrap_or_default())
+        }
+        fn restore_tracked(&mut self, _: &str, _: &[PathBuf]) -> Result<(), BackendError> {
+            Ok(())
         }
         fn restore_checkout(&mut self, state: &CheckoutState) -> Result<(), BackendError> {
             *self.state.get_mut() = state.clone();
@@ -1244,6 +1268,7 @@ mod tests {
         let mut backend = InterruptDuringRestore {
             work_dir: directory.path().to_path_buf(),
             state: RefCell::new(original.clone()),
+            dirty_scans: RefCell::new(Vec::new()),
         };
         let commits = [GateCommit {
             stage: GateStage::Base,
@@ -1279,6 +1304,126 @@ mod tests {
         assert_eq!(report.exit_code(), 3);
         fs::write(child_marker, b"restore interrupt test body completed")
             .expect("write child test completion marker");
+    }
+
+    #[test]
+    fn remaining_tracked_path_after_cleanup_is_reported() {
+        let directory = tempfile::tempdir().expect("temporary working directory");
+        let mut backend = InterruptDuringRestore {
+            work_dir: directory.path().to_path_buf(),
+            state: RefCell::new(CheckoutState {
+                head: "gate-head".into(),
+                branch: None,
+            }),
+            dirty_scans: RefCell::new(vec![
+                Dirty {
+                    tracked: vec!["remaining.txt".into()],
+                    ..Dirty::default()
+                },
+                Dirty {
+                    tracked: vec!["gate-edit.txt".into()],
+                    ..Dirty::default()
+                },
+            ]),
+        };
+        let stage = GateStage::Unit { unit: 3 };
+        let mut report = GateReport::default();
+
+        assert!(!inspect_and_restore_dirty(
+            &mut backend,
+            "gate-head",
+            &stage,
+            &mut report
+        ));
+
+        let finding = report
+            .findings
+            .iter()
+            .find(|finding| finding.path.as_deref() == Some("remaining.txt"))
+            .expect("remaining tracked path finding");
+        assert_eq!(finding.code, "gate.dirtied_working_copy");
+        assert_eq!(finding.severity, Severity::Error);
+        assert_eq!(finding.unit, Some(3));
+        assert!(finding.message.contains("still had changes after cleanup"));
+    }
+
+    #[test]
+    fn late_tracked_edit_after_gate_cleanup_is_preserved_and_reported() {
+        let repository = GitRepository::new().expect("temporary repository");
+        repository
+            .write_file("tracked.txt", b"base\n")
+            .expect("write base");
+        repository.add_all().expect("stage base");
+        let base = repository
+            .commit_at("base", 1_700_000_000)
+            .expect("base commit");
+        repository
+            .write_file("tracked.txt", b"target\n")
+            .expect("write target");
+        repository.add_all().expect("stage target");
+        let target = repository
+            .commit_at("target", 1_700_000_001)
+            .expect("target commit");
+
+        let mut backend =
+            Writer::open(repository.path(), Storage::Persistent).expect("persistent backend");
+        let original = backend.checkout_state().expect("original checkout");
+        backend.checkout(&base).expect("checkout gate commit");
+        repository
+            .write_file("tracked.txt", b"gate edit\n")
+            .expect("write gate edit");
+        repository.add_all().expect("stage gate edit");
+        let stage = GateStage::Base;
+        let mut report = GateReport::default();
+        assert!(inspect_and_restore_dirty(
+            &mut backend,
+            &base,
+            &stage,
+            &mut report
+        ));
+        assert_eq!(
+            fs::read(repository.path().join("tracked.txt")).expect("restored gate edit"),
+            b"base\n"
+        );
+
+        repository
+            .write_file("tracked.txt", b"late concurrent edit\n")
+            .expect("write late edit");
+        repository.add_all().expect("stage late edit");
+        restore_original(&mut backend, &original, &mut report);
+
+        assert!(!report.restored, "late tracked edit must block restoration");
+        assert!(report.findings.iter().any(|finding| {
+            finding.code == "gate.dirtied_working_copy"
+                && finding.path.as_deref() == Some("tracked.txt")
+        }));
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|finding| finding.code == "repo.dirty")
+        );
+        assert_eq!(repository.head_oid().expect("current HEAD"), base);
+        assert!(
+            repository
+                .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .is_err()
+        );
+        assert_eq!(
+            repository.rev_parse("refs/heads/main").expect("main ref"),
+            target
+        );
+        assert_eq!(
+            fs::read(repository.path().join("tracked.txt")).expect("late worktree content"),
+            b"late concurrent edit\n"
+        );
+        assert_eq!(
+            repository
+                .git(&["show", ":tracked.txt"])
+                .expect("late index content")
+                .trim(),
+            "late concurrent edit"
+        );
     }
 
     #[test]
