@@ -71,7 +71,7 @@ fn append_import(
         return Ok(());
     };
     let (start_line, end_line) = crate::line_span(owner);
-    super::support::add_owned_reference(output, module, ReferenceKind::Import, start_line, end_line)
+    super::support::add_reference(output, module, ReferenceKind::Import, start_line, end_line)
 }
 
 fn append_named_symbol(

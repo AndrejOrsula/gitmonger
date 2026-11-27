@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt::{Display, Formatter};
 
 use tree_sitter::Node;
@@ -59,13 +60,14 @@ pub(crate) fn line_span(node: Node<'_>) -> (usize, usize) {
 }
 
 /// Add one bounded module reference to an extraction.
-pub(crate) fn add_reference(
+pub(crate) fn add_reference<'a>(
     output: &mut Extraction,
-    module: &str,
+    module: impl Into<Cow<'a, str>>,
     kind: ReferenceKind,
     start_line: usize,
     end_line: usize,
 ) -> Result<(), ExtractError> {
+    let module = module.into();
     if module.len() > MAX_ITEM_TEXT_BYTES {
         return Err(resource(format!(
             "module reference text exceeds {}",
@@ -75,32 +77,10 @@ pub(crate) fn add_reference(
     add_text_budget(output, module.len(), "module reference")?;
     reserve_one(&mut output.references, "module references")?;
     output.references.push(ModuleRef {
-        module: copy_text(module)?,
-        kind,
-        start_line,
-        end_line: end_line.max(start_line.saturating_add(1)),
-    });
-    Ok(())
-}
-
-/// Add one bounded module reference that already owns its text.
-pub(crate) fn add_owned_reference(
-    output: &mut Extraction,
-    module: String,
-    kind: ReferenceKind,
-    start_line: usize,
-    end_line: usize,
-) -> Result<(), ExtractError> {
-    if module.len() > MAX_ITEM_TEXT_BYTES {
-        return Err(resource(format!(
-            "module reference text exceeds {}",
-            BinarySize(MAX_ITEM_TEXT_BYTES)
-        )));
-    }
-    add_text_budget(output, module.len(), "module reference")?;
-    reserve_one(&mut output.references, "module references")?;
-    output.references.push(ModuleRef {
-        module,
+        module: match module {
+            Cow::Borrowed(text) => copy_text(text)?,
+            Cow::Owned(text) => text,
+        },
         kind,
         start_line,
         end_line: end_line.max(start_line.saturating_add(1)),
@@ -226,7 +206,7 @@ fn write_grouped(formatter: &mut Formatter<'_>, count: usize) -> std::fmt::Resul
 
 #[cfg(test)]
 mod tests {
-    use super::{BinarySize, add_diagnostic, add_owned_reference, add_reference};
+    use super::{BinarySize, add_diagnostic, add_reference};
     use crate::limits::{MAX_ITEM_TEXT_BYTES, MAX_OUTPUT_ITEMS};
     use crate::model::{ExtractError, Extraction, ReferenceKind};
 
@@ -241,7 +221,7 @@ mod tests {
                 full_reference.as_str()
             };
             if index == 4_095 {
-                add_owned_reference(
+                add_reference(
                     &mut output,
                     reference.to_owned(),
                     ReferenceKind::Import,
@@ -253,7 +233,7 @@ mod tests {
             }
         }
 
-        match add_owned_reference(
+        match add_reference(
             &mut output,
             full_reference.clone(),
             ReferenceKind::Import,
@@ -317,10 +297,10 @@ mod tests {
     }
 
     #[test]
-    fn owned_reference_accepts_exact_item_limit_and_rejects_over_limit() {
+    fn reference_accepts_exact_item_limit_and_rejects_over_limit_for_owned_text() {
         let exact = "r".repeat(MAX_ITEM_TEXT_BYTES);
         let mut output = Extraction::default();
-        add_owned_reference(&mut output, exact.clone(), ReferenceKind::Import, 3, 4)
+        add_reference(&mut output, exact.clone(), ReferenceKind::Import, 3, 4)
             .expect("an item at the byte limit is accepted");
         assert_eq!(output.references[0].module, exact);
         assert_eq!(output.references[0].start_line, 3);
@@ -328,7 +308,7 @@ mod tests {
         assert_eq!(output.output_text_bytes, MAX_ITEM_TEXT_BYTES);
 
         let oversized = "r".repeat(MAX_ITEM_TEXT_BYTES + 1);
-        let error = add_owned_reference(&mut output, oversized, ReferenceKind::Import, 5, 6)
+        let error = add_reference(&mut output, oversized, ReferenceKind::Import, 5, 6)
             .expect_err("an item over the byte limit is rejected");
         assert_eq!(
             error.to_string(),

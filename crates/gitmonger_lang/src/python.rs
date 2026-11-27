@@ -232,15 +232,18 @@ fn contains_dynamic_construct(node: Node<'_>) -> bool {
     if pending.try_reserve(1).is_err() {
         return true;
     }
-    pending.push(node);
+    pending.push((node, true, false));
     let mut visited = 0_usize;
-    while let Some(current) = pending.pop() {
+    while let Some((current, walrus_allowed, in_class_scope)) = pending.pop() {
         visited = visited.saturating_add(1);
         if visited > crate::limits::MAX_NODES {
             return true;
         }
         if current.kind() == "lambda" {
             continue;
+        }
+        if !walrus_allowed && !in_class_scope && current.kind() == "named_expression" {
+            return true;
         }
         if matches!(current.kind(), "call" | "wildcard_import") {
             return true;
@@ -257,6 +260,9 @@ fn contains_dynamic_construct(node: Node<'_>) -> bool {
         let body = (current.kind() == "function_definition")
             .then(|| current.child_by_field_name("body"))
             .flatten();
+        let class_body = (current.kind() == "class_definition")
+            .then(|| current.child_by_field_name("body"))
+            .flatten();
         let mut cursor = current.walk();
         for child in current.named_children(&mut cursor) {
             if Some(child) == body {
@@ -265,7 +271,25 @@ fn contains_dynamic_construct(node: Node<'_>) -> bool {
             if pending.try_reserve(1).is_err() {
                 return true;
             }
-            pending.push(child);
+            let child_walrus_allowed = walrus_allowed
+                && match current.kind() {
+                    "expression_statement" => true,
+                    "assignment" | "augmented_assignment" | "annotated_assignment" => {
+                        current.child_by_field_name("right") == Some(child)
+                            && matches!(
+                                child.kind(),
+                                "named_expression" | "parenthesized_expression"
+                            )
+                    }
+                    "parenthesized_expression" => !child.is_extra(),
+                    "named_expression" => current.child_by_field_name("value") == Some(child),
+                    _ => false,
+                };
+            pending.push((
+                child,
+                child_walrus_allowed,
+                in_class_scope || Some(child) == class_body,
+            ));
         }
     }
     false
@@ -320,14 +344,28 @@ fn collect_module_bindings(
                 )?;
             }
         }
-        "class_definition" | "function_definition" | "type_alias_statement" => {
+        "class_definition" | "function_definition" => {
             if let Some(name) = node.child_by_field_name("name") {
                 insert_export(exports, export_text_bytes, name, bytes)?;
             }
         }
-        "assignment" | "augmented_assignment" | "named_expression" | "annotated_assignment" => {
+        "type_alias_statement" => {
+            if let Some(name) = node
+                .child_by_field_name("left")
+                .and_then(type_alias_binding_name)
+            {
+                insert_export(exports, export_text_bytes, name, bytes)?;
+            }
+        }
+        "named_expression" | "parenthesized_expression" => {
+            collect_definite_walrus_bindings(node, bytes, exports, export_text_bytes)?;
+        }
+        "assignment" | "augmented_assignment" | "annotated_assignment" => {
             if let Some(left) = node.child_by_field_name("left") {
                 collect_binding_pattern(left, bytes, exports, export_text_bytes)?;
+            }
+            if let Some(right) = node.child_by_field_name("right") {
+                collect_definite_walrus_bindings(right, bytes, exports, export_text_bytes)?;
             }
         }
         "import_statement" => {
@@ -387,6 +425,44 @@ fn collect_module_bindings(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn type_alias_binding_name(left: Node<'_>) -> Option<Node<'_>> {
+    let alias = left.named_child(0)?;
+    match alias.kind() {
+        "identifier" => Some(alias),
+        "generic_type" => alias
+            .named_child(0)
+            .filter(|name| name.kind() == "identifier"),
+        _ => None,
+    }
+}
+
+fn collect_definite_walrus_bindings(
+    node: Node<'_>,
+    bytes: &[u8],
+    exports: &mut Vec<String>,
+    export_text_bytes: &mut usize,
+) -> Result<(), ExtractError> {
+    let mut current = Some(node);
+    while let Some(expression) = current {
+        match expression.kind() {
+            "named_expression" => {
+                if let Some(name) = expression.child_by_field_name("name") {
+                    insert_export(exports, export_text_bytes, name, bytes)?;
+                }
+                current = expression.child_by_field_name("value");
+            }
+            "parenthesized_expression" => {
+                let mut cursor = expression.walk();
+                current = expression
+                    .named_children(&mut cursor)
+                    .find(|child| !child.is_extra());
+            }
+            _ => current = None,
+        }
     }
     Ok(())
 }
@@ -760,6 +836,41 @@ mod tests {
         ] {
             assert_eq!(
                 crate::python_module_scope_exports(source).expect("bounded parse"),
+                None,
+                "source: {}",
+                String::from_utf8_lossy(source)
+            );
+        }
+    }
+
+    #[test]
+    fn module_scope_exports_cover_named_expression_and_type_alias_exports() {
+        let exports = crate::python_module_scope_exports(
+            b"(Foo := 1)\n(((Nested := 2)))\nAssigned = (InAssignment := 3)\n(lambda: (Deferred := 1))\ntype Plain = int\ntype Generic[T] = list[T]\ndef local():\n    (LocalWalrus := 1)\n    type LocalAlias = int\nclass Holder:\n    (ClassLocal := 1)\n",
+        )
+        .expect("parse exports")
+        .expect("static exports");
+        let exports_name = |name: &str| exports.attributes.iter().any(|export| export == name);
+        assert!(exports_name("Foo"));
+        assert!(exports_name("Nested"));
+        assert!(exports_name("Assigned"));
+        assert!(exports_name("InAssignment"));
+        assert!(exports_name("Plain"));
+        assert!(exports_name("Generic"));
+        assert!(!exports_name("T"));
+        assert!(!exports_name("Deferred"));
+        assert!(!exports_name("LocalWalrus"));
+        assert!(!exports_name("LocalAlias"));
+        assert!(!exports_name("ClassLocal"));
+
+        for source in [
+            b"result = (Maybe := 1) if enabled else None\n".as_slice(),
+            b"result = enabled and (Maybe := 1)\n".as_slice(),
+            b"result = ((First := 1), (Second := 2))\n".as_slice(),
+            b"result = [(Item := item) for item in items]\n".as_slice(),
+        ] {
+            assert_eq!(
+                crate::python_module_scope_exports(source).expect("uncertain walrus"),
                 None,
                 "source: {}",
                 String::from_utf8_lossy(source)

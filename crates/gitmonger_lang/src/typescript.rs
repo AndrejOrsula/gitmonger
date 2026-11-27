@@ -180,7 +180,7 @@ fn require_binding_scope(node: Node<'_>) -> Option<Node<'_>> {
             {
                 return nearest_scope(current, ScopeKind::Function);
             }
-            "catch_clause"
+            "arrow_function" | "catch_clause"
                 if current
                     .child_by_field_name("parameter")
                     .is_some_and(|parameter| contains_node(parameter, node)) =>
@@ -773,6 +773,63 @@ function lexicalScope() {
         assert!(!extraction.references.iter().any(|reference| {
             reference.module == "./shadow" && reference.kind == ReferenceKind::Import
         }));
+    }
+
+    #[test]
+    fn require_parameter_shadows_only_its_arrow_scope() {
+        let result = extract_deps(
+            "src/main.ts",
+            br#"
+const root = require("./root");
+const shadowed = require => require("./arrow-shadowed");
+function outer() {
+    const nested = require => require("./nested-arrow-shadowed");
+    return require("./outer");
+}
+const after = require("./after");
+"#,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let Ok(extraction) = result else { return };
+        for module in ["./root", "./outer", "./after"] {
+            assert!(extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        for module in ["./arrow-shadowed", "./nested-arrow-shadowed"] {
+            assert!(!extraction.references.iter().any(|reference| {
+                reference.module == module && reference.kind == ReferenceKind::Import
+            }));
+        }
+        assert_eq!(
+            extraction
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.message.contains("require call is shadowed"))
+                .count(),
+            2
+        );
+
+        let tsx = extract_deps(
+            "src/view.tsx",
+            br#"const shadowed = require => <div>{require("./tsx-shadowed")}</div>;
+const after = require("./tsx-after");"#,
+        );
+        assert!(tsx.is_ok(), "{tsx:?}");
+        let Ok(tsx) = tsx else { return };
+        assert!(tsx.references.iter().any(|reference| {
+            reference.module == "./tsx-after" && reference.kind == ReferenceKind::Import
+        }));
+        assert!(!tsx.references.iter().any(|reference| {
+            reference.module == "./tsx-shadowed" && reference.kind == ReferenceKind::Import
+        }));
+        assert_eq!(
+            tsx.diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.message.contains("require call is shadowed"))
+                .count(),
+            1
+        );
     }
 
     #[test]
