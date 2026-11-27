@@ -20,7 +20,7 @@ use gitmonger_vcs::{BackendError, ChangedEntry, HunkEdit, TextEdit, TreeEntry, V
 
 mod ordinary;
 mod repeated_text;
-use ordinary::{AuditedRecords, ReparentReceipt, SourceSuffix, VerifyInputs};
+use ordinary::{ReparentReceipt, SourceSuffix, VerifyInputs};
 mod gate;
 mod reparent;
 mod tree;

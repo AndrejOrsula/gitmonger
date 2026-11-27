@@ -2,7 +2,7 @@
 //! output records, and range parsing.
 
 use super::{
-    BTreeMap, BTreeSet, ChangedEntry, CommitPathChange, Finding, HashSet, MAX_DESCENDANT_COMMITS,
+    BTreeMap, ChangedEntry, CommitPathChange, Finding, HashSet, MAX_DESCENDANT_COMMITS,
     MAX_OUTPUT_COMMITS, MAX_SPLIT_COMMITS, Plan, RangeSyntax, RetainedEvidenceBudget, Severity,
     Summary, TREE_EVIDENCE_OVERHEAD, TreeEntry, VcsBackend, VerifiedCommit, VerifyError,
     VerifyOptions, VerifyReport,
@@ -15,8 +15,6 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
     receipt_error: Option<String>,
     options: &VerifyOptions,
 ) -> Result<VerifyReport, VerifyError> {
-    let source_changes = source_changes(inputs.snapshot.changes);
-    let source_paths = source_changes.keys().cloned().collect::<BTreeSet<_>>();
     let mut findings = Vec::new();
     if let Some(error) = receipt_error {
         findings.push(super::support::finding(
@@ -27,28 +25,72 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
             format!("saved reparent plan record is unreadable: {error}"),
         ));
     }
-    let audited = audit_records(
+    let proof = audit_output_proof(
         backend,
-        &inputs.records,
-        &source_paths,
-        options.require_good_signature,
-        options.allow_unsigned,
+        &inputs,
+        &inputs.snapshot.changes,
         None,
+        options,
         &mut findings,
     )?;
-    let output_changes = audited.output_changes;
-    let per_commit_changes = audited.per_commit_changes;
+    super::provenance::audit_provenance(
+        backend,
+        &inputs.against_oid,
+        &inputs.base,
+        &inputs.records,
+        &proof.per_commit_changes,
+        &mut findings,
+        inputs.retained_commit_bytes,
+    )?;
+
+    Ok(assemble_report(inputs, findings, proof))
+}
+
+pub(super) struct OutputProof {
+    verified_commits: Vec<VerifiedCommit>,
+    pub(super) per_commit_changes: Vec<Vec<ChangedEntry>>,
+    summary: Summary,
+}
+
+pub(super) fn audit_output_proof<B: VcsBackend>(
+    backend: &B,
+    inputs: &VerifyInputs,
+    changes: &[ChangedEntry],
+    prefix_count: Option<usize>,
+    options: &VerifyOptions,
+    findings: &mut Vec<Finding>,
+) -> Result<OutputProof, VerifyError> {
+    let source_changes = changes
+        .iter()
+        .map(|change| (change.path.as_str(), change))
+        .collect::<BTreeMap<_, _>>();
+    let mut audited = audit_records(
+        backend,
+        &inputs.records,
+        &source_changes,
+        options,
+        prefix_count,
+        findings,
+    )?;
+    if let Some(count) = prefix_count {
+        // An incomplete split prefix cannot show which unit changed each path.
+        let prefix_len = audited.per_commit_changes.get(..count).unwrap_or(&[]).len();
+        audited.per_commit_changes.truncate(prefix_len);
+    }
     let mut retained = RetainedEvidenceBudget {
         bytes: audited.evidence_bytes,
     };
     super::tree::append_unknown_output_findings(
-        &mut findings,
-        &source_paths,
-        &per_commit_changes,
+        findings,
+        &source_changes,
+        &audited.per_commit_changes,
         &mut retained,
     )?;
-    super::tree::audit_coverage(backend, &source_changes, &output_changes, &mut findings)?;
-
+    let output_changes = match prefix_count {
+        Some(count) => prefix_output_changes(&audited.output_changes, count, retained.bytes)?,
+        None => audited.output_changes,
+    };
+    super::tree::audit_coverage(backend, &source_changes, &output_changes, findings)?;
     if inputs.head_tree != inputs.against_tree {
         findings.push(super::support::finding(
             "verify.tree_mismatch",
@@ -61,43 +103,72 @@ pub(super) fn verify_ordinary_with_backend<B: VcsBackend>(
             ),
         ));
     }
+    Ok(OutputProof {
+        verified_commits: audited.verified_commits,
+        per_commit_changes: audited.per_commit_changes,
+        summary: Summary {
+            units: inputs.records.len(),
+            paths: source_changes.len(),
+            // Each entry is a source path with at least one retained change.
+            assigned: output_changes.len(),
+        },
+    })
+}
 
-    super::provenance::audit_provenance(
-        backend,
-        &inputs.against_oid,
-        &inputs.base,
-        &inputs.records,
-        &per_commit_changes,
-        &mut findings,
-        inputs.retained_commit_bytes,
-    )?;
-
+pub(super) fn assemble_report(
+    inputs: VerifyInputs,
+    mut findings: Vec<Finding>,
+    proof: OutputProof,
+) -> VerifyReport {
     super::provenance::sort_findings(&mut findings);
-    let assigned = source_paths
-        .iter()
-        .filter(|path| {
-            output_changes
-                .get(*path)
-                .is_some_and(|changes| !changes.is_empty())
-        })
-        .count();
     let mut report = VerifyReport {
         gate: None,
         findings,
-        summary: Summary {
-            units: inputs.records.len(),
-            paths: source_paths.len(),
-            assigned,
-        },
+        summary: proof.summary,
         base: inputs.base.oid,
         head: inputs.head_oid,
         against: inputs.against_oid,
         tree: inputs.head_tree,
-        commits: audited.verified_commits,
+        commits: proof.verified_commits,
         matches: false,
     };
     report.matches = report.exit_code() == 0;
-    Ok(report)
+    report
+}
+
+fn prefix_output_changes(
+    changes: &BTreeMap<String, Vec<CommitPathChange>>,
+    count: usize,
+    initial_bytes: usize,
+) -> Result<BTreeMap<String, Vec<CommitPathChange>>, VerifyError> {
+    let mut retained = BTreeMap::new();
+    let mut budget = RetainedEvidenceBudget {
+        bytes: initial_bytes,
+    };
+    for (path, entries) in changes {
+        let mut prefix = Vec::new();
+        let prefix_entries = entries.iter().filter(|entry| entry.commit <= count);
+        for entry in prefix_entries {
+            let entry_bytes = commit_path_change_evidence_bytes(entry)?;
+            budget.retain(
+                path.len()
+                    .checked_add(TREE_EVIDENCE_OVERHEAD)
+                    .and_then(|bytes| bytes.checked_add(entry_bytes))
+                    .ok_or_else(|| {
+                        super::repeated::allocation_error("reparent path accounting overflowed")
+                    })?,
+                "reparent path changes",
+            )?;
+            prefix.try_reserve(1).map_err(|error| {
+                super::repeated::allocation_error(&format!("reparent path changes: {error}"))
+            })?;
+            prefix.push(entry.clone());
+        }
+        if !prefix.is_empty() {
+            retained.insert(path.clone(), prefix);
+        }
+    }
+    Ok(retained)
 }
 
 pub(super) struct VerifyInputs {
@@ -177,11 +248,11 @@ pub(super) fn load_inputs<B: VcsBackend>(
     })
 }
 
-pub(super) struct AuditedRecords {
-    pub(super) verified_commits: Vec<VerifiedCommit>,
-    pub(super) output_changes: BTreeMap<String, Vec<CommitPathChange>>,
-    pub(super) per_commit_changes: Vec<Vec<ChangedEntry>>,
-    pub(super) evidence_bytes: usize,
+struct AuditedRecords {
+    verified_commits: Vec<VerifiedCommit>,
+    output_changes: BTreeMap<String, Vec<CommitPathChange>>,
+    per_commit_changes: Vec<Vec<ChangedEntry>>,
+    evidence_bytes: usize,
 }
 
 pub(super) fn changed_entry_evidence_bytes(change: &ChangedEntry) -> Result<usize, VerifyError> {
@@ -212,12 +283,11 @@ pub(super) fn path_entry_evidence_bytes(
     Ok(bytes)
 }
 
-pub(super) fn audit_records<B: VcsBackend>(
+fn audit_records<B: VcsBackend>(
     backend: &B,
     records: &[CommitRecord],
-    source_paths: &BTreeSet<String>,
-    require_good_signature: bool,
-    allow_unsigned: bool,
+    source_paths: &BTreeMap<&str, &ChangedEntry>,
+    options: &VerifyOptions,
     descendant_start: Option<usize>,
     findings: &mut Vec<Finding>,
 ) -> Result<AuditedRecords, VerifyError> {
@@ -268,13 +338,13 @@ pub(super) fn audit_records<B: VcsBackend>(
             &label,
             &record.oid,
             signature,
-            require_good_signature,
-            allow_unsigned,
+            options.require_good_signature,
+            options.allow_unsigned,
         );
         let changes = super::tree::commit_changes(backend, record, evidence.bytes)?;
         for change in &changes {
             evidence.retain(changed_entry_evidence_bytes(change)?, "path changes")?;
-            if source_paths.contains(&change.path) {
+            if source_paths.contains_key(change.path.as_str()) {
                 evidence.retain(changed_entry_evidence_bytes(change)?, "path audit")?;
                 let retained = output_changes.entry(change.path.clone()).or_default();
                 retained.try_reserve(1).map_err(|error| {
@@ -405,11 +475,4 @@ pub(super) fn linear_range<B: VcsBackend>(
         records,
         retained_commit_bytes,
     })
-}
-
-pub(super) fn source_changes(changes: Vec<ChangedEntry>) -> BTreeMap<String, ChangedEntry> {
-    changes
-        .into_iter()
-        .map(|change| (change.path.clone(), change))
-        .collect()
 }

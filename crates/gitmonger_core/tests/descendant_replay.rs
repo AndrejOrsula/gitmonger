@@ -434,6 +434,8 @@ if Path("new.txt").exists():
                     .iter()
                     .all(|finding| finding.code == "verify.signature")
             );
+            assert_eq!(verification.summary.paths, 2);
+            assert_eq!(verification.summary.assigned, 2);
 
             let undone = gitmonger_core::undo(fixture.repository.path(), true)?;
             assert!(undone.applied);

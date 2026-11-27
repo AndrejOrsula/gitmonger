@@ -1,11 +1,9 @@
 //! Reparent verification: the saved plan, source suffix and rewritten commits.
 
 use super::{
-    AuditedRecords, BTreeMap, BTreeSet, ChangedEntry, CommitPathChange, Finding, HashSet,
-    MAX_DESCENDANT_COMMITS, MAX_PROVENANCE_PLAN_BYTES, MAX_SPLIT_COMMITS, MAX_TREE_OBJECT_BYTES,
-    Plan, PlanFormat, REPARENT_PREFIX, ReparentReceipt, RetainedEvidenceBudget, Severity,
-    SourceSuffix, Summary, TREE_EVIDENCE_OVERHEAD, VcsBackend, VerifyError, VerifyInputs,
-    VerifyOptions, VerifyReport,
+    ChangedEntry, Finding, HashSet, MAX_DESCENDANT_COMMITS, MAX_PROVENANCE_PLAN_BYTES,
+    MAX_SPLIT_COMMITS, MAX_TREE_OBJECT_BYTES, Plan, PlanFormat, REPARENT_PREFIX, ReparentReceipt,
+    Severity, SourceSuffix, VcsBackend, VerifyError, VerifyInputs, VerifyOptions, VerifyReport,
 };
 use crate::model;
 use gitmonger_vcs::{CommitRecord, Snapshot};
@@ -43,11 +41,6 @@ pub(super) fn verify_reparent_with_backend<B: VcsBackend>(
         options,
         &mut findings,
     )?;
-    let prefix_per_commit = audit
-        .audited
-        .per_commit_changes
-        .get(..split_count)
-        .unwrap_or(&[]);
     let source_target = backend
         .read_commit(&source_target_oid)
         .map_err(VerifyError::Backend)?;
@@ -61,15 +54,12 @@ pub(super) fn verify_reparent_with_backend<B: VcsBackend>(
             source_target: &source_target,
             inputs: &inputs,
             split_count,
-            prefix_per_commit,
+            prefix_per_commit: &audit.per_commit_changes,
         },
         receipt_error,
         &mut findings,
     );
-    super::provenance::sort_findings(&mut findings);
-    let mut report = reparent_report(inputs, findings, audit);
-    report.matches = report.exit_code() == 0;
-    Ok(report)
+    Ok(super::ordinary::assemble_report(inputs, findings, audit))
 }
 
 pub(super) fn reparent_source_records<B: VcsBackend>(
@@ -158,38 +148,6 @@ pub(super) fn validate_reparent_counts(
     Ok(())
 }
 
-pub(super) fn reparent_report(
-    inputs: VerifyInputs,
-    findings: Vec<Finding>,
-    audit: ReparentAudit,
-) -> VerifyReport {
-    let assigned = audit
-        .source_path_set
-        .iter()
-        .filter(|path| {
-            audit
-                .prefix_changes
-                .get(*path)
-                .is_some_and(|changes| !changes.is_empty())
-        })
-        .count();
-    VerifyReport {
-        gate: None,
-        findings,
-        summary: Summary {
-            units: inputs.records.len(),
-            paths: audit.source_path_set.len(),
-            assigned,
-        },
-        base: inputs.base.oid,
-        head: inputs.head_oid,
-        against: inputs.against_oid,
-        tree: inputs.head_tree,
-        commits: audit.audited.verified_commits,
-        matches: false,
-    }
-}
-
 pub(super) fn audit_reparent_outputs<B: VcsBackend>(
     backend: &B,
     inputs: &VerifyInputs,
@@ -198,43 +156,15 @@ pub(super) fn audit_reparent_outputs<B: VcsBackend>(
     source_suffix: &SourceSuffix,
     options: &VerifyOptions,
     findings: &mut Vec<Finding>,
-) -> Result<ReparentAudit, VerifyError> {
-    let source_paths = super::ordinary::source_changes(split_snapshot.changes.clone());
-    let source_path_set = source_paths.keys().cloned().collect::<BTreeSet<_>>();
-    let audited = super::ordinary::audit_records(
+) -> Result<super::ordinary::OutputProof, VerifyError> {
+    let proof = super::ordinary::audit_output_proof(
         backend,
-        &inputs.records,
-        &source_path_set,
-        options.require_good_signature,
-        options.allow_unsigned,
+        inputs,
+        &split_snapshot.changes,
         Some(split_count),
+        options,
         findings,
     )?;
-    let prefix_per_commit = audited.per_commit_changes.get(..split_count).unwrap_or(&[]);
-    let mut retained = RetainedEvidenceBudget {
-        bytes: audited.evidence_bytes,
-    };
-    super::tree::append_unknown_output_findings(
-        findings,
-        &source_path_set,
-        prefix_per_commit,
-        &mut retained,
-    )?;
-    let prefix_changes =
-        prefix_output_changes(&audited.output_changes, split_count, retained.bytes)?;
-    super::tree::audit_coverage(backend, &source_paths, &prefix_changes, findings)?;
-    if inputs.head_tree != inputs.against_tree {
-        findings.push(super::support::finding(
-            "verify.tree_mismatch",
-            Severity::Error,
-            None,
-            None,
-            format!(
-                "range head tree {} does not match against tree {}",
-                inputs.head_tree, inputs.against_tree
-            ),
-        ));
-    }
     let split_head = split_count
         .checked_sub(1)
         .and_then(|index| inputs.records.get(index));
@@ -262,11 +192,7 @@ pub(super) fn audit_reparent_outputs<B: VcsBackend>(
         split_head,
         findings,
     )?;
-    Ok(ReparentAudit {
-        audited,
-        source_path_set,
-        prefix_changes,
-    })
+    Ok(proof)
 }
 
 pub(super) fn append_reparent_plan_findings<B: VcsBackend>(
@@ -306,12 +232,6 @@ pub(super) fn append_reparent_plan_findings<B: VcsBackend>(
     }
 }
 
-pub(super) struct ReparentAudit {
-    audited: AuditedRecords,
-    source_path_set: BTreeSet<String>,
-    prefix_changes: BTreeMap<String, Vec<CommitPathChange>>,
-}
-
 pub(super) struct ReparentPlanContext<'a> {
     plan: &'a Plan,
     split_snapshot: &'a Snapshot,
@@ -319,41 +239,6 @@ pub(super) struct ReparentPlanContext<'a> {
     inputs: &'a VerifyInputs,
     split_count: usize,
     prefix_per_commit: &'a [Vec<ChangedEntry>],
-}
-
-pub(super) fn prefix_output_changes(
-    changes: &BTreeMap<String, Vec<CommitPathChange>>,
-    count: usize,
-    initial_bytes: usize,
-) -> Result<BTreeMap<String, Vec<CommitPathChange>>, VerifyError> {
-    let mut retained = BTreeMap::new();
-    let mut budget = RetainedEvidenceBudget {
-        bytes: initial_bytes,
-    };
-    for (path, entries) in changes {
-        let mut prefix = Vec::new();
-        let prefix_entries = entries.iter().filter(|entry| entry.commit <= count);
-        for entry in prefix_entries {
-            let entry_bytes = super::ordinary::commit_path_change_evidence_bytes(entry)?;
-            budget.retain(
-                path.len()
-                    .checked_add(TREE_EVIDENCE_OVERHEAD)
-                    .and_then(|bytes| bytes.checked_add(entry_bytes))
-                    .ok_or_else(|| {
-                        super::repeated::allocation_error("reparent path accounting overflowed")
-                    })?,
-                "reparent path changes",
-            )?;
-            prefix.try_reserve(1).map_err(|error| {
-                super::repeated::allocation_error(&format!("reparent path changes: {error}"))
-            })?;
-            prefix.push(entry.clone());
-        }
-        if !prefix.is_empty() {
-            retained.insert(path.clone(), prefix);
-        }
-    }
-    Ok(retained)
 }
 
 pub(super) fn reparent_source_suffix<B: VcsBackend>(

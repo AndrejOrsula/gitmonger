@@ -296,14 +296,14 @@ pub(super) fn append_tree_change(
 
 pub(super) fn append_unknown_output_findings(
     findings: &mut Vec<Finding>,
-    source_paths: &BTreeSet<String>,
+    source_paths: &BTreeMap<&str, &ChangedEntry>,
     per_commit_changes: &[Vec<ChangedEntry>],
     retained: &mut RetainedEvidenceBudget,
 ) -> Result<(), VerifyError> {
     let mut unknown = BTreeSet::new();
     for changes in per_commit_changes {
         for change in changes {
-            if !source_paths.contains(&change.path) {
+            if !source_paths.contains_key(change.path.as_str()) {
                 if unknown.contains(&change.path) {
                     continue;
                 }
@@ -345,37 +345,27 @@ pub(super) struct CommitPathChange {
 
 pub(super) fn audit_coverage<B: VcsBackend>(
     backend: &B,
-    source_changes: &BTreeMap<String, ChangedEntry>,
+    source_changes: &BTreeMap<&str, &ChangedEntry>,
     output_changes: &BTreeMap<String, Vec<CommitPathChange>>,
     findings: &mut Vec<Finding>,
 ) -> Result<(), VerifyError> {
-    for (path, source) in source_changes {
+    for (&path, &source) in source_changes {
         let Some(changes) = output_changes.get(path) else {
             findings.push(super::support::finding(
                 "coverage.missing",
                 Severity::Error,
-                Some(path.clone()),
+                Some(path.to_owned()),
                 None,
                 format!("net-changed path {path} is absent from the output history"),
             ));
             continue;
         };
-        if changes.len() == 1 {
-            let Some(change) = changes.first() else {
-                findings.push(super::support::finding(
-                    "coverage.missing",
-                    Severity::Error,
-                    Some(path.clone()),
-                    None,
-                    format!("net-changed path {path} has an empty output transition"),
-                ));
-                continue;
-            };
+        if let [change] = changes.as_slice() {
             if change.before != source.before || change.after != source.after {
                 findings.push(super::support::finding(
                     "coverage.missing",
                     Severity::Error,
-                    Some(path.clone()),
+                    Some(path.to_owned()),
                     Some(change.commit),
                     format!(
                         "sole transition for {path} does not reproduce the complete net tree entry"
@@ -393,7 +383,7 @@ pub(super) fn audit_coverage<B: VcsBackend>(
             findings.push(super::support::finding(
                 "coverage.duplicate",
                 Severity::Error,
-                Some(path.clone()),
+                Some(path.to_owned()),
                 None,
                 format!(
                     "path {path} is touched {} times; binary, symlink, gitlink, or mode transitions require one whole-entry transition",
@@ -429,7 +419,7 @@ pub(super) fn audit_coverage<B: VcsBackend>(
             findings.push(super::support::finding(
                 "coverage.duplicate",
                 Severity::Error,
-                Some(path.clone()),
+                Some(path.to_owned()),
                 audit.commit,
                 format!(
                     "repeated path {path} has overlapping logical text hunks at stable base positions"
