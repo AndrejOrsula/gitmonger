@@ -1,5 +1,3 @@
-//! Object and reference operations used by replay.
-
 use std::path::PathBuf;
 
 use crate::inspect::{Snapshot, TreeEntry};
@@ -13,7 +11,7 @@ use super::{
 
 /// Object and reference operations used by replay.
 pub trait VcsBackend {
-    /// Inspect a target and base revision without writing repository state.
+    /// Inspect the target and base without changing the repository.
     ///
     /// # Errors
     /// Repository inspection failed.
@@ -23,12 +21,12 @@ pub trait VcsBackend {
     /// # Errors
     /// The repository state is unreadable.
     fn state(&self) -> Result<RepoState, BackendError>;
-    /// Read a revision's commit record, including its headers and identities.
+    /// Read commit headers and identities for a revision.
     ///
     /// # Errors
     /// The revision or commit is unreadable.
     fn read_commit(&self, revision: &str) -> Result<CommitRecord, BackendError>;
-    /// Return the root tree id for a revision.
+    /// Read a revision’s root tree ID.
     ///
     /// # Errors
     /// The revision or tree is unreadable.
@@ -43,7 +41,7 @@ pub trait VcsBackend {
         target_tree: &str,
         paths: &[String],
     ) -> Result<String, BackendError>;
-    /// Apply whole-path copies and explicit cumulative hunk blobs to a tree.
+    /// Apply whole paths and cumulative hunk blobs to a tree.
     ///
     /// The default delegates whole-path edits to [`Self::build_tree`].
     ///
@@ -107,9 +105,8 @@ pub trait VcsBackend {
     fn refs(&self, prefix: &str) -> Result<Vec<RefValue>, BackendError>;
     /// Return direct object references under a prefix, refusing more than `limit`.
     ///
-    /// The default checks [`Self::refs`] after materialization. Production
-    /// [`super::Writer`] stops at the first excess reference, counting symbolic
-    /// references too, and retains at most `limit` values.
+    /// The default checks [`Self::refs`] after reading all refs. [`super::Writer`]
+    /// counts symbolic refs and stops at the first ref above `limit`.
     ///
     /// # Errors
     ///
@@ -139,8 +136,7 @@ pub trait VcsBackend {
     fn read_blob(&self, oid: &str) -> Result<Vec<u8>, BackendError>;
     /// Read a blob subject to a decoded byte limit.
     ///
-    /// The default checks bytes after a custom backend materializes them.
-    /// Production [`super::Writer`] checks the object header first.
+    /// The default checks after reading the blob. [`super::Writer`] checks the header first.
     ///
     /// # Errors
     /// Returns `repo.resources` when the blob exceeds `limit`, or a read error.
@@ -164,10 +160,9 @@ pub trait VcsBackend {
     fn read_tree(&self, tree: &str) -> Result<Vec<(String, TreeEntry)>, BackendError>;
     /// Read immediate tree entries subject to a serialized-size limit.
     ///
-    /// The default checks materialized entries using Git's encoding (octal
-    /// mode, space, name, NUL, binary object id), supporting SHA-1, SHA-256,
-    /// and other even-length hex ids. Production [`super::Writer`] checks the
-    /// object header before decoding.
+    /// The default measures decoded entries in Git’s encoding (octal mode, space, name,
+    /// NUL, binary object ID) for any even-length hex ID, including SHA-1 and SHA-256.
+    /// [`super::Writer`] checks the header before decoding.
     ///
     /// # Errors
     ///
@@ -201,7 +196,7 @@ pub trait VcsBackend {
     /// Return the repository work-tree path.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn work_dir(&self) -> Result<PathBuf, BackendError> {
         Err(BackendError::Unsupported {
             operation: "work_dir".to_owned(),
@@ -211,7 +206,7 @@ pub trait VcsBackend {
     /// Capture the current `HEAD` object and symbolic branch.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn checkout_state(&self) -> Result<CheckoutState, BackendError> {
         Err(BackendError::Unsupported {
             operation: "checkout_state".to_owned(),
@@ -221,7 +216,7 @@ pub trait VcsBackend {
     /// Check out a commit into the repository work-tree.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn checkout(&mut self, _commit: &str) -> Result<(), BackendError> {
         Err(BackendError::Unsupported {
             operation: "checkout".to_owned(),
@@ -231,7 +226,7 @@ pub trait VcsBackend {
     /// Return tracked and untracked paths relative to a commit.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn dirtied_against(&self, _commit: &str) -> Result<Dirty, BackendError> {
         Err(BackendError::Unsupported {
             operation: "dirtied_against".to_owned(),
@@ -241,7 +236,7 @@ pub trait VcsBackend {
     /// Restore selected tracked paths to a commit.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn restore_tracked(&mut self, _commit: &str, _paths: &[PathBuf]) -> Result<(), BackendError> {
         Err(BackendError::Unsupported {
             operation: "restore_tracked".to_owned(),
@@ -251,18 +246,15 @@ pub trait VcsBackend {
     /// Restore the work-tree and original `HEAD` shape.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn restore_checkout(&mut self, _state: &CheckoutState) -> Result<(), BackendError> {
         Err(BackendError::Unsupported {
             operation: "restore_checkout".to_owned(),
             message: "working-copy restoration is unsupported by this backend".to_owned(),
         })
     }
-    /// Restore a checkout only when no tracked edits appeared after check cleanup.
-    ///
-    /// This form preserves concurrent tracked edits found before
-    /// checkout recovery. Direct callers that need the legacy cleanup behavior
-    /// can continue to use [`Self::restore_checkout`].
+    /// Restore a checkout if tracked files are still clean after a check.
+    /// [`Self::restore_checkout`] skips this additional check.
     ///
     /// # Errors
     ///
@@ -282,7 +274,7 @@ pub trait VcsBackend {
     /// Read the raw check cache note for a tree.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn gate_note(&self, _tree: &str) -> Result<Option<Vec<u8>>, BackendError> {
         Err(BackendError::Unsupported {
             operation: "gate_note".to_owned(),
@@ -292,7 +284,7 @@ pub trait VcsBackend {
     /// Replace the raw check cache note for a tree.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn write_gate_note(
         &mut self,
         _tree: &str,
@@ -307,7 +299,7 @@ pub trait VcsBackend {
     /// Take the exclusive repository operation lock.
     ///
     /// # Errors
-    /// The default returns [`BackendError::Unsupported`].
+    /// Defaults to [`BackendError::Unsupported`].
     fn acquire_operation_lock(&self) -> Result<OperationLock, BackendError> {
         Err(BackendError::Unsupported {
             operation: "acquire_operation_lock".to_owned(),
